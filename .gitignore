@@ -1,0 +1,23 @@
+# Secrets and local runtime data
+.env
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# Runtime data created by the bot
+data/tusim.db
+data/images/*
+!data/images/.gitkeep
+data/runtime/*
+!data/runtime/.gitkeep
+data/template.json
+logs/*.log
+!logs/.gitkeep
+
+# Editor and operating-system files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

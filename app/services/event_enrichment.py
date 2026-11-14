@@ -1,0 +1,90 @@
+from __future__ import annotations
+
+from app.models import PendingEvent
+from app.services.source_events import SourceEvent
+from app.services.venue_service import VenueService, normalize_venue_key
+
+
+class EventEnrichmentService:
+    def __init__(self, venues: VenueService) -> None:
+        self._venues = venues
+
+    async def apply(self, pending: PendingEvent, source: SourceEvent) -> PendingEvent:
+        applied: list[str] = []
+        updates: dict[str, object] = {
+            "source_url": pending.source_url or source.source_url,
+            "source_provider": source.provider,
+            "source_description": source.description,
+            "source_fetched_at": source.fetched_at,
+            "age_restriction": source.age_restriction,
+        }
+
+        if source.artist and "artist" not in pending.user_fields:
+            updates["artist"] = source.artist
+            applied.append("artist")
+        if source.date and "date" not in pending.user_fields:
+            updates["date"] = source.date
+            applied.append("date")
+        if source.time and "time" not in pending.user_fields:
+            updates["time"] = source.time
+            applied.append("time")
+
+        if source.venue_name and "venue" not in pending.user_fields:
+            known = await self._venues.find(source.venue_name)
+            if known:
+                updates.update(
+                    venue_key=known.key,
+                    venue_name=known.name,
+                    venue_address=known.address,
+                    unknown_venue_name=None,
+                    venue_save_decided=True,
+                )
+                applied.extend(["venue_name", "venue_address"])
+            else:
+                updates.update(
+                    venue_key=None,
+                    venue_name=source.venue_name,
+                    venue_address=source.venue_address,
+                    unknown_venue_name=source.venue_name,
+                    venue_save_decided=not bool(source.venue_address),
+                )
+                applied.append("venue_name")
+                if source.venue_address:
+                    applied.append("venue_address")
+        elif (
+            source.venue_name
+            and source.venue_address
+            and pending.unknown_venue_name
+            and not pending.venue_address
+            and normalize_venue_key(source.venue_name) == normalize_venue_key(pending.unknown_venue_name)
+        ):
+            updates.update(venue_name=pending.unknown_venue_name, venue_address=source.venue_address, venue_save_decided=False)
+            applied.append("venue_address")
+
+        if source.description:
+            applied.append("description")
+        if source.age_restriction:
+            applied.append("age_restriction")
+        updates["source_fields"] = list(dict.fromkeys([*pending.source_fields, *applied]))
+        updates["source_enriched"] = bool(applied)
+        updates["source_confirmed"] = False
+        return pending.model_copy(update=updates)
+
+
+def source_confirmation_text(pending: PendingEvent) -> str:
+    provider = {
+        "qtickets": "QTickets",
+        "yandex_afisha": "Яндекс Афиша",
+    }.get(pending.source_provider or "", pending.source_provider or "страница события")
+    time_display = pending.time or "—"
+    if "time" not in pending.source_fields and "time" not in pending.user_fields:
+        time_display = f"{time_display} (по умолчанию)"
+    return (
+        f"Нашёл данные на {provider}:\n\n"
+        f"Артист: {pending.artist or '—'}\n"
+        f"Дата: {pending.date or '—'}\n"
+        f"Время: {time_display}\n"
+        f"Место: {pending.venue_name or pending.unknown_venue_name or '—'}\n"
+        f"Адрес: {pending.venue_address or '—'}\n\n"
+        "Проверь перед генерацией."
+    )

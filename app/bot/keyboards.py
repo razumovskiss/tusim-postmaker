@@ -1,0 +1,48 @@
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+from app.services.source_events import SourceEvent
+
+
+def draft_keyboard(draft_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Проверено", callback_data=f"verify:{draft_id}")],
+            [
+                InlineKeyboardButton(text="🔄 Новый текст", callback_data=f"regen:{draft_id}"),
+                InlineKeyboardButton(text="📝 Редактировать", callback_data=f"edit:{draft_id}"),
+            ],
+            [InlineKeyboardButton(text="🗑 Удалить черновик", callback_data=f"delete:{draft_id}")],
+        ]
+    )
+
+
+def venue_save_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ Сохранить", callback_data="venue:save"),
+                InlineKeyboardButton(text="❌ Только сейчас", callback_data="venue:once"),
+            ]
+        ]
+    )
+
+
+def source_choice_keyboard(events: list[SourceEvent]) -> InlineKeyboardMarkup:
+    rows = []
+    for index, event in enumerate(events):
+        label = " · ".join(value for value in (event.date, event.time, event.venue_name) if value)
+        rows.append([InlineKeyboardButton(text=label[:60] or f"Вариант {index + 1}", callback_data=f"source:pick:{index}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def source_confirmation_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Всё верно", callback_data="source:confirm")],
+            [
+                InlineKeyboardButton(text="✏️ Артист", callback_data="source:edit:artist"),
+                InlineKeyboardButton(text="📅 Дата/время", callback_data="source:edit:date"),
+            ],
+            [InlineKeyboardButton(text="📍 Место/адрес", callback_data="source:edit:venue")],
+        ]
+    )

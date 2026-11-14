@@ -1,0 +1,210 @@
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+import aiosqlite
+
+from app.models import DraftStatus, EventDraft, PendingEvent, TemplateData, Venue
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Database:
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._connection: aiosqlite.Connection | None = None
+
+    async def connect(self) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._connection = await aiosqlite.connect(self._path)
+        self._connection.row_factory = aiosqlite.Row
+
+    async def close(self) -> None:
+        if self._connection is not None:
+            await self._connection.close()
+            self._connection = None
+
+    @property
+    def connection(self) -> aiosqlite.Connection:
+        if self._connection is None:
+            raise RuntimeError("Database is not connected")
+        return self._connection
+
+    async def initialize(self) -> None:
+        await self.connection.executescript(
+            """
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE IF NOT EXISTS drafts (
+                id TEXT PRIMARY KEY, telegram_user_id INTEGER NOT NULL,
+                telegram_message_id INTEGER, artist TEXT NOT NULL,
+                date_display TEXT NOT NULL, time_display TEXT NOT NULL,
+                venue_key TEXT, venue_name TEXT NOT NULL, venue_address TEXT NOT NULL,
+                event_url TEXT NOT NULL, source_url TEXT, source_provider TEXT,
+                source_description TEXT, source_fetched_at TEXT,
+                source_fields_json TEXT NOT NULL DEFAULT '[]', description TEXT NOT NULL,
+                age_restriction TEXT, extra_info TEXT,
+                agent_warnings_json TEXT NOT NULL DEFAULT '[]',
+                image_file_id TEXT NOT NULL, local_image_path TEXT NOT NULL,
+                status TEXT NOT NULL, caption_text TEXT,
+                workflow_message_ids_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS venues (
+                key TEXT PRIMARY KEY, name TEXT NOT NULL, address TEXT NOT NULL,
+                aliases_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS templates (
+                id INTEGER PRIMARY KEY CHECK (id = 1), json_data TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        columns = {row[1] for row in await (await self.connection.execute("PRAGMA table_info(drafts)")).fetchall()}
+        migrations = {
+            "source_provider": "ALTER TABLE drafts ADD COLUMN source_provider TEXT",
+            "source_description": "ALTER TABLE drafts ADD COLUMN source_description TEXT",
+            "source_fetched_at": "ALTER TABLE drafts ADD COLUMN source_fetched_at TEXT",
+            "source_fields_json": "ALTER TABLE drafts ADD COLUMN source_fields_json TEXT NOT NULL DEFAULT '[]'",
+            "workflow_message_ids_json": "ALTER TABLE drafts ADD COLUMN workflow_message_ids_json TEXT NOT NULL DEFAULT '[]'",
+        }
+        for name, statement in migrations.items():
+            if name not in columns:
+                await self.connection.execute(statement)
+        await self.connection.execute(
+            """UPDATE drafts
+            SET workflow_message_ids_json='[' || telegram_message_id || ']'
+            WHERE workflow_message_ids_json='[]' AND telegram_message_id IS NOT NULL"""
+        )
+        await self.connection.commit()
+
+    async def seed_venues(self, venues: list[Venue]) -> None:
+        now = _now().isoformat()
+        for venue in venues:
+            await self.connection.execute(
+                "INSERT OR IGNORE INTO venues (key,name,address,aliases_json,created_at,updated_at) VALUES (?,?,?,?,?,?)",
+                (venue.key, venue.name, venue.address, json.dumps(venue.aliases), now, now),
+            )
+        await self.connection.commit()
+
+    async def rename_venue(self, key: str, old_name: str, new_name: str) -> None:
+        """Correct a legacy name without overwriting customized venue names."""
+        now = _now().isoformat()
+        await self.connection.execute(
+            "UPDATE venues SET name=?,updated_at=? WHERE key=? AND name=?",
+            (new_name, now, key, old_name),
+        )
+        await self.connection.execute(
+            "UPDATE drafts SET venue_name=?,updated_at=? WHERE venue_key=? AND venue_name=?",
+            (new_name, now, key, old_name),
+        )
+        await self.connection.commit()
+
+    async def list_venues(self) -> list[Venue]:
+        cursor = await self.connection.execute(
+            "SELECT key,name,address,aliases_json FROM venues ORDER BY name COLLATE NOCASE"
+        )
+        rows = await cursor.fetchall()
+        return [Venue(key=row["key"], name=row["name"], address=row["address"], aliases=json.loads(row["aliases_json"])) for row in rows]
+
+    async def add_venue(self, venue: Venue) -> None:
+        now = _now().isoformat()
+        await self.connection.execute(
+            """INSERT INTO venues (key,name,address,aliases_json,created_at,updated_at) VALUES (?,?,?,?,?,?)
+            ON CONFLICT(key) DO UPDATE SET name=excluded.name,address=excluded.address,
+            aliases_json=excluded.aliases_json,updated_at=excluded.updated_at""",
+            (venue.key, venue.name, venue.address, json.dumps(venue.aliases), now, now),
+        )
+        await self.connection.commit()
+
+    async def save_template(self, template: TemplateData) -> None:
+        await self.connection.execute(
+            """INSERT INTO templates (id,json_data,updated_at) VALUES (1,?,?)
+            ON CONFLICT(id) DO UPDATE SET json_data=excluded.json_data,updated_at=excluded.updated_at""",
+            (template.model_dump_json(), _now().isoformat()),
+        )
+        await self.connection.commit()
+
+    async def get_template(self) -> TemplateData | None:
+        row = await (await self.connection.execute("SELECT json_data FROM templates WHERE id=1")).fetchone()
+        return TemplateData.model_validate_json(row["json_data"]) if row else None
+
+    async def create_draft(self, pending: PendingEvent, *, description: str, age_restriction: str | None, extra_info: str | None, warnings: list[str]) -> EventDraft:
+        if not pending.is_ready():
+            raise ValueError("Cannot persist an incomplete event")
+        now = _now()
+        draft = EventDraft(
+            id=str(uuid.uuid4()), telegram_user_id=pending.telegram_user_id,
+            telegram_message_id=pending.telegram_message_id, artist=pending.artist or "",
+            date=pending.date or "", time=pending.time, venue_key=pending.venue_key,
+            venue_name=pending.venue_name or "", venue_address=pending.venue_address or "",
+            event_url=pending.event_url or "", source_url=pending.source_url,
+            source_provider=pending.source_provider, source_description=pending.source_description,
+            source_fetched_at=pending.source_fetched_at, source_fields=pending.source_fields,
+            description=description, age_restriction=pending.age_restriction or age_restriction, extra_info=extra_info,
+            agent_warnings=warnings, image_file_id=pending.photo_file_id,
+            local_image_path=pending.local_image_path,
+            workflow_message_ids=pending.workflow_message_ids or [pending.telegram_message_id],
+            created_at=now, updated_at=now,
+        )
+        await self.connection.execute(
+            """INSERT INTO drafts (id,telegram_user_id,telegram_message_id,artist,date_display,time_display,venue_key,venue_name,venue_address,event_url,source_url,source_provider,source_description,source_fetched_at,source_fields_json,description,age_restriction,extra_info,agent_warnings_json,image_file_id,local_image_path,status,caption_text,workflow_message_ids_json,created_at,updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (draft.id,draft.telegram_user_id,draft.telegram_message_id,draft.artist,draft.date,draft.time,draft.venue_key,draft.venue_name,draft.venue_address,draft.event_url,draft.source_url,draft.source_provider,draft.source_description,draft.source_fetched_at.isoformat() if draft.source_fetched_at else None,json.dumps(draft.source_fields,ensure_ascii=False),draft.description,draft.age_restriction,draft.extra_info,json.dumps(draft.agent_warnings,ensure_ascii=False),draft.image_file_id,draft.local_image_path,draft.status.value,None,json.dumps(draft.workflow_message_ids),draft.created_at.isoformat(),draft.updated_at.isoformat()),
+        )
+        await self.connection.commit()
+        return draft
+
+    async def get_draft(self, draft_id: str) -> EventDraft | None:
+        row = await (await self.connection.execute("SELECT * FROM drafts WHERE id=?", (draft_id,))).fetchone()
+        if row is None:
+            return None
+        return EventDraft(
+            id=row["id"], telegram_user_id=row["telegram_user_id"], telegram_message_id=row["telegram_message_id"], artist=row["artist"], date=row["date_display"], time=row["time_display"], venue_key=row["venue_key"], venue_name=row["venue_name"], venue_address=row["venue_address"], event_url=row["event_url"], source_url=row["source_url"], source_provider=row["source_provider"], source_description=row["source_description"], source_fetched_at=datetime.fromisoformat(row["source_fetched_at"]) if row["source_fetched_at"] else None, source_fields=json.loads(row["source_fields_json"] or "[]"), description=row["description"], age_restriction=row["age_restriction"], extra_info=row["extra_info"], agent_warnings=json.loads(row["agent_warnings_json"]), image_file_id=row["image_file_id"], local_image_path=row["local_image_path"], status=DraftStatus(row["status"]), caption_text=row["caption_text"], workflow_message_ids=json.loads(row["workflow_message_ids_json"] or "[]"), created_at=datetime.fromisoformat(row["created_at"]), updated_at=datetime.fromisoformat(row["updated_at"]),
+        )
+
+    async def append_draft_message(self, draft_id: str, message_id: int) -> None:
+        row = await (
+            await self.connection.execute(
+                "SELECT workflow_message_ids_json FROM drafts WHERE id=?",
+                (draft_id,),
+            )
+        ).fetchone()
+        if row is None:
+            return
+        message_ids = json.loads(row["workflow_message_ids_json"] or "[]")
+        if message_id in message_ids:
+            return
+        message_ids.append(message_id)
+        await self.connection.execute(
+            "UPDATE drafts SET workflow_message_ids_json=?,updated_at=? WHERE id=?",
+            (json.dumps(message_ids), _now().isoformat(), draft_id),
+        )
+        await self.connection.commit()
+
+    async def update_draft_description(self, draft_id: str, description: str, warnings: list[str]) -> None:
+        await self.connection.execute(
+            "UPDATE drafts SET description=?,agent_warnings_json=?,caption_text=NULL,status=?,updated_at=? WHERE id=?",
+            (description, json.dumps(warnings,ensure_ascii=False), DraftStatus.READY.value, _now().isoformat(), draft_id),
+        )
+        await self.connection.commit()
+
+    async def update_draft_caption(self, draft_id: str, caption: str) -> None:
+        await self.connection.execute(
+            "UPDATE drafts SET caption_text=?,status=?,updated_at=? WHERE id=?",
+            (caption, DraftStatus.READY.value, _now().isoformat(), draft_id),
+        )
+        await self.connection.commit()
+
+    async def update_draft_status(self, draft_id: str, status: DraftStatus) -> None:
+        await self.connection.execute("UPDATE drafts SET status=?,updated_at=? WHERE id=?", (status.value, _now().isoformat(), draft_id))
+        await self.connection.commit()
+
+    async def delete_draft(self, draft_id: str) -> None:
+        await self.connection.execute("DELETE FROM drafts WHERE id=?", (draft_id,))
+        await self.connection.commit()

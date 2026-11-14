@@ -1,0 +1,764 @@
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any
+
+from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import Command, CommandStart, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, Message
+
+from app.agent.client import AgentResponseError, AgentUnavailableError, agent_error_message
+from app.agent.schemas import AgentRequest
+from app.bot.keyboards import (
+    draft_keyboard,
+    source_choice_keyboard,
+    source_confirmation_keyboard,
+    venue_save_keyboard,
+)
+from app.bot.middleware import AllowedUserMiddleware
+from app.bot.states import EventStates
+from app.container import AppServices
+from app.db.database import Database
+from app.models import DraftStatus, EventDraft, PendingEvent
+from app.services.entities import utf16_length
+from app.services.event_enrichment import source_confirmation_text
+from app.services.event_parser import DATE_RE, TIME_RE, URL_RE
+from app.services.post_builder import CaptionTooLongError
+from app.services.source_events import SourceEvent, SourcePageError
+from app.services.template_service import TemplateCaptureError
+
+
+logger = logging.getLogger(__name__)
+
+START_TEXT = """Отправь афишу и ссылку на QTickets или Яндекс Афишу.
+
+Я попробую сам найти артиста, дату, время, площадку и адрес, а потом покажу всё для проверки.
+
+Если страницы недостаточно, можно дописать:
+
+артист
+дата
+площадка
+ссылка
+
+Время можно не писать — по умолчанию поставлю 19:00."""
+
+
+def build_router(services: AppServices) -> Router:
+    router = Router(name="tusim")
+    allowed = AllowedUserMiddleware(services.settings.allowed_telegram_user_id)
+    router.message.middleware(allowed)
+    router.callback_query.middleware(allowed)
+
+    @router.message(CommandStart())
+    async def start(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        await message.answer(START_TEXT)
+
+    @router.message(Command("help"))
+    async def help_command(message: Message) -> None:
+        venues = await services.venues.list_venues()
+        venue_names = ", ".join(venue.name for venue in venues)
+        await message.answer(
+            "Пришли одну афишу со ссылкой на QTickets или Яндекс Афишу.\n"
+            "Данные страницы появятся одной карточкой для проверки.\n\n"
+            "Если источник не отдаст часть данных, я задам только недостающие вопросы.\n"
+            "Если времени нет, поставлю 19:00.\n\n"
+            f"Площадки: {venue_names}.\n"
+            "✅ Проверено оставляет чистовой пост и убирает переписку по нему.\n"
+            "🔄 Новый текст меняет только описание. 📝 Редактировать даёт прислать весь caption заново."
+        )
+
+    @router.message(Command("venues"))
+    async def venues_command(message: Message) -> None:
+        venues = await services.venues.list_venues()
+        await message.answer("\n".join(f"{venue.name} — {venue.address}" for venue in venues))
+
+    @router.message(Command("template"))
+    async def template_command(message: Message) -> None:
+        if await services.templates.is_configured():
+            await message.answer("✅ Шаблон настроен")
+        else:
+            await message.answer("❌ Шаблон ещё не настроен\nИспользуй /setup_template")
+
+    @router.message(Command("setup_template"))
+    async def setup_template(message: Message, state: FSMContext) -> None:
+        await state.set_state(EventStates.waiting_template)
+        await message.answer("Перешли мне пост из канала, который будем использовать как шаблон.")
+
+    @router.message(EventStates.waiting_template)
+    async def receive_template(message: Message, state: FSMContext) -> None:
+        text = message.text or message.caption
+        entities = message.entities if message.text else message.caption_entities
+        try:
+            template = await services.templates.capture(text or "", entities)
+        except TemplateCaptureError as error:
+            await message.answer(f"Не смог сохранить шаблон: {error}\nПопробуй переслать полный пост ещё раз.")
+            return
+        await state.clear()
+        await message.answer(
+            "✅ Шаблон сохранён. Footer и его Telegram entities сохранены отдельно. Теперь можно прислать афишу."
+            if template.footer.text
+            else "✅ Шаблон сохранён. В нём не найден нижний блок, но его можно настроить повторно через /setup_template."
+        )
+
+    @router.message(StateFilter(None), F.photo)
+    async def receive_poster(message: Message, bot: Bot, state: FSMContext) -> None:
+        if not await services.templates.is_configured():
+            await message.answer("Сначала настрой шаблон: /setup_template")
+            return
+        photo = message.photo[-1]
+        try:
+            local_path = await services.images.save_photo(bot, photo.file_id)
+        except Exception:
+            logger.exception("Could not save poster for message %s", message.message_id)
+            await message.answer("Не получилось скачать афишу. Пришли её ещё раз.")
+            return
+        parsed = await services.parser.parse(message.caption)
+        venue = parsed.venue
+        pending = PendingEvent(
+            telegram_user_id=message.from_user.id,
+            telegram_message_id=message.message_id,
+            photo_file_id=photo.file_id,
+            local_image_path=str(local_path),
+            source_caption=parsed.raw_caption,
+            artist=parsed.artist,
+            date=parsed.date,
+            time=parsed.time,
+            venue_key=venue.key if venue else None,
+            venue_name=venue.name if venue else None,
+            venue_address=venue.address if venue else None,
+            unknown_venue_name=parsed.unknown_venue_name,
+            event_url=parsed.event_url,
+            source_url=parsed.event_url,
+            user_fields=[
+                name for name, present in (
+                    ("artist", bool(parsed.artist)),
+                    ("date", bool(parsed.date)),
+                    ("time", parsed.time_explicit),
+                    ("venue", bool(parsed.venue or parsed.unknown_venue_name)),
+                ) if present
+            ],
+            workflow_message_ids=[message.message_id],
+        )
+        logger.info("Incoming event message id=%s", message.message_id)
+        await _enrich_or_advance(message, state, pending, services)
+
+    @router.message(EventStates.waiting_url, F.text)
+    async def receive_url(message: Message, state: FSMContext) -> None:
+        pending = await _pending(state)
+        _remember_message(pending, message.message_id)
+        match = URL_RE.search(message.text or "")
+        if not match:
+            await _answer_for_pending(
+                message,
+                state,
+                pending,
+                "🔗 Не вижу ссылку для поста. Пришли её следующим сообщением.",
+            )
+            return
+        pending.event_url = match.group(0).rstrip(".,!?)")
+        pending.source_url = pending.event_url
+        await _enrich_or_advance(message, state, pending, services)
+
+    @router.message(EventStates.waiting_artist, F.text)
+    async def receive_artist(message: Message, state: FSMContext) -> None:
+        pending = await _pending(state)
+        _remember_message(pending, message.message_id)
+        artist = (message.text or "").strip()
+        if not artist:
+            await _answer_for_pending(message, state, pending, "Кто выступает? Пришли название артиста.")
+            return
+        pending.artist = artist
+        pending.user_fields = list(dict.fromkeys([*pending.user_fields, "artist"]))
+        await _store_pending(state, pending)
+        await _advance_or_generate(message, state, services)
+
+    @router.message(EventStates.waiting_date, F.text)
+    async def receive_date(message: Message, state: FSMContext) -> None:
+        pending = await _pending(state)
+        _remember_message(pending, message.message_id)
+        date_match = DATE_RE.search(message.text or "")
+        if not date_match:
+            await _answer_for_pending(message, state, pending, "Какая дата мероприятия?")
+            return
+        pending.date = date_match.group(0).strip()
+        pending.user_fields = list(dict.fromkeys([*pending.user_fields, "date"]))
+        time_match = TIME_RE.search(message.text or "")
+        if time_match:
+            pending.time = time_match.group(0)
+            pending.user_fields = list(dict.fromkeys([*pending.user_fields, "time"]))
+        await _store_pending(state, pending)
+        await _advance_or_generate(message, state, services)
+
+    @router.message(EventStates.waiting_venue_name, F.text)
+    async def receive_venue_name(message: Message, state: FSMContext) -> None:
+        pending = await _pending(state)
+        _remember_message(pending, message.message_id)
+        name = (message.text or "").strip()
+        if not name:
+            await _answer_for_pending(message, state, pending, "На какой площадке будет мероприятие?")
+            return
+        pending.user_fields = list(dict.fromkeys([*pending.user_fields, "venue"]))
+        known = await services.venues.find(name)
+        if known:
+            pending.venue_key, pending.venue_name, pending.venue_address = known.key, known.name, known.address
+            pending.unknown_venue_name = None
+            pending.venue_save_decided = True
+            await _store_pending(state, pending)
+            await _advance_or_generate(message, state, services)
+            return
+        pending.venue_key = None
+        pending.venue_name = None
+        pending.venue_address = None
+        pending.unknown_venue_name = name
+        pending.venue_save_decided = False
+        await _store_pending(state, pending)
+        await state.set_state(EventStates.waiting_venue_address)
+        await _answer_for_pending(
+            message,
+            state,
+            pending,
+            f"Не знаю эту площадку.\n\nПлощадка: «{name}»\n\nПришли её адрес.",
+        )
+
+    @router.message(EventStates.waiting_venue_address, F.text)
+    async def receive_venue_address(message: Message, state: FSMContext) -> None:
+        pending = await _pending(state)
+        _remember_message(pending, message.message_id)
+        address = (message.text or "").strip()
+        if not address:
+            await _answer_for_pending(message, state, pending, "Пришли адрес площадки.")
+            return
+        if not pending.unknown_venue_name:
+            await state.clear()
+            await message.answer("Черновик уточнений потерялся. Пришли афишу ещё раз.")
+            return
+        pending.venue_name = pending.unknown_venue_name
+        pending.venue_address = address
+        await _store_pending(state, pending)
+        await state.set_state(EventStates.waiting_venue_save)
+        await _answer_for_pending(
+            message,
+            state,
+            pending,
+            "Сохранить площадку для будущих постов?",
+            reply_markup=venue_save_keyboard(),
+        )
+
+    @router.callback_query(EventStates.waiting_venue_save, F.data.in_({"venue:save", "venue:once"}))
+    async def choose_venue_save(callback: CallbackQuery, state: FSMContext) -> None:
+        pending = await _pending(state)
+        if callback.data == "venue:save" and pending.venue_name and pending.venue_address:
+            venue = await services.venues.add_custom_venue(pending.venue_name, pending.venue_address)
+            pending.venue_key = venue.key
+            pending.venue_name = venue.name
+            pending.venue_address = venue.address
+            pending.unknown_venue_name = None
+        pending.venue_save_decided = True
+        await _store_pending(state, pending)
+        await callback.answer("Площадка сохранена" if callback.data == "venue:save" else "Использую только в этом посте")
+        if callback.message:
+            await _advance_or_generate(callback.message, state, services)
+
+    @router.callback_query(EventStates.waiting_source_choice, F.data.startswith("source:pick:"))
+    async def choose_source_event(callback: CallbackQuery, state: FSMContext) -> None:
+        if callback.message is None:
+            await callback.answer("Сообщение недоступно", show_alert=True)
+            return
+        data = await state.get_data()
+        try:
+            index = int(callback.data.rsplit(":", 1)[1])
+            source = SourceEvent.model_validate(data["source_candidates"][index])
+        except (KeyError, IndexError, TypeError, ValueError):
+            await callback.answer("Вариант события потерялся", show_alert=True)
+            return
+        pending = await _pending(state)
+        pending = await services.enrichment.apply(pending, source)
+        await _store_pending(state, pending)
+        await state.update_data(source_candidates=[])
+        await callback.answer("Выбрано")
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await _advance_or_generate(callback.message, state, services)
+
+    @router.callback_query(EventStates.waiting_source_confirmation, F.data == "source:confirm")
+    async def confirm_source_event(callback: CallbackQuery, state: FSMContext) -> None:
+        if callback.message is None:
+            await callback.answer("Сообщение недоступно", show_alert=True)
+            return
+        pending = await _pending(state)
+        pending.source_confirmed = True
+        await _store_pending(state, pending)
+        await callback.answer("Подтверждено")
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await _advance_or_generate(callback.message, state, services)
+
+    @router.callback_query(EventStates.waiting_source_confirmation, F.data.startswith("source:edit:"))
+    async def edit_source_event(callback: CallbackQuery, state: FSMContext) -> None:
+        field = callback.data.rsplit(":", 1)[1]
+        pending = await _pending(state)
+        pending.source_confirmed = False
+        if field == "artist":
+            await _store_pending(state, pending)
+            await state.set_state(EventStates.waiting_artist)
+            await callback.answer()
+            if callback.message:
+                await callback.message.edit_reply_markup(reply_markup=None)
+                await _answer_for_pending(
+                    callback.message,
+                    state,
+                    pending,
+                    "Пришли правильное название артиста.",
+                )
+            return
+        if field == "date":
+            await _store_pending(state, pending)
+            await state.set_state(EventStates.waiting_date)
+            await callback.answer()
+            if callback.message:
+                await callback.message.edit_reply_markup(reply_markup=None)
+                await _answer_for_pending(
+                    callback.message,
+                    state,
+                    pending,
+                    "Пришли правильную дату и, если нужно, время.",
+                )
+            return
+        if field == "venue":
+            pending.venue_key = None
+            pending.venue_name = None
+            pending.venue_address = None
+            pending.unknown_venue_name = None
+            pending.venue_save_decided = False
+            await _store_pending(state, pending)
+            await state.set_state(EventStates.waiting_venue_name)
+            await callback.answer()
+            if callback.message:
+                await callback.message.edit_reply_markup(reply_markup=None)
+                await _answer_for_pending(
+                    callback.message,
+                    state,
+                    pending,
+                    "Пришли правильное название площадки.",
+                )
+            return
+        await callback.answer("Неизвестное поле", show_alert=True)
+
+    @router.callback_query(F.data.startswith("regen:"))
+    async def regenerate(callback: CallbackQuery) -> None:
+        draft_id = callback.data.split(":", 1)[1]
+        draft = await services.database.get_draft(draft_id)
+        template = await services.templates.load()
+        if draft is None or template is None or callback.message is None:
+            await callback.answer("Черновик или шаблон не найден", show_alert=True)
+            return
+        await callback.answer("Делаю новый вариант…")
+        await services.database.update_draft_status(draft.id, DraftStatus.CREATING)
+        try:
+            result = await services.queue.run(
+                lambda: services.agent.regenerate_description(_agent_request(services, draft, previous=draft.description))
+            )
+            updated = draft.model_copy(update={"description": result.description, "agent_warnings": result.warnings})
+            built = services.builder.build(updated, template)
+        except CaptionTooLongError:
+            await services.database.update_draft_status(draft.id, DraftStatus.ERROR)
+            await _answer_for_draft(
+                callback.message,
+                services,
+                draft.id,
+                "Описание не помещается в caption. Попробуй отредактировать его вручную.",
+            )
+            return
+        except (AgentUnavailableError, AgentResponseError) as error:
+            logger.exception("Codex regeneration error for draft %s", draft.id)
+            await services.database.update_draft_status(draft.id, DraftStatus.ERROR)
+            await _answer_for_draft(callback.message, services, draft.id, agent_error_message(error))
+            return
+        await services.database.update_draft_description(draft.id, result.description, result.warnings)
+        await callback.message.edit_caption(caption=built.text, caption_entities=built.entities, reply_markup=draft_keyboard(draft.id))
+
+    @router.callback_query(F.data.startswith("edit:"))
+    async def edit_draft(callback: CallbackQuery, state: FSMContext) -> None:
+        draft_id = callback.data.split(":", 1)[1]
+        if await services.database.get_draft(draft_id) is None:
+            await callback.answer("Черновик не найден", show_alert=True)
+            return
+        await state.update_data(edit_draft_id=draft_id)
+        await state.set_state(EventStates.waiting_full_edit)
+        await callback.answer()
+        if callback.message:
+            await _answer_for_draft(
+                callback.message,
+                services,
+                draft_id,
+                "Отправь мне исправленный пост целиком.",
+            )
+
+    @router.message(EventStates.waiting_full_edit, F.text)
+    async def receive_full_edit(message: Message, state: FSMContext) -> None:
+        data = await state.get_data()
+        draft = await services.database.get_draft(data.get("edit_draft_id", ""))
+        template = await services.templates.load()
+        text = (message.text or "").strip()
+        if draft is None or template is None:
+            await state.clear()
+            await message.answer("Черновик или шаблон не найден. Пришли афишу ещё раз.")
+            return
+        await services.database.append_draft_message(draft.id, message.message_id)
+        if utf16_length(text) > services.settings.caption_limit:
+            await _answer_for_draft(
+                message,
+                services,
+                draft.id,
+                "Этот caption длиннее лимита Telegram. Сократи его и пришли ещё раз.",
+            )
+            return
+        entities = services.builder.reapply_known_entities(text, draft, template)
+        await services.database.update_draft_caption(draft.id, text)
+        await state.clear()
+        preview = await message.answer_photo(
+            photo=draft.image_file_id,
+            caption=text,
+            caption_entities=entities,
+            reply_markup=draft_keyboard(draft.id),
+        )
+        await services.database.append_draft_message(draft.id, preview.message_id)
+
+    @router.callback_query(F.data.startswith("verify:"))
+    async def verify_draft(callback: CallbackQuery, bot: Bot) -> None:
+        draft_id = callback.data.split(":", 1)[1]
+        await _finalize_draft(callback, bot, services.database, draft_id)
+
+    @router.callback_query(F.data.startswith("delete:"))
+    async def delete_draft(callback: CallbackQuery) -> None:
+        draft_id = callback.data.split(":", 1)[1]
+        await services.database.delete_draft(draft_id)
+        await callback.answer("Черновик удалён")
+        if callback.message:
+            await callback.message.delete()
+
+    @router.message(StateFilter(None), F.text)
+    async def text_without_poster(message: Message) -> None:
+        await message.answer("Сначала отправь афишу мероприятия.")
+
+    return router
+
+
+async def _enrich_or_advance(
+    message: Message,
+    state: FSMContext,
+    pending: PendingEvent,
+    services: AppServices,
+) -> None:
+    await _store_pending(state, pending)
+    if not pending.event_url:
+        await _advance_or_generate(message, state, services)
+        return
+    await _answer_for_pending(message, state, pending, "🔎 Читаю страницу события…")
+    try:
+        events = await services.sources.fetch(pending.event_url)
+    except SourcePageError as error:
+        logger.info("Source enrichment unavailable for message id=%s: %s", pending.telegram_message_id, type(error).__name__)
+        await _answer_for_pending(
+            message,
+            state,
+            pending,
+            "Не получилось заполнить всё по странице — уточню только недостающие данные.",
+        )
+        await _advance_or_generate(message, state, services)
+        return
+    if len(events) > 1:
+        await state.update_data(source_candidates=[event.model_dump(mode="json") for event in events])
+        await state.set_state(EventStates.waiting_source_choice)
+        await _answer_for_pending(
+            message,
+            state,
+            pending,
+            "На странице несколько сеансов. Выбери нужный:",
+            reply_markup=source_choice_keyboard(events),
+        )
+        return
+    pending = await services.enrichment.apply(pending, events[0])
+    logger.info(
+        "Source facts message id=%s provider=%s fields=%s date=%s time=%s",
+        pending.telegram_message_id,
+        pending.source_provider,
+        ",".join(pending.source_fields),
+        pending.date,
+        pending.time,
+    )
+    await _store_pending(state, pending)
+    await _advance_or_generate(message, state, services)
+
+
+async def _advance_or_generate(message: Message, state: FSMContext, services: AppServices) -> None:
+    pending = await _pending(state)
+    if not pending.event_url:
+        await state.set_state(EventStates.waiting_url)
+        await _answer_for_pending(
+            message,
+            state,
+            pending,
+            "🔗 Не вижу ссылку для поста. Пришли её следующим сообщением.",
+        )
+        return
+    if not pending.artist:
+        await state.set_state(EventStates.waiting_artist)
+        await _answer_for_pending(message, state, pending, "Кто выступает? Пришли название артиста.")
+        return
+    if not pending.date:
+        await state.set_state(EventStates.waiting_date)
+        await _answer_for_pending(message, state, pending, "Какая дата мероприятия?")
+        return
+    if pending.unknown_venue_name and not pending.venue_address:
+        await state.set_state(EventStates.waiting_venue_address)
+        await _answer_for_pending(
+            message,
+            state,
+            pending,
+            f"Не знаю эту площадку.\n\nПлощадка: «{pending.unknown_venue_name}»\n\nПришли её адрес.",
+        )
+        return
+    if not pending.venue_name:
+        await state.set_state(EventStates.waiting_venue_name)
+        await _answer_for_pending(message, state, pending, "На какой площадке будет мероприятие?")
+        return
+    if pending.source_enriched and not pending.source_confirmed:
+        await state.set_state(EventStates.waiting_source_confirmation)
+        await _answer_for_pending(
+            message,
+            state,
+            pending,
+            source_confirmation_text(pending),
+            reply_markup=source_confirmation_keyboard(),
+        )
+        return
+    if pending.unknown_venue_name and pending.venue_address and not pending.venue_save_decided:
+        await state.set_state(EventStates.waiting_venue_save)
+        await _answer_for_pending(
+            message,
+            state,
+            pending,
+            f"Сохранить площадку для будущих постов?\n\n"
+            f"{pending.venue_name} — {pending.venue_address}",
+            reply_markup=venue_save_keyboard(),
+        )
+        return
+    await state.clear()
+    await _generate_preview(message, pending, services)
+
+
+async def _generate_preview(message: Message, pending: PendingEvent, services: AppServices) -> None:
+    template = await services.templates.load()
+    if template is None:
+        await message.answer("Сначала настрой шаблон: /setup_template")
+        return
+    ahead = await services.queue.position()
+    if ahead:
+        await _answer_for_event(message, pending, f"Добавил в очередь. Перед тобой: {ahead}")
+    else:
+        await _answer_for_event(message, pending, "⚙️ Делаю пост…")
+    draft: EventDraft | None = None
+    try:
+        logger.info("Agent started for event message id=%s", pending.telegram_message_id)
+        result = await services.queue.run(lambda: services.agent.generate_event_post(_agent_request(services, pending)))
+        draft = await services.database.create_draft(
+            pending,
+            description=result.description,
+            age_restriction=result.age_restriction,
+            extra_info=result.extra_info,
+            warnings=result.warnings,
+        )
+        try:
+            built = services.builder.build(draft, template)
+        except CaptionTooLongError:
+            shorter = await services.queue.run(
+                lambda: services.agent.regenerate_description(
+                    _agent_request(services, pending, previous=result.description, shorten=True)
+                )
+            )
+            draft = draft.model_copy(update={"description": shorter.description, "agent_warnings": shorter.warnings})
+            built = services.builder.build(draft, template)
+            await services.database.update_draft_description(draft.id, shorter.description, shorter.warnings)
+        else:
+            await services.database.update_draft_description(draft.id, result.description, result.warnings)
+    except CaptionTooLongError:
+        logger.warning("Generated caption exceeds Telegram limit for event message %s", pending.telegram_message_id)
+        if draft:
+            await services.database.update_draft_status(draft.id, DraftStatus.ERROR)
+        await _answer_for_event(
+            message,
+            pending,
+            "Описание всё ещё не помещается в caption. Отредактируй его вручную короче.",
+        )
+        return
+    except (AgentUnavailableError, AgentResponseError) as error:
+        logger.exception("Agent failed for event message %s", pending.telegram_message_id)
+        if draft:
+            await services.database.update_draft_status(draft.id, DraftStatus.ERROR)
+        await _answer_for_event(message, pending, agent_error_message(error))
+        return
+    except Exception:
+        logger.exception("Draft generation failed for event message %s", pending.telegram_message_id)
+        if draft:
+            await services.database.update_draft_status(draft.id, DraftStatus.ERROR)
+        await _answer_for_event(message, pending, "Не получилось собрать черновик. Пришли афишу ещё раз.")
+        return
+    preview = await message.answer_photo(
+        photo=draft.image_file_id,
+        caption=built.text,
+        caption_entities=built.entities,
+        reply_markup=draft_keyboard(draft.id),
+    )
+    await services.database.append_draft_message(draft.id, preview.message_id)
+    logger.info("Draft %s is ready", draft.id)
+
+
+async def _pending(state: FSMContext) -> PendingEvent:
+    data = await state.get_data()
+    return PendingEvent.model_validate(data["pending"])
+
+
+async def _store_pending(state: FSMContext, pending: PendingEvent) -> None:
+    await state.update_data(pending=pending.model_dump(mode="json"))
+
+
+def _remember_message(pending: PendingEvent, message_id: int) -> None:
+    if message_id not in pending.workflow_message_ids:
+        pending.workflow_message_ids.append(message_id)
+
+
+async def _answer_for_event(
+    message: Message,
+    pending: PendingEvent,
+    text: str,
+    **kwargs: Any,
+) -> Message:
+    sent = await message.answer(text, **kwargs)
+    _remember_message(pending, sent.message_id)
+    return sent
+
+
+async def _answer_for_pending(
+    message: Message,
+    state: FSMContext,
+    pending: PendingEvent,
+    text: str,
+    **kwargs: Any,
+) -> Message:
+    sent = await _answer_for_event(message, pending, text, **kwargs)
+    await _store_pending(state, pending)
+    return sent
+
+
+async def _answer_for_draft(
+    message: Message,
+    services: AppServices,
+    draft_id: str,
+    text: str,
+    **kwargs: Any,
+) -> Message:
+    sent = await message.answer(text, **kwargs)
+    await services.database.append_draft_message(draft_id, sent.message_id)
+    return sent
+
+
+def _message_ids_to_delete(message_ids: list[int], *, keep_message_id: int) -> list[int]:
+    return list(dict.fromkeys(message_id for message_id in message_ids if message_id != keep_message_id))
+
+
+def _message_id_batches(message_ids: list[int], *, size: int = 100) -> list[list[int]]:
+    if size < 1:
+        raise ValueError("Batch size must be positive")
+    return [message_ids[index:index + size] for index in range(0, len(message_ids), size)]
+
+
+async def _finalize_draft(
+    callback: CallbackQuery,
+    bot: Bot,
+    database: Database,
+    draft_id: str,
+) -> None:
+    draft = await database.get_draft(draft_id)
+    if draft is None or callback.message is None:
+        await callback.answer("Черновик не найден", show_alert=True)
+        return
+    await database.append_draft_message(draft.id, callback.message.message_id)
+    draft = await database.get_draft(draft.id)
+    if draft is None:
+        await callback.answer("Черновик не найден", show_alert=True)
+        return
+    cleanup_ids = _message_ids_to_delete(
+        draft.workflow_message_ids,
+        keep_message_id=callback.message.message_id,
+    )
+    try:
+        for batch in _message_id_batches(cleanup_ids):
+            await bot.delete_messages(chat_id=callback.message.chat.id, message_ids=batch)
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except TelegramAPIError:
+        logger.exception("Could not finalize draft %s chat cleanup", draft.id)
+        await callback.answer("Не всё удалилось — нажми «Проверено» ещё раз", show_alert=True)
+        return
+    await database.update_draft_status(draft.id, DraftStatus.VERIFIED)
+    await callback.answer("Готово")
+
+
+def _agent_request(
+    services: AppServices,
+    event: PendingEvent | EventDraft,
+    *,
+    previous: str | None = None,
+    shorten: bool = False,
+) -> AgentRequest:
+    pending = event if isinstance(event, PendingEvent) else PendingEvent(
+        telegram_user_id=event.telegram_user_id,
+        telegram_message_id=event.telegram_message_id or 0,
+        photo_file_id=event.image_file_id,
+        local_image_path=event.local_image_path,
+        artist=event.artist,
+        date=event.date,
+        time=event.time,
+        venue_key=event.venue_key,
+        venue_name=event.venue_name,
+        venue_address=event.venue_address,
+        event_url=event.event_url,
+        source_url=event.source_url,
+        source_provider=event.source_provider,
+        source_description=event.source_description,
+        source_fetched_at=event.source_fetched_at,
+        source_fields=event.source_fields,
+        age_restriction=event.age_restriction,
+        source_enriched=bool(event.source_fields),
+        source_confirmed=True,
+    )
+    return AgentRequest(
+        event=pending,
+        image_path=Path(pending.local_image_path),
+        style_examples=_style_examples(services.settings.root_dir / "examples"),
+        previous_description=previous,
+        shorten=shorten,
+        # A draft can only be generated after the deterministic parser has all
+        # required event facts. There is no reason to spend time on web search.
+        allow_external_research=not pending.is_ready(),
+    )
+
+
+def _style_examples(directory: Path) -> str:
+    excerpts: list[str] = []
+    # Examples set tone only. A small representative excerpt keeps the prompt
+    # and model context focused on the current event.
+    remaining = 2_400
+    for path in sorted(directory.glob("*.txt")):
+        text = path.read_text(encoding="utf-8", errors="replace").strip()
+        if not text:
+            continue
+        excerpt = text[:remaining]
+        excerpts.append(f"[{path.name}]\n{excerpt}")
+        remaining -= len(excerpt)
+        if remaining <= 0:
+            break
+    return "\n\n".join(excerpts)

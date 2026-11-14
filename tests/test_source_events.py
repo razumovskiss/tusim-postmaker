@@ -1,0 +1,197 @@
+from datetime import datetime, timezone
+
+import pytest
+
+from app.models import PendingEvent
+from app.services.event_enrichment import EventEnrichmentService
+from app.services.source_events import SourceEvent, UnsupportedSourceError, parse_event_page
+
+
+YANDEX_HTML = """
+<html><head><script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "MusicEvent",
+  "name": "Большой концерт",
+  "startDate": "2026-11-28T20:30:00+03:00",
+  "performer": [{"@type": "MusicGroup", "name": "Тестовая группа"}],
+  "location": {
+    "@type": "Place",
+    "name": "Кроп Арена",
+    "address": {"@type": "PostalAddress", "streetAddress": "чужой адрес"}
+  },
+  "description": "Живой концерт без выдуманных фактов. 16+",
+  "image": ["https://example.com/poster.jpg"]
+}
+</script></head></html>
+"""
+
+
+QTICKETS_HTML = """
+<html><head>
+<meta property="og:title" content="Билеты на вечеринку Crazy Project PARTY, 18 октября 2026, МЁД. (Ростов-на-Дону)">
+<meta property="og:description" content="Музыкальная вечеринка. 18+">
+<meta property="og:image" content="https://cdn.qtickets.tech/poster.jpg">
+</head></html>
+"""
+
+
+def _pending(**updates) -> PendingEvent:
+    values = dict(
+        telegram_user_id=1,
+        telegram_message_id=2,
+        photo_file_id="photo",
+        local_image_path="poster.jpg",
+        event_url="https://afisha.yandex.ru/rostov-na-donu/concert/test",
+        source_url="https://afisha.yandex.ru/rostov-na-donu/concert/test",
+    )
+    values.update(updates)
+    return PendingEvent(**values)
+
+
+def test_parses_yandex_schema_event():
+    event = parse_event_page("https://afisha.yandex.ru/rostov-na-donu/concert/test", YANDEX_HTML)[0]
+
+    assert event.provider == "yandex_afisha"
+    assert event.artist == "Тестовая группа"
+    assert event.date == "28 ноября"
+    assert event.time == "20:30"
+    assert event.venue_name == "Кроп Арена"
+    assert event.venue_address == "чужой адрес"
+    assert event.age_restriction == "16+"
+
+
+def test_yandex_uses_selected_schedule_instead_of_stale_json_ld_range():
+    html = """
+    <meta property="og:title" content="Билеты на «МакSим» 03.03.2027 КСК концерт">
+    <script type="application/ld+json">{
+      "@type":"MusicEvent", "name":"МакSим",
+      "startDate":"2025-02-22T21:00:00.000Z",
+      "endDate":"2027-03-02T21:00:00.000Z"
+    }</script>
+    <script>window.state={"regularity":{"singleShowtime":"2027-03-03T20:00:00"}}</script>
+    """
+
+    event = parse_event_page("https://afisha.yandex.ru/event/test", html)[0]
+
+    assert event.date == "3 марта"
+    assert event.time == "20:00"
+
+
+def test_keeps_multiple_json_ld_sessions_for_user_choice():
+    html = """<script type="application/ld+json">[
+      {"@type":"Event","name":"Сеанс","startDate":"2026-12-01T18:00:00+03:00"},
+      {"@type":"Event","name":"Сеанс","startDate":"2026-12-01T21:00:00+03:00"}
+    ]</script>"""
+
+    events = parse_event_page("https://afisha.yandex.ru/event/test", html)
+
+    assert [event.time for event in events] == ["18:00", "21:00"]
+
+
+def test_parses_qtickets_open_graph_fallback():
+    event = parse_event_page("https://qtickets.ru/event/123", QTICKETS_HTML)[0]
+
+    assert event.provider == "qtickets"
+    assert event.artist == "Crazy Project PARTY"
+    assert event.date == "18 октября"
+    assert event.time is None
+    assert event.venue_name == "МЁД"
+    assert event.age_restriction == "18+"
+
+
+def test_rejects_non_allowlisted_source():
+    with pytest.raises(UnsupportedSourceError):
+        parse_event_page("https://example.com/event", YANDEX_HTML)
+
+
+@pytest.mark.asyncio
+async def test_enrichment_uses_known_venue_and_page_facts(venue_service):
+    source = parse_event_page("https://afisha.yandex.ru/rostov-na-donu/concert/test", YANDEX_HTML)[0]
+    enriched = await EventEnrichmentService(venue_service).apply(_pending(), source)
+
+    assert enriched.artist == "Тестовая группа"
+    assert enriched.date == "28 ноября"
+    assert enriched.time == "20:30"
+    assert enriched.venue_key == "krop"
+    assert enriched.venue_name == "Кроп Арена"
+    assert enriched.venue_address == "ул. 14-я Линия, 84"
+    assert enriched.source_enriched is True
+    assert enriched.source_confirmed is False
+    assert enriched.venue_save_decided is True
+
+
+@pytest.mark.asyncio
+async def test_explicit_user_facts_win_over_source(venue_service):
+    source = SourceEvent(
+        provider="yandex_afisha",
+        source_url="https://afisha.yandex.ru/event",
+        artist="Со страницы",
+        date="28 ноября 2026",
+        time="20:30",
+        venue_name="Кроп Арена",
+        venue_address="чужой адрес",
+        fetched_at=datetime.now(timezone.utc),
+    )
+    pending = _pending(
+        artist="От пользователя",
+        date="29 ноября",
+        time="21:00",
+        user_fields=["artist", "date", "time"],
+    )
+
+    enriched = await EventEnrichmentService(venue_service).apply(pending, source)
+
+    assert enriched.artist == "От пользователя"
+    assert enriched.date == "29 ноября"
+    assert enriched.time == "21:00"
+
+
+@pytest.mark.asyncio
+async def test_unknown_source_venue_reuses_page_address(venue_service):
+    source = SourceEvent(
+        provider="qtickets",
+        source_url="https://qtickets.ru/event/123",
+        artist="Артист",
+        date="1 декабря 2026",
+        venue_name="Новая площадка",
+        venue_address="ул. Новая, 1",
+    )
+
+    enriched = await EventEnrichmentService(venue_service).apply(_pending(), source)
+
+    assert enriched.unknown_venue_name == "Новая площадка"
+    assert enriched.venue_address == "ул. Новая, 1"
+    assert enriched.venue_save_decided is False
+
+
+@pytest.mark.asyncio
+async def test_source_provenance_is_persisted_with_draft(database):
+    fetched_at = datetime.now(timezone.utc)
+    pending = _pending(
+        artist="Артист",
+        date="1 декабря 2026",
+        time="20:00",
+        venue_name="Площадка",
+        venue_address="ул. Новая, 1",
+        source_provider="qtickets",
+        source_description="Проверенное описание страницы.",
+        source_fetched_at=fetched_at,
+        source_fields=["artist", "date", "venue_name"],
+        age_restriction="16+",
+    )
+
+    draft = await database.create_draft(
+        pending,
+        description="Описание.",
+        age_restriction=None,
+        extra_info=None,
+        warnings=[],
+    )
+    restored = await database.get_draft(draft.id)
+
+    assert restored.source_provider == "qtickets"
+    assert restored.source_description == "Проверенное описание страницы."
+    assert restored.source_fetched_at == fetched_at
+    assert restored.source_fields == ["artist", "date", "venue_name"]
+    assert restored.age_restriction == "16+"

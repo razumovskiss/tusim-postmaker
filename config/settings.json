@@ -1,0 +1,6 @@
+{
+  "city": "Ростов-на-Дону",
+  "default_time": "19:00",
+  "caption_limit": 1024,
+  "max_active_generations": 1
+}
