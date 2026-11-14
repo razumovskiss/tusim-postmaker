@@ -33,10 +33,14 @@ class ParsedCaption(BaseModel):
     unknown_venue_name: str | None = None
 
 
+DEFAULT_CITY = "Ростов-на-Дону"
+
+
 class PendingEvent(BaseModel):
     """Facts collected before the draft is handed to Codex."""
 
     telegram_user_id: int
+    city: str = DEFAULT_CITY
     telegram_message_id: int
     photo_file_id: str
     local_image_path: str
@@ -68,6 +72,7 @@ class PendingEvent(BaseModel):
 class EventDraft(BaseModel):
     id: str
     telegram_user_id: int
+    city: str = DEFAULT_CITY
     telegram_message_id: int | None = None
     artist: str
     date: str

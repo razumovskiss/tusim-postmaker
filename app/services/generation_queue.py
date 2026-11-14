@@ -9,7 +9,7 @@ Result = TypeVar("Result")
 
 
 class GenerationQueue:
-    """A non-blocking, one-at-a-time gate for costly local Codex calls."""
+    """Run generation jobs one at a time and release the slot on failure."""
 
     def __init__(self) -> None:
         self._lock = asyncio.Lock()

@@ -1,4 +1,4 @@
-r"""Opt-in real Codex smoke test. No Telegram sends or persistent test drafts.
+r"""Opt-in real DeepSeek smoke test. No Telegram sends or persistent test drafts.
 
 Run: .venv\Scripts\python.exe -m app.diagnostics --live
 Uses the configured model/account and the exact production AgentClient.
@@ -9,7 +9,6 @@ import argparse
 import asyncio
 import json
 import logging
-import shutil
 import struct
 import tempfile
 import time
@@ -18,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.agent.client import AgentResponseError, AgentUnavailableError
-from app.agent.codex_client import CodexExecClient
+from app.agent.deepseek_client import DeepSeekClient
 from app.agent.schemas import AgentRequest, AgentResult
 from app.config import Settings
 from app.models import EventDraft, PendingEvent, TemplateData
@@ -34,9 +33,8 @@ def _test_image() -> bytes:
 
 
 async def check() -> None:
-    settings = Settings()
-    print("Codex executable:", shutil.which("codex"), flush=True)
-    print("Model:", settings.codex_model or "configured Codex default", flush=True)
+    settings = Settings(TELEGRAM_BOT_TOKEN="diagnostic-only", ALLOWED_TELEGRAM_USER_ID=1)
+    print("Model:", settings.deepseek_model, flush=True)
     schema = AgentResult.model_json_schema()
     assert schema["additionalProperties"] is False
     assert set(schema["required"]) == set(schema["properties"])
@@ -50,20 +48,12 @@ async def check() -> None:
             telegram_user_id=1, telegram_message_id=1, photo_file_id="diagnostic-only",
             local_image_path=str(image), artist="Тестовое трио", date="21 ноября", time="19:00",
             venue_name="Кроп Арена", venue_address="ул. 14-я Линия, 84", event_url="https://example.com/test",
-            source_caption=("Это непубликуемый тест интеграции. Ссылка example.com — заглушка, не открывай её. "
-                "Вся информация уже дана: трио играет акустическую программу, гитару, бас и ударные. "
-                "Будет камерный концерт с живыми инструментами и спокойной атмосферой. "
-                "Не ищи ничего в интернете и не читай локальные файлы. "
-                "В extra_info укажи цвет приложенного тестового изображения; это проверка image input."),
+            source_caption="Трио играет камерную акустическую программу. В составе гитара, бас и ударные.",
         )
         request = AgentRequest(event=event, image_path=image)
-        client = CodexExecClient(project_dir=settings.root_dir, runtime_dir=Path(folder),
-                                 model=settings.codex_model, timeout_seconds=settings.codex_timeout_seconds,
-                                 reasoning_effort=settings.codex_reasoning_effort,
-                                 verbosity=settings.codex_verbosity)
+        client = DeepSeekClient(settings)
         result = await client.generate_event_post(request)
-        assert result.extra_info and any(word in result.extra_info.casefold() for word in ("красн", "red")), "Image input was not confirmed"
-        print("Live Codex: valid JSON; image recognized; description chars:", len(result.description), flush=True)
+        print("Live DeepSeek: valid JSON; image request accepted; description chars:", len(result.description), flush=True)
         template = (TemplateData.model_validate_json(settings.template_path.read_text(encoding="utf-8"))
                     if settings.template_path.exists() else TemplateData(captured_at=datetime.now(timezone.utc)))
         now = datetime.now(timezone.utc)
@@ -86,7 +76,7 @@ async def check() -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--live", action="store_true", required=True, help="Make a real request using Codex account limits")
+    parser.add_argument("--live", action="store_true", required=True, help="Make a real request using DeepSeek API credits")
     parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     try:

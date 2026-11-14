@@ -1,17 +1,24 @@
 from __future__ import annotations
 
+import asyncio
+import weakref
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from typing import Any
 
 from aiogram import BaseMiddleware
+from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message, TelegramObject
+
+from app.db.database import Database
+from app.models import DEFAULT_CITY
 
 
 class AllowedUserMiddleware(BaseMiddleware):
-    """Drop every update outside the one local editor's allowlist."""
-
-    def __init__(self, allowed_user_id: int) -> None:
-        self._allowed_user_id = allowed_user_id
+    def __init__(self, owner_id: int, database: Database) -> None:
+        self.owner_id = owner_id
+        self.database = database
+        self._locks: weakref.WeakValueDictionary[tuple[int, int], asyncio.Lock] = weakref.WeakValueDictionary()
 
     async def __call__(
         self,
@@ -19,6 +26,40 @@ class AllowedUserMiddleware(BaseMiddleware):
         event: Message | CallbackQuery,
         data: dict[str, Any],
     ) -> Any:
-        if event.from_user is None or event.from_user.id != self._allowed_user_id:
+        user = event.from_user
+        message = event.message if isinstance(event, CallbackQuery) else event
+        if user is None or not isinstance(message, Message) or message.chat.type != "private":
             return None
-        return await handler(event, data)
+        is_owner = user.id == self.owner_id
+        city = DEFAULT_CITY if is_owner else await self.database.editor_city(user.id)
+        if city is None:
+            return None
+        data.update(editor_city=city, is_owner=is_owner)
+
+        state: FSMContext = data["state"]
+        job_id = None
+        if isinstance(event, CallbackQuery):
+            if (event.data or "").startswith(("source:", "venue:")):
+                job_id = await self.database.request_for_prompt(user.id, message.message_id)
+                if job_id is None:
+                    await event.answer("Эта карточка устарела.", show_alert=True)
+                    return None
+        elif message.photo and data.get("raw_state") != "EventStates:waiting_template":
+            job_id = message.message_id
+        elif message.reply_to_message and not (message.text or "").startswith("/"):
+            job_id = await self.database.request_for_prompt(user.id, message.reply_to_message.message_id)
+
+        if job_id is None:
+            return await handler(event, data)
+        state = FSMContext(state.storage, replace(state.key, destiny=f"poster:{job_id}"))
+        key = (user.id, job_id)
+        lock = self._locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            raw_state = await state.get_state()
+            if isinstance(event, CallbackQuery):
+                current = (await state.get_data()).get("prompt_message_id")
+                if current != message.message_id or raw_state is None:
+                    await event.answer("Эта карточка уже обработана.", show_alert=True)
+                    return None
+            data.update(state=state, raw_state=raw_state)
+            return await handler(event, data)

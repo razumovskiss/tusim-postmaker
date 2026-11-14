@@ -20,6 +20,9 @@ class Settings(BaseSettings):
 
     telegram_bot_token: SecretStr = Field(alias="TELEGRAM_BOT_TOKEN")
     allowed_telegram_user_id: int = Field(alias="ALLOWED_TELEGRAM_USER_ID")
+    deepseek_api_key: SecretStr | None = Field(default=None, alias="DEEPSEEK_API_KEY")
+    deepseek_model: str = Field(default="deepseek-v4.1-flash-1017", alias="DEEPSEEK_MODEL")
+    deepseek_timeout_seconds: int = Field(default=75, ge=15, le=300, alias="DEEPSEEK_TIMEOUT_SECONDS")
     codex_model: str | None = Field(default=None, alias="CODEX_MODEL")
     codex_reasoning_effort: str = Field(default="low", alias="CODEX_REASONING_EFFORT")
     codex_verbosity: str = Field(default="low", alias="CODEX_VERBOSITY")

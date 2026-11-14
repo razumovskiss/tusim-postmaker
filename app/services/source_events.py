@@ -92,7 +92,8 @@ class _PageParser(HTMLParser):
 def _validate_source_url(url: str) -> str:
     parsed = urlparse(url)
     host = (parsed.hostname or "").casefold()
-    if parsed.scheme.casefold() != "https" or host not in ALLOWED_SOURCE_HOSTS:
+    is_qtickets_event = host == "qtickets.events" or host.endswith(".qtickets.events")
+    if parsed.scheme.casefold() != "https" or not (host in ALLOWED_SOURCE_HOSTS or is_qtickets_event):
         raise UnsupportedSourceError("Поддерживаются только HTTPS-ссылки QTickets и Яндекс Афиши.")
     if parsed.username or parsed.password or parsed.port not in (None, 443):
         raise UnsupportedSourceError("Недопустимый формат ссылки на событие.")

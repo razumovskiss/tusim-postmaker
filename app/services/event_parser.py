@@ -21,7 +21,7 @@ class EventParser:
         self._venues = venues
         self._default_time = default_time
 
-    async def parse(self, caption: str | None) -> ParsedCaption:
+    async def parse(self, caption: str | None, *, city: str | None = None) -> ParsedCaption:
         raw = (caption or "").strip()
         spans: list[tuple[int, int]] = []
         url_match = URL_RE.search(raw)
@@ -31,7 +31,8 @@ class EventParser:
             if match:
                 spans.append(match.span())
 
-        venue_result = await self._venues.find_in_text(raw)
+        venues = self._venues.for_city(city) if city else self._venues
+        venue_result = await venues.find_in_text(raw)
         venue = None
         if venue_result:
             venue, venue_span = venue_result

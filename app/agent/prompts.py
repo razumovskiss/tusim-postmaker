@@ -58,7 +58,7 @@ def build_prompt(request: AgentRequest, *, regenerate: bool) -> str:
     )
     examples = request.style_examples or ""
     previous = request.previous_description or ""
-    return f"""Ты — редактор Telegram-канала ТУСИМ о событиях Ростова-на-Дону.
+    return f"""Ты — редактор Telegram-канала ТУСИМ. Город события: {event.city}.
 
 {mode}
 

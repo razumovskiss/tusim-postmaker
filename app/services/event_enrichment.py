@@ -30,7 +30,8 @@ class EventEnrichmentService:
             applied.append("time")
 
         if source.venue_name and "venue" not in pending.user_fields:
-            known = await self._venues.find(source.venue_name)
+            venues = self._venues.for_city(pending.city)
+            known = await venues.find(source.venue_name)
             if known:
                 updates.update(
                     venue_key=known.key,

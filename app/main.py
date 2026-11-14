@@ -9,7 +9,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.fsm.storage.memory import MemoryStorage
 from pydantic import ValidationError
 
-from app.agent.codex_client import CodexExecClient
+from app.agent.deepseek_client import DeepSeekClient
 from app.bot.handlers import build_router
 from app.config import Settings
 from app.container import AppServices
@@ -38,7 +38,7 @@ async def run() -> None:
     try:
         settings = Settings()
     except ValidationError:
-        print("Create .env from .env.example and fill TELEGRAM_BOT_TOKEN and ALLOWED_TELEGRAM_USER_ID.")
+        print("Fill TELEGRAM_BOT_TOKEN and ALLOWED_TELEGRAM_USER_ID in .env.")
         raise SystemExit(2)
     configure_logging(settings)
     logger = logging.getLogger(__name__)
@@ -58,14 +58,7 @@ async def run() -> None:
         builder=PostBuilder(settings.caption_limit),
         images=ImageService(settings.images_dir),
         queue=GenerationQueue(),
-        agent=CodexExecClient(
-            project_dir=settings.root_dir,
-            runtime_dir=settings.runtime_dir,
-            model=settings.codex_model,
-            timeout_seconds=settings.codex_timeout_seconds,
-            reasoning_effort=settings.codex_reasoning_effort,
-            verbosity=settings.codex_verbosity,
-        ),
+        agent=DeepSeekClient(settings),
     )
     bot = Bot(token=settings.telegram_bot_token.get_secret_value(), default=DefaultBotProperties())
     dispatcher = Dispatcher(storage=MemoryStorage())

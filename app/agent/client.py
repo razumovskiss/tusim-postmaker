@@ -20,6 +20,12 @@ def agent_error_message(error: AgentUnavailableError | AgentResponseError) -> st
     if isinstance(error, AgentResponseError):
         return "❌ Агент дважды вернул ответ неверного формата. Попробуй повторить запрос."
     messages = {
+        "api_auth": "❌ API DeepSeek не авторизован. Проверь DEEPSEEK_API_KEY в .env.",
+        "api_quota": "❌ API DeepSeek ограничил запросы. Проверь баланс и лимиты.",
+        "api_model": "❌ Модель DeepSeek недоступна. Проверь DEEPSEEK_MODEL в .env.",
+        "api_timeout": "❌ DeepSeek не успел ответить. Повтори запрос.",
+        "api_network": "❌ Не удалось соединиться с API DeepSeek. Проверь подключение.",
+        "api_request": "❌ API DeepSeek отклонил запрос. Код ошибки записан в журнале.",
         "schema": "❌ Codex отклонил формат запроса. Это ошибка интеграции в приложении; повторный вход не поможет.",
         "auth": "❌ Codex требует входа. Открой терминал и выполни codex login через ChatGPT.",
         "timeout": "❌ Codex не успел ответить за отведённое время. Повтори запрос или увеличь CODEX_TIMEOUT_SECONDS.",

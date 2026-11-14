@@ -7,7 +7,7 @@ from pathlib import Path
 
 import aiosqlite
 
-from app.models import DraftStatus, EventDraft, PendingEvent, TemplateData, Venue
+from app.models import DEFAULT_CITY, DraftStatus, EventDraft, PendingEvent, TemplateData, Venue
 
 
 def _now() -> datetime:
@@ -59,6 +59,20 @@ class Database:
                 aliases_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS editors (
+                user_id INTEGER PRIMARY KEY, city TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS cities (
+                normalized_name TEXT PRIMARY KEY, display_name TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS request_prompts (
+                user_id INTEGER NOT NULL, message_id INTEGER NOT NULL, request_id INTEGER NOT NULL,
+                PRIMARY KEY(user_id, message_id)
+            );
+            CREATE TABLE IF NOT EXISTS city_venues (
+                city TEXT NOT NULL, key TEXT NOT NULL, payload TEXT NOT NULL,
+                PRIMARY KEY(city, key)
+            );
             CREATE TABLE IF NOT EXISTS templates (
                 id INTEGER PRIMARY KEY CHECK (id = 1), json_data TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -67,6 +81,7 @@ class Database:
         )
         columns = {row[1] for row in await (await self.connection.execute("PRAGMA table_info(drafts)")).fetchall()}
         migrations = {
+            "city": "ALTER TABLE drafts ADD COLUMN city TEXT NOT NULL DEFAULT 'Ростов-на-Дону'",
             "source_provider": "ALTER TABLE drafts ADD COLUMN source_provider TEXT",
             "source_description": "ALTER TABLE drafts ADD COLUMN source_description TEXT",
             "source_fetched_at": "ALTER TABLE drafts ADD COLUMN source_fetched_at TEXT",
@@ -82,6 +97,71 @@ class Database:
             WHERE workflow_message_ids_json='[]' AND telegram_message_id IS NOT NULL"""
         )
         await self.connection.commit()
+
+    async def editor_city(self, user_id: int) -> str | None:
+        async with self.connection.execute("SELECT city FROM editors WHERE user_id=?", (user_id,)) as cursor:
+            row = await cursor.fetchone()
+        return row["city"] if row else None
+
+    async def canonical_city(self, name: str) -> str:
+        if name.casefold() == DEFAULT_CITY.casefold():
+            return DEFAULT_CITY
+        async with self.connection.execute(
+            """INSERT INTO cities VALUES (?,?)
+            ON CONFLICT(normalized_name) DO UPDATE SET normalized_name=excluded.normalized_name
+            RETURNING display_name""",
+            (name.casefold(), name),
+        ) as cursor:
+            row = await cursor.fetchone()
+        await self.connection.commit()
+        return row["display_name"]
+
+    async def set_editor(self, user_id: int, city: str | None) -> None:
+        if city is None:
+            await self.connection.execute("DELETE FROM editors WHERE user_id=?", (user_id,))
+        else:
+            await self.connection.execute(
+                "INSERT INTO editors VALUES (?,?) ON CONFLICT(user_id) DO UPDATE SET city=excluded.city",
+                (user_id, city),
+            )
+        await self.connection.commit()
+
+    async def list_editors(self) -> list[tuple[int, str]]:
+        async with self.connection.execute("SELECT user_id,city FROM editors ORDER BY user_id") as cursor:
+            return [(row["user_id"], row["city"]) for row in await cursor.fetchall()]
+
+    async def remember_prompt(self, user_id: int, message_id: int, request_id: int) -> None:
+        await self.connection.execute(
+            "INSERT OR REPLACE INTO request_prompts VALUES (?,?,?)", (user_id, message_id, request_id)
+        )
+        await self.connection.commit()
+
+    async def request_for_prompt(self, user_id: int, message_id: int) -> int | None:
+        async with self.connection.execute(
+            "SELECT request_id FROM request_prompts WHERE user_id=? AND message_id=?", (user_id, message_id)
+        ) as cursor:
+            row = await cursor.fetchone()
+        return row["request_id"] if row else None
+
+    async def list_city_venues(self, city: str) -> list[Venue]:
+        if city == DEFAULT_CITY:
+            return await self.list_venues()
+        async with self.connection.execute(
+            "SELECT payload FROM city_venues WHERE city=? ORDER BY key", (city,)
+        ) as cursor:
+            return [Venue.model_validate_json(row["payload"]) for row in await cursor.fetchall()]
+
+    async def insert_city_venue(self, city: str, venue: Venue) -> bool:
+        params = (city, venue.key, venue.model_dump_json())
+        sql = "INSERT OR IGNORE INTO city_venues VALUES (?,?,?)"
+        if city == DEFAULT_CITY:
+            now = _now().isoformat()
+            sql = "INSERT OR IGNORE INTO venues VALUES (?,?,?,?,?,?)"
+            params = (venue.key, venue.name, venue.address, json.dumps(venue.aliases), now, now)
+        async with self.connection.execute(sql, params) as cursor:
+            inserted = cursor.rowcount == 1
+        await self.connection.commit()
+        return inserted
 
     async def seed_venues(self, venues: list[Venue]) -> None:
         now = _now().isoformat()
@@ -100,8 +180,8 @@ class Database:
             (new_name, now, key, old_name),
         )
         await self.connection.execute(
-            "UPDATE drafts SET venue_name=?,updated_at=? WHERE venue_key=? AND venue_name=?",
-            (new_name, now, key, old_name),
+            "UPDATE drafts SET venue_name=?,updated_at=? WHERE venue_key=? AND venue_name=? AND city=?",
+            (new_name, now, key, old_name, DEFAULT_CITY),
         )
         await self.connection.commit()
 
@@ -140,7 +220,7 @@ class Database:
         now = _now()
         draft = EventDraft(
             id=str(uuid.uuid4()), telegram_user_id=pending.telegram_user_id,
-            telegram_message_id=pending.telegram_message_id, artist=pending.artist or "",
+            telegram_message_id=pending.telegram_message_id, city=pending.city, artist=pending.artist or "",
             date=pending.date or "", time=pending.time, venue_key=pending.venue_key,
             venue_name=pending.venue_name or "", venue_address=pending.venue_address or "",
             event_url=pending.event_url or "", source_url=pending.source_url,
@@ -153,9 +233,9 @@ class Database:
             created_at=now, updated_at=now,
         )
         await self.connection.execute(
-            """INSERT INTO drafts (id,telegram_user_id,telegram_message_id,artist,date_display,time_display,venue_key,venue_name,venue_address,event_url,source_url,source_provider,source_description,source_fetched_at,source_fields_json,description,age_restriction,extra_info,agent_warnings_json,image_file_id,local_image_path,status,caption_text,workflow_message_ids_json,created_at,updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (draft.id,draft.telegram_user_id,draft.telegram_message_id,draft.artist,draft.date,draft.time,draft.venue_key,draft.venue_name,draft.venue_address,draft.event_url,draft.source_url,draft.source_provider,draft.source_description,draft.source_fetched_at.isoformat() if draft.source_fetched_at else None,json.dumps(draft.source_fields,ensure_ascii=False),draft.description,draft.age_restriction,draft.extra_info,json.dumps(draft.agent_warnings,ensure_ascii=False),draft.image_file_id,draft.local_image_path,draft.status.value,None,json.dumps(draft.workflow_message_ids),draft.created_at.isoformat(),draft.updated_at.isoformat()),
+            """INSERT INTO drafts (id,telegram_user_id,telegram_message_id,city,artist,date_display,time_display,venue_key,venue_name,venue_address,event_url,source_url,source_provider,source_description,source_fetched_at,source_fields_json,description,age_restriction,extra_info,agent_warnings_json,image_file_id,local_image_path,status,caption_text,workflow_message_ids_json,created_at,updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (draft.id,draft.telegram_user_id,draft.telegram_message_id,draft.city,draft.artist,draft.date,draft.time,draft.venue_key,draft.venue_name,draft.venue_address,draft.event_url,draft.source_url,draft.source_provider,draft.source_description,draft.source_fetched_at.isoformat() if draft.source_fetched_at else None,json.dumps(draft.source_fields,ensure_ascii=False),draft.description,draft.age_restriction,draft.extra_info,json.dumps(draft.agent_warnings,ensure_ascii=False),draft.image_file_id,draft.local_image_path,draft.status.value,None,json.dumps(draft.workflow_message_ids),draft.created_at.isoformat(),draft.updated_at.isoformat()),
         )
         await self.connection.commit()
         return draft
@@ -165,7 +245,7 @@ class Database:
         if row is None:
             return None
         return EventDraft(
-            id=row["id"], telegram_user_id=row["telegram_user_id"], telegram_message_id=row["telegram_message_id"], artist=row["artist"], date=row["date_display"], time=row["time_display"], venue_key=row["venue_key"], venue_name=row["venue_name"], venue_address=row["venue_address"], event_url=row["event_url"], source_url=row["source_url"], source_provider=row["source_provider"], source_description=row["source_description"], source_fetched_at=datetime.fromisoformat(row["source_fetched_at"]) if row["source_fetched_at"] else None, source_fields=json.loads(row["source_fields_json"] or "[]"), description=row["description"], age_restriction=row["age_restriction"], extra_info=row["extra_info"], agent_warnings=json.loads(row["agent_warnings_json"]), image_file_id=row["image_file_id"], local_image_path=row["local_image_path"], status=DraftStatus(row["status"]), caption_text=row["caption_text"], workflow_message_ids=json.loads(row["workflow_message_ids_json"] or "[]"), created_at=datetime.fromisoformat(row["created_at"]), updated_at=datetime.fromisoformat(row["updated_at"]),
+            id=row["id"], telegram_user_id=row["telegram_user_id"], telegram_message_id=row["telegram_message_id"], city=row["city"], artist=row["artist"], date=row["date_display"], time=row["time_display"], venue_key=row["venue_key"], venue_name=row["venue_name"], venue_address=row["venue_address"], event_url=row["event_url"], source_url=row["source_url"], source_provider=row["source_provider"], source_description=row["source_description"], source_fetched_at=datetime.fromisoformat(row["source_fetched_at"]) if row["source_fetched_at"] else None, source_fields=json.loads(row["source_fields_json"] or "[]"), description=row["description"], age_restriction=row["age_restriction"], extra_info=row["extra_info"], agent_warnings=json.loads(row["agent_warnings_json"]), image_file_id=row["image_file_id"], local_image_path=row["local_image_path"], status=DraftStatus(row["status"]), caption_text=row["caption_text"], workflow_message_ids=json.loads(row["workflow_message_ids_json"] or "[]"), created_at=datetime.fromisoformat(row["created_at"]), updated_at=datetime.fromisoformat(row["updated_at"]),
         )
 
     async def append_draft_message(self, draft_id: str, message_id: int) -> None:
