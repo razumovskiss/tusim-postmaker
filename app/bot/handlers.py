@@ -9,7 +9,7 @@ from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, ForceReply, Message
+from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardMarkup, Message, ReplyKeyboardRemove
 
 from app.agent.client import AgentResponseError, AgentUnavailableError, agent_error_message
 from app.agent.schemas import AgentRequest
@@ -218,12 +218,16 @@ def build_router(services: AppServices) -> Router:
         pending = await _pending(state)
         _remember_message(pending, message.message_id)
         date_match = DATE_RE.search(message.text or "")
-        if not date_match:
-            await _answer_for_pending(message, services.database, state, pending, "Какая дата мероприятия?")
-            return
-        pending.date = date_match.group(0).strip()
-        pending.user_fields = list(dict.fromkeys([*pending.user_fields, "date"]))
         time_match = TIME_RE.search(message.text or "")
+        if not date_match and not time_match:
+            await _answer_for_pending(
+                message, services.database, state, pending,
+                "Пришли дату, время или оба значения, например: 22 ноября, 19:00.",
+            )
+            return
+        if date_match:
+            pending.date = date_match.group(0).strip()
+            pending.user_fields = list(dict.fromkeys([*pending.user_fields, "date"]))
         if time_match:
             pending.time = time_match.group(0)
             pending.user_fields = list(dict.fromkeys([*pending.user_fields, "time"]))
@@ -360,7 +364,7 @@ def build_router(services: AppServices) -> Router:
                     callback.message,
                     services.database, state,
                     pending,
-                    "Пришли правильную дату и, если нужно, время.",
+                    "Пришли правильную дату, время или оба значения. То, что не укажешь, оставлю без изменений.",
                 )
             return
         if field == "venue":
@@ -502,7 +506,10 @@ async def _enrich_or_advance(
     if not pending.event_url:
         await _advance_or_generate(message, state, services)
         return
-    await _answer_for_pending(message, services.database, state, pending, "🔎 Читаю страницу события…")
+    await _answer_for_pending(
+        message, services.database, state, pending, "🔎 Читаю страницу события…",
+        reply_markup=ReplyKeyboardRemove(),
+    )
     try:
         events = await services.sources.fetch(pending.event_url)
     except SourcePageError as error:
@@ -512,6 +519,7 @@ async def _enrich_or_advance(
             services.database, state,
             pending,
             "Не получилось заполнить всё по странице — уточню только недостающие данные.",
+            reply_markup=ReplyKeyboardRemove(),
         )
         await _advance_or_generate(message, state, services)
         return
@@ -686,8 +694,18 @@ async def _answer_for_event(
     text: str,
     **kwargs: Any,
 ) -> Message:
+    # Reset the previous reply UI before attaching inline buttons: Telegram
+    # accepts only one reply_markup type when sending a message.
+    inline_keyboard = kwargs.get("reply_markup")
+    if isinstance(inline_keyboard, InlineKeyboardMarkup):
+        kwargs["reply_markup"] = ReplyKeyboardRemove()
+    else:
+        inline_keyboard = None
+        kwargs.setdefault("reply_markup", ReplyKeyboardRemove())
     sent = await message.answer(text, **kwargs)
     _remember_message(pending, sent.message_id)
+    if inline_keyboard is not None:
+        await sent.edit_reply_markup(reply_markup=inline_keyboard)
     return sent
 
 
