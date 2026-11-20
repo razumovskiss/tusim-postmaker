@@ -5,6 +5,7 @@ class EventStates(StatesGroup):
     waiting_source_choice = State()
     waiting_source_confirmation = State()
     waiting_source_city = State()
+    waiting_source_artist = State()
     cancelling = State()
     waiting_url = State()
     waiting_artist = State()

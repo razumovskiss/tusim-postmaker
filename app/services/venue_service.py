@@ -2,17 +2,11 @@ from __future__ import annotations
 
 import json
 import re
-import unicodedata
 from pathlib import Path
 
 from app.db.database import Database
 from app.models import DEFAULT_CITY, Venue
-
-
-def normalize_venue_key(value: str) -> str:
-    normalized = unicodedata.normalize("NFKC", value).casefold().replace("ё", "е")
-    normalized = re.sub(r"[^\wа-я]+", "-", normalized, flags=re.IGNORECASE)
-    return normalized.strip("-")
+from app.services.event_address import normalize_venue_key, same_venue_address
 
 
 class VenueService:
@@ -36,14 +30,17 @@ class VenueService:
     async def list_venues(self) -> list[Venue]:
         return await self._database.list_city_venues(self.city)
 
-    async def find(self, value: str) -> Venue | None:
+    async def find(self, value: str, *, address: str | None = None) -> Venue | None:
         needle = normalize_venue_key(value)
-        for venue in await self.list_venues():
-            if any(normalize_venue_key(candidate) == needle for candidate in [venue.key, venue.name, *venue.aliases]):
-                return venue
-        return None
+        matches = [
+            venue for venue in await self.list_venues()
+            if any(normalize_venue_key(candidate) == needle for candidate in [venue.key, venue.name, *venue.aliases])
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        return next((venue for venue in matches if address and same_venue_address(venue.address, address, self.city)), None)
 
-    async def find_in_text(self, text: str) -> tuple[Venue, tuple[int, int]] | None:
+    async def find_in_text(self, text: str) -> tuple[Venue | None, tuple[int, int]] | None:
         candidates: list[tuple[int, Venue, tuple[int, int]]] = []
         for venue in await self.list_venues():
             for alias in [venue.name, *venue.aliases]:
@@ -53,16 +50,16 @@ class VenueService:
         if not candidates:
             return None
         _, venue, span = max(candidates, key=lambda candidate: candidate[0])
-        return venue, span
+        return (None if any(other_span == span and other.key != venue.key for _, other, other_span in candidates)
+                else venue), span
 
     async def add_custom_venue(self, name: str, address: str) -> Venue:
         name_key = normalize_venue_key(name)
         base_key = name_key or "venue"
-        address_key = normalize_venue_key(address)
         while True:
             venues = await self.list_venues()
             for existing in venues:
-                if normalize_venue_key(existing.name) == name_key and normalize_venue_key(existing.address) == address_key:
+                if normalize_venue_key(existing.name) == name_key and same_venue_address(existing.address, address, self.city):
                     return existing
             occupied = {venue.key for venue in venues}
             key, suffix = base_key, 1

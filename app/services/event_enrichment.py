@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import re
-
 from app.models import PendingEvent
-from app.services.source_events import SourceEvent, address_city, bare_city, same_event_date
+from app.services.event_address import same_venue_address
+from app.services.source_events import SourceEvent, same_event_date
 from app.services.venue_service import VenueService, normalize_venue_key
 
 
@@ -30,7 +29,7 @@ class EventEnrichmentService:
             updates["date"] = source.date
             applied.append("date")
         if source.venue_name and "venue" not in pending.user_fields:
-            known = await venues.find(source.venue_name)
+            known = await venues.find(source.venue_name, address=source.venue_address)
             if known:
                 updates.update(
                     venue_key=known.key,
@@ -58,7 +57,16 @@ class EventEnrichmentService:
             and not pending.venue_address
             and normalize_venue_key(source.venue_name) == normalize_venue_key(pending.unknown_venue_name)
         ):
-            updates.update(venue_name=pending.unknown_venue_name, venue_address=source.venue_address, venue_save_decided=False)
+            known = await venues.find(pending.unknown_venue_name, address=source.venue_address)
+            if known and same_venue_address(known.address, source.venue_address, pending.city):
+                updates.update(
+                    venue_key=known.key, venue_name=known.name, venue_address=known.address,
+                    unknown_venue_name=None, venue_save_decided=True,
+                )
+            else:
+                updates.update(
+                    venue_name=pending.unknown_venue_name, venue_address=source.venue_address, venue_save_decided=False,
+                )
             applied.append("venue_address")
 
         if source.time and "time" not in pending.user_fields:
@@ -66,7 +74,7 @@ class EventEnrichmentService:
             venue_address = updates.get("venue_address", pending.venue_address)
             conflicting_venue = False
             if source.venue_name and "venue" in pending.user_fields:
-                known = await venues.find(source.venue_name)
+                known = await venues.find(source.venue_name, address=source.venue_address)
                 source_name = known.name if known else source.venue_name
                 conflicting_venue = (
                     not isinstance(venue_name, str)
@@ -98,18 +106,6 @@ class EventEnrichmentService:
         updates["source_enriched"] = bool(applied)
         updates["source_confirmed"] = False
         return pending.model_copy(update=updates)
-
-
-def same_venue_address(first: str, second: str, city: str) -> bool:
-    normalized = []
-    city_key = normalize_venue_key(bare_city(city))
-    for address in (first, second):
-        locality, street, _ = address_city(address)
-        if locality and street and normalize_venue_key(bare_city(locality)) == city_key:
-            address = street
-        key = normalize_venue_key(address)
-        normalized.append(re.sub(r"^ул(?:ица)?-", "", key))
-    return normalized[0] == normalized[1]
 
 
 def require_local_time(pending: PendingEvent) -> None:

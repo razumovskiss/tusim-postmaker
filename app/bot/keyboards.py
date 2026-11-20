@@ -60,6 +60,14 @@ def cancellation_retry_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
+def source_artist_keyboard() -> InlineKeyboardMarkup:
+    keyboard = source_choice_keyboard([], unavailable=True)
+    keyboard.inline_keyboard.insert(0, [
+        InlineKeyboardButton(text="Это одно событие", callback_data="source:confirm_artist"),
+    ])
+    return keyboard
+
+
 def source_confirmation_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[

@@ -97,7 +97,7 @@ def _word_clock_matches(text: str, hour: int, minute: int) -> bool:
 def description_repeats_schedule(description: str, date: str | None, time: str | None) -> bool:
     text = re.sub(r"\s+", " ", description.casefold().replace("ё", "е"))
     if time:
-        clock = DISPLAY_TIME_RE.fullmatch(time.strip())
+        clock = DISPLAY_TIME_RE.search(time)
         if clock:
             hour, minute = int(clock[1]), clock[2]
             if any(int(match[1]) == hour and match[2] == minute for match in DISPLAY_TIME_RE.finditer(text)):

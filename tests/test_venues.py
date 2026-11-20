@@ -56,9 +56,9 @@ async def test_migration_preserves_customized_venue_name(database):
 async def test_custom_venue_identity_uses_normalized_name_address_and_city(venue_service):
     city = venue_service.for_city("Иркутск")
     first, repeated, different = await asyncio.gather(
-        city.add_custom_venue("Зал Ёлка", "Улица, 1"),
-        venue_service.for_city("Иркутск").add_custom_venue("ЗАЛ ЕЛКА", "улица 1"),
-        city.add_custom_venue("Зал Ёлка", "Улица, 2"),
+        city.add_custom_venue("Зал Ёлка", "ул. Ленина, 1"),
+        venue_service.for_city("Иркутск").add_custom_venue("ЗАЛ ЕЛКА", "г. Иркутск, улица Ленина, 1"),
+        city.add_custom_venue("Зал Ёлка", "ул. Ленина, 2"),
     )
     other_city = await venue_service.for_city("Томск").add_custom_venue("Зал Ёлка", "Улица, 1")
     assert repeated == first

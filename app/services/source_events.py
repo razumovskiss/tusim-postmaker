@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import aiohttp
 from pydantic import BaseModel, Field
 
-from app.services.venue_service import normalize_venue_key
+from app.services.event_address import city_key, normalize_venue_key, parse_address
 
 
 AFISHA_HOSTS = {"afisha.ru", "www.afisha.ru"}
@@ -33,11 +33,14 @@ RUSSIAN_DATE_RE = re.compile(
     re.IGNORECASE,
 )
 TIME_RE = re.compile(r"(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d(?!\d)")
-QTICKETS_DOORS = r"(?:открытие\s+дверей|двери|сбор(?:\s+гостей)?|вход)"
-QTICKETS_DOORS_BEFORE_TIME = re.compile(rf"\b{QTICKETS_DOORS}\s*[:—–-]?\s*(?:в\s+)?$", re.IGNORECASE)
+QTICKETS_DOORS = (
+    r"(?:открытие\s+дверей|двери(?:\s+(?:открываются|откроются))?|"
+    r"сбор(?:\s+гостей)?|вход(?:\s+(?:открывается|откроется))?)"
+)
+QTICKETS_DOORS_BEFORE_TIME = re.compile(rf"\b{QTICKETS_DOORS}\s*[:—–-]?\s*(?:(?:в|с)\s+)?$", re.IGNORECASE)
 QTICKETS_TITLE_CLOCK = re.compile(
     rf"(?:\b(?:{QTICKETS_DOORS}|начало(?:\s+концерта)?|старт)\s*[:—–-]?\s*)?"
-    rf"(?:\bв\s+)?{TIME_RE.pattern}", re.IGNORECASE,
+    rf"(?:\b(?:в|с)\s+)?{TIME_RE.pattern}", re.IGNORECASE,
 )
 AGE_RE = re.compile(r"(?<!\d)(0\+|6\+|12\+|16\+|18\+|21\+)(?!\d)")
 NUMERIC_FULL_DATE_RE = re.compile(r"(?<!\d)(?P<day>0?[1-9]|[12]\d|3[01])[./-](?P<month>0?[1-9]|1[0-2])[./-](?P<year>\d{4})(?!\d)")
@@ -76,6 +79,7 @@ class SourceEvent(BaseModel):
     session_key: tuple[str, ...] | None = None
     venue_city: str | None = None
     venue_city_candidate: str | None = None
+    venue_city_conflicts: tuple[str, ...] = ()
     venue_name: str | None = None
     venue_address: str | None = None
     description: str | None = None
@@ -85,6 +89,7 @@ class SourceEvent(BaseModel):
 
     def useful_fields(self) -> list[str]:
         names = ("artist", "date", "time", "time_needs_confirmation", "venue_name", "venue_city", "venue_city_candidate",
+                 "venue_city_conflicts",
                  "venue_address", "description", "age_restriction")
         return [name for name in names if getattr(self, name)]
 
@@ -237,7 +242,6 @@ def _ticketscloud_event(payload: Any, event_id: str, url: str) -> list[SourceEve
     if isinstance(address, str):
         address = _plain_text(address)
     venue_name = _plain_text(venue.get("name"))
-    venue_city, city_candidate = _address_city(address, venue_name)
     lifetime = event.get("lifetime")
     start = lifetime.get("start") if isinstance(lifetime, dict) else None
     date = time = year = None
@@ -261,9 +265,9 @@ def _ticketscloud_event(payload: Any, event_id: str, url: str) -> list[SourceEve
     return [SourceEvent(
         provider="ticketscloud", source_url=url, title=name, artist=name, date=date, date_year=year, time=time,
         time_needs_confirmation=has_time and time is None,
-        venue_name=venue_name, venue_address=_address_text(address),
-        venue_city=venue_city, venue_city_candidate=city_candidate,
+        venue_name=venue_name,
         description=_plain_text(title.get("desc")), age_restriction=_find_age(f"{age}+") if age else None,
+        **_address_fields(address, venue_name),
     )]
 
 
@@ -363,7 +367,6 @@ def _json_ld_event(item: dict[str, Any], provider: str, url: str) -> SourceEvent
         start_date, start_time, year = _format_start(item.get("startDate"))
     address = location.get("address")
     venue_name = _string(location.get("name"))
-    venue_city, city_candidate = _address_city(address, venue_name)
     description = _plain_text(item.get("description"))
     return SourceEvent(
         provider=provider,
@@ -374,13 +377,11 @@ def _json_ld_event(item: dict[str, Any], provider: str, url: str) -> SourceEvent
         date_year=year,
         time=start_time,
         time_needs_confirmation=needs_time,
-        venue_city=venue_city,
-        venue_city_candidate=city_candidate,
         venue_name=venue_name,
-        venue_address=_address_text(address),
         description=description,
         age_restriction=_string(item.get("typicalAgeRange")) or _find_age(description),
         image_url=_image_url(item.get("image")),
+        **_address_fields(address, venue_name),
     )
 
 
@@ -427,7 +428,7 @@ def _afisha_sessions(
         namesakes = [(event, slot) for event, slot in metadata if event.title == name]
         venue = _plain_text(place.get("Name"))
         address = _plain_text(place.get("Address"))
-        venue_city, city_candidate = _address_city(address, venue)
+        address_fields = _address_fields(address, venue)
         for session in row["Sessions"]:
             if not isinstance(session, dict):
                 continue
@@ -451,14 +452,19 @@ def _afisha_sessions(
             if details:
                 artist = details.artist
             session_selector = parse_qs(link.query).get("priorityDates")
-            city = (details.venue_city if details else None) or venue_city
+            cities = [*address_fields["venue_city_conflicts"], address_fields["venue_city"]]
+            if details:
+                cities.extend((*details.venue_city_conflicts, details.venue_city))
+            cities = list({city_key(value): value for value in cities if value}.values())
+            candidate = address_fields["venue_city_candidate"] or (details.venue_city_candidate if details else None)
             event = SourceEvent(
                 provider="afisha", source_url=url, title=name, artist=artist,
                 session_key=(target.path.rstrip("/"), *session_selector) if session_selector else None,
-                venue_city=city,
-                venue_city_candidate=None if city else city_candidate or (details.venue_city_candidate if details else None),
+                venue_city=cities[0] if len(cities) == 1 else None,
+                venue_city_candidate=None if len(cities) == 1 and city_key(cities[0]) == city_key(candidate) else candidate,
+                venue_city_conflicts=tuple(cities) if len(cities) > 1 else (),
                 date=date, date_year=year, time=time, venue_name=venue,
-                venue_address=(details.venue_address if details and details.venue_address else address),
+                venue_address=(details.venue_address if details and details.venue_address else address_fields["venue_address"]),
                 description=details.description if details else None,
                 age_restriction=details.age_restriction if details else None,
             )
@@ -627,7 +633,10 @@ def _yandex_events(parser: _PageParser, html: str, url: str) -> list[SourceEvent
     for item in _json_ld_events(parser.json_ld):
         event = _json_ld_event(item, "yandex_afisha", url)
         slot, scoped = _yandex_linked_slot(item, matching_slots)
-        identity = (event.title, event.venue_name, event.venue_address, event.venue_city, event.venue_city_candidate)
+        identity = (
+            event.title, event.venue_name, event.venue_address, event.venue_city,
+            event.venue_city_candidate, event.venue_city_conflicts,
+        )
         versions = by_event.setdefault(identity, {})
         key = (slot, scoped if slot is None else False)
         if key not in versions or scoped:
@@ -733,73 +742,21 @@ def _performer_name(value: Any) -> str | None:
     return ", ".join(names) or None
 
 
-def _address_text(value: Any) -> str | None:
-    if isinstance(value, str):
-        return value.strip() or None
-    if not isinstance(value, dict):
-        return None
-    return _string(value.get("streetAddress"))
-
-
-_CITY_PREFIX = re.compile(r"^(?:г(?:ор)?\s*\.\s*|г\s+|город\s+)", re.IGNORECASE)
-_STREET_MARKER = re.compile(
-    r"(?:^|\s)(?:(?:ул|пер|пр|наб)\.|(?:ул|улица|пер|переулок|проспект|пр-т|проезд|бульвар"
-    r"|площадь|наб|набережная|шоссе)(?=\s|$))", re.IGNORECASE,
-)
-_ADDRESS_AREA = re.compile(
-    r"\b(?:район\w*|р[-‐‑–]н|микрорайон\w*|мкр|квартал\w*|округ\w*|область|край|республика"
-    r"|жилмассив|жилой\s+массив|жилой\s+комплекс|этаж\w*|офис\w*|корпус\w*|подъезд\w*"
-    r"|дк|клуб|театр|дворец|сцена|зал)\b",
-    re.IGNORECASE,
-)
-_HOUSE_NUMBER = re.compile(r"(?:(?:д\.?|дом)\s*)?\d+[а-я]?(?:\s*[/\-]\s*\d+[а-я]?)?", re.IGNORECASE)
-_COUNTRY_OR_POSTCODE = re.compile(r"(?:россия|рф|российская федерация|\d{6})", re.IGNORECASE)
-
-
-def bare_city(value: str) -> str:
-    return _CITY_PREFIX.sub("", value.strip(), count=1)
-
-
-def _looks_like_city(value: str) -> bool:
-    return bool(
-        re.fullmatch(r"[А-ЯЁа-яё]+(?:[ -][А-ЯЁа-яё]+)*", value)
-        and not (_STREET_MARKER.search(value) or _ADDRESS_AREA.search(value) or _COUNTRY_OR_POSTCODE.fullmatch(value))
-    )
-
-
-def address_city(address: str, venue_name: str | None = None) -> tuple[str | None, str, bool]:
-    parts = [part.strip() for part in address.split(",") if part.strip()]
-    parts = [part for part in parts if not _COUNTRY_OR_POSTCODE.fullmatch(part)]
-    venue_key = normalize_venue_key(venue_name or "")
-
-    def city_candidate(value: str) -> bool:
-        return _looks_like_city(value) and normalize_venue_key(value) != venue_key
-
-    for index, part in enumerate(parts):
-        if _CITY_PREFIX.match(part) and _looks_like_city(bare_city(part)):
-            return part, ", ".join(parts[:index] + parts[index + 1:]), True
-    if len(parts) >= 2 and city_candidate(parts[0]) and _STREET_MARKER.search(parts[1]):
-        return parts[0], ", ".join(parts[1:]), False
-    if (
-        len(parts) >= 3 and city_candidate(parts[-1]) and _HOUSE_NUMBER.fullmatch(parts[-2])
-    ):
-        has_street = any(_STREET_MARKER.search(part) for part in parts[:-2])
-        return parts[-1], ", ".join(parts[:-1]), has_street
-    if len(parts) >= 3 and city_candidate(parts[0]) and _HOUSE_NUMBER.fullmatch(parts[-1]):
-        return parts[0], ", ".join(parts[1:]), False
-    return None, address, False
-
-
-def _address_city(value: Any, venue_name: str | None) -> tuple[str | None, str | None]:
+def _address_fields(value: Any, venue_name: str | None) -> dict[str, Any]:
     if isinstance(value, dict):
+        raw = _string(value.get("streetAddress"))
         locality = _string(value.get("addressLocality"))
-        if locality and not _ADDRESS_AREA.search(locality):
-            return locality, None
-        value = value.get("streetAddress")
-    if isinstance(value, str):
-        locality, _, confident = address_city(value, venue_name)
-        return (locality, None) if confident else (None, locality)
-    return None, None
+    else:
+        raw = _string(value) if isinstance(value, str) else None
+        locality = None
+    address = parse_address(raw or "", locality=locality, venue_name=venue_name)
+    city = address.cities[0] if len(address.cities) == 1 else None
+    return {
+        "venue_address": raw if address.street else None,
+        "venue_city": city,
+        "venue_city_candidate": address.possible_city,
+        "venue_city_conflicts": address.cities if len(address.cities) > 1 else (),
+    }
 
 
 def _image_url(value: Any) -> str | None:
@@ -839,7 +796,8 @@ def _deduplicate(events: list[SourceEvent]) -> list[SourceEvent]:
     seen: set[tuple[object, ...]] = set()
     for event in events:
         key = (event.title, event.date, event.date_year, event.time, event.venue_name, event.venue_address,
-               event.venue_city, event.venue_city_candidate, event.session_key, event.time_needs_confirmation)
+               event.venue_city, event.venue_city_candidate, event.venue_city_conflicts,
+               event.session_key, event.time_needs_confirmation)
         if key not in seen:
             seen.add(key)
             result.append(event)

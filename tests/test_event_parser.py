@@ -63,6 +63,17 @@ async def test_reads_a_hidden_ticket_link_after_an_emoji(venue_service):
 
 
 @pytest.mark.asyncio
+async def test_clickable_ticket_call_to_action_is_not_part_of_artist_name(venue_service):
+    url = "https://qtickets.ru/event/test"
+    facts = "Артист\n12 декабря, Кроп\n"
+    label = "Купить билеты на концерт"
+    entity = MessageEntity(type="text_link", offset=utf16_length(facts), length=utf16_length(label), url=url)
+    parsed = await EventParser(venue_service).parse(facts + label, entities=[entity])
+    assert (parsed.artist, parsed.date, parsed.event_url) == ("Артист", "12 декабря", url)
+    assert parsed.venue and parsed.venue.key == "krop"
+
+
+@pytest.mark.asyncio
 async def test_keeps_unknown_venue_for_address_dialogue(venue_service):
     parser = EventParser(venue_service)
 

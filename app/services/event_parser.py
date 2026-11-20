@@ -15,6 +15,7 @@ LINK_LABEL_RE = re.compile(
     r"(?:купить\s+(?:билет(?:ы)?|билеты\s+здесь)|билет(?:ы)?(?:\s+здесь)?|"
     r"ссылка\s+на\s+билеты|профиль|подробнее|регистрация)", re.IGNORECASE,
 )
+TICKET_CTA_RE = re.compile(r"(?:купить|заказать|забронировать)\s+билеты?\b", re.IGNORECASE)
 TIME_RE = re.compile(r"(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d(?!\d)")
 MONTHS = "января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря"
 DATE_RE = re.compile(
@@ -36,7 +37,14 @@ def caption_links(
         url = entity.url if entity.type == "text_link" else text[start:end]
         if url and URL_RE.fullmatch(url):
             label = re.sub(r"^[^\w]+|[^\w]+$", "", text[start:end])
-            mask = entity.type == "url" or bool(URL_RE.fullmatch(text[start:end]) or LINK_LABEL_RE.fullmatch(label))
+            line_start = text.rfind("\n", 0, start) + 1
+            line_end = text.find("\n", end)
+            outside = text[line_start:start] + text[end:line_end if line_end != -1 else len(text)]
+            standalone = not any(char.isalnum() for char in outside)
+            ticket_cta = standalone and is_supported_source_url(url) and TICKET_CTA_RE.match(label)
+            mask = entity.type == "url" or bool(
+                URL_RE.fullmatch(text[start:end]) or LINK_LABEL_RE.fullmatch(label) or ticket_cta
+            )
             links.append((url, (start, end) if mask else None))
     for match in URL_RE.finditer(text):
         if any(span and span[0] < match.end() and match.start() < span[1] for _, span in links):
@@ -88,16 +96,18 @@ class EventParser:
         venues = self._venues.for_city(city) if city else self._venues
         venue_result = await venues.find_in_text(caption_text)
         venue = None
+        unknown_venue_name = None
         if venue_result:
             venue, venue_span = venue_result
+            if not venue:
+                unknown_venue_name = caption_text[slice(*venue_span)]
             spans.append(venue_span)
 
         stripped = self._remove_spans(raw, spans)
         lines = [re.sub(r"\s+", " ", line).strip(" ,;|-–") for line in stripped.splitlines()]
         lines = [line for line in lines if line]
         artist: str | None = None
-        unknown_venue_name: str | None = None
-        if venue:
+        if venue or unknown_venue_name:
             artist = " ".join(lines) or None
         elif len(lines) >= 2:
             artist, unknown_venue_name = " ".join(lines[:-1]) or None, lines[-1]
