@@ -7,7 +7,7 @@ from pathlib import Path
 
 import aiosqlite
 
-from app.models import DEFAULT_CITY, DraftStatus, EventDraft, PendingEvent, TemplateData, Venue, VerificationCleanup
+from app.models import DEFAULT_CITY, DraftStatus, EventDraft, PendingEvent, PreparedPreview, TemplateData, Venue, VerificationCleanup
 
 
 def _now() -> datetime:
@@ -52,6 +52,7 @@ class Database:
                 image_file_id TEXT NOT NULL, local_image_path TEXT NOT NULL,
                 status TEXT NOT NULL, caption_text TEXT,
                 verified_message_id INTEGER, edit_prompt_message_id INTEGER, verification_cleanup_json TEXT,
+                pending_preview_json TEXT,
                 workflow_message_ids_json TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL
             );
@@ -91,6 +92,7 @@ class Database:
             "verified_message_id": "ALTER TABLE drafts ADD COLUMN verified_message_id INTEGER",
             "edit_prompt_message_id": "ALTER TABLE drafts ADD COLUMN edit_prompt_message_id INTEGER",
             "verification_cleanup_json": "ALTER TABLE drafts ADD COLUMN verification_cleanup_json TEXT",
+            "pending_preview_json": "ALTER TABLE drafts ADD COLUMN pending_preview_json TEXT",
         }
         for name, statement in migrations.items():
             if name not in columns:
@@ -255,9 +257,11 @@ class Database:
         if row is None:
             return None
         cleanup = row["verification_cleanup_json"]
+        preview = row["pending_preview_json"]
         return EventDraft(
             verified_message_id=row["verified_message_id"],
             verification_cleanup=VerificationCleanup.model_validate_json(cleanup) if cleanup else None,
+            pending_preview=PreparedPreview.model_validate_json(preview) if preview else None,
             id=row["id"], telegram_user_id=row["telegram_user_id"], telegram_message_id=row["telegram_message_id"], city=row["city"], artist=row["artist"], date=row["date_display"], time=row["time_display"], venue_key=row["venue_key"], venue_name=row["venue_name"], venue_address=row["venue_address"], event_url=row["event_url"], source_url=row["source_url"], source_provider=row["source_provider"], source_description=row["source_description"], source_fetched_at=datetime.fromisoformat(row["source_fetched_at"]) if row["source_fetched_at"] else None, source_fields=json.loads(row["source_fields_json"] or "[]"), description=row["description"], age_restriction=row["age_restriction"], extra_info=row["extra_info"], agent_warnings=json.loads(row["agent_warnings_json"]), image_file_id=row["image_file_id"], local_image_path=row["local_image_path"], status=DraftStatus(row["status"]), caption_text=row["caption_text"], workflow_message_ids=json.loads(row["workflow_message_ids_json"] or "[]"), created_at=datetime.fromisoformat(row["created_at"]), updated_at=datetime.fromisoformat(row["updated_at"]),
         )
 
@@ -287,21 +291,12 @@ class Database:
         return await self.get_draft(draft_id)
 
     async def append_draft_message(self, draft_id: str, message_id: int) -> None:
-        row = await (
-            await self.connection.execute(
-                "SELECT workflow_message_ids_json FROM drafts WHERE id=?",
-                (draft_id,),
-            )
-        ).fetchone()
-        if row is None:
-            return
-        message_ids = json.loads(row["workflow_message_ids_json"] or "[]")
-        if message_id in message_ids:
-            return
-        message_ids.append(message_id)
         await self.connection.execute(
-            "UPDATE drafts SET workflow_message_ids_json=?,updated_at=? WHERE id=?",
-            (json.dumps(message_ids), _now().isoformat(), draft_id),
+            """UPDATE drafts SET workflow_message_ids_json=json_insert(workflow_message_ids_json, '$[#]', ?),
+            updated_at=? WHERE id=? AND NOT EXISTS(
+                SELECT 1 FROM json_each(drafts.workflow_message_ids_json) WHERE value=?
+            )""",
+            (message_id, _now().isoformat(), draft_id, message_id),
         )
         await self.connection.commit()
 
@@ -311,6 +306,31 @@ class Database:
             (progress.model_dump_json(), draft_id),
         )
         await self.connection.commit()
+
+    async def prepare_draft_delivery(self, draft: EventDraft, preview: PreparedPreview) -> None:
+        await self.connection.execute(
+            """UPDATE drafts SET description=?,agent_warnings_json=?,pending_preview_json=?,status=?,updated_at=?
+            WHERE id=?""",
+            (draft.description, json.dumps(draft.agent_warnings, ensure_ascii=False), preview.model_dump_json(),
+             DraftStatus.PENDING_DELIVERY.value, _now().isoformat(), draft.id),
+        )
+        await self.connection.commit()
+
+    async def finish_draft_delivery(self, draft_id: str, message_id: int) -> None:
+        await self.connection.execute(
+            """UPDATE drafts SET
+            workflow_message_ids_json=json_insert(workflow_message_ids_json, '$[#]', ?),
+            pending_preview_json=NULL,status=?,updated_at=? WHERE id=? AND status=?""",
+            (message_id, DraftStatus.READY.value, _now().isoformat(), draft_id, DraftStatus.PENDING_DELIVERY.value),
+        )
+        await self.connection.commit()
+
+    async def pending_deliveries(self, user_id: int) -> list[tuple[str, str]]:
+        async with self.connection.execute(
+            "SELECT id,artist FROM drafts WHERE telegram_user_id=? AND status=? ORDER BY created_at",
+            (user_id, DraftStatus.PENDING_DELIVERY.value),
+        ) as cursor:
+            return [(row["id"], row["artist"]) for row in await cursor.fetchall()]
 
     async def update_draft_description(
         self, draft_id: str, description: str, warnings: list[str], *, caption_text: str | None = None,

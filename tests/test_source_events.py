@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timezone
 
 import pytest
@@ -8,7 +9,9 @@ from app.services.source_events import SourceEvent, UnsupportedSourceError, pars
 
 
 YANDEX_HTML = """
-<html><head><script type="application/ld+json">
+<html><head><meta property="og:title" content="Большой концерт 28 ноября 2026">
+<script>window.state={"regularity":{"singleShowtime":"2026-11-28T20:30:00"}}</script>
+<script type="application/ld+json">
 {
   "@context": "https://schema.org",
   "@type": "MusicEvent",
@@ -78,15 +81,48 @@ def test_yandex_uses_selected_schedule_instead_of_stale_json_ld_range():
     assert event.time == "20:00"
 
 
-def test_keeps_multiple_json_ld_sessions_for_user_choice():
-    html = """<script type="application/ld+json">[
-      {"@type":"Event","name":"Сеанс","startDate":"2026-12-01T18:00:00+03:00"},
-      {"@type":"Event","name":"Сеанс","startDate":"2026-12-01T21:00:00+03:00"}
-    ]</script>"""
+@pytest.mark.parametrize("title_date", ["1 декабря 2026", "01.12.2026", "1 декабря"])
+def test_yandex_keeps_multiple_public_sessions_for_user_choice(title_date):
+    html = f"""
+    <meta property="og:title" content="Концерт {title_date}">
+    <script type="application/ld+json">
+      {{"@type":"Event","name":"Сеанс","startDate":"2020-01-01T00:00:00Z"}}
+    </script>
+    <script>state=[{{"regularity":{{"singleShowtime":"2026-12-01T21:00:00"}}}},
+                   {{"regularity":{{"singleShowtime":"2026-12-01T18:00:00"}}}},
+                   {{"regularity":{{"singleShowtime":"2026-12-02T19:00:00"}}}}]</script>
+    """
 
     events = parse_event_page("https://afisha.yandex.ru/event/test", html)
 
     assert [event.time for event in events] == ["18:00", "21:00"]
+    assert {event.date for event in events} == {"1 декабря"}
+
+
+@pytest.mark.parametrize("title", ["Концерт", "Концерт 1 декабря или 2 декабря 2026", "Концерт 31.11.2026"])
+def test_yandex_without_unambiguous_public_date_ignores_technical_start(title):
+    html = f"""
+    <meta property="og:title" content="{title}">
+    <script type="application/ld+json">
+      {{"@type":"Event","name":"Концерт","startDate":"2020-01-01T00:00:00Z"}}
+    </script>
+    """
+    event, = parse_event_page("https://afisha.yandex.ru/event/test", html)
+    assert event.date is None and event.time is None
+    assert event.artist == "Концерт"
+
+
+@pytest.mark.parametrize(("start", "zone", "date", "time"), [
+    ("2026-12-01T00:30:00+07:00", None, "1 декабря", "00:30"),
+    ("2026-11-30T17:30:00Z", "Asia/Krasnoyarsk", "1 декабря", "00:30"),
+    ("2026-11-30T17:30:00+00:00", "Unknown/City", None, None),
+    ("2026-11-30T17:30:00Z", None, None, None),
+])
+def test_qtickets_keeps_local_clock_at_midnight(start, zone, date, time):
+    data = {"@type": "MusicEvent", "name": "Концерт", "startDate": start, "location": {"timeZone": zone}}
+    html = f'<script type="application/ld+json">{json.dumps(data)}</script>'
+    event, = parse_event_page("https://qtickets.ru/event/123", html)
+    assert (event.date, event.time) == (date, time)
 
 
 def test_parses_qtickets_open_graph_fallback():

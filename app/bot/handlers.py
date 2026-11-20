@@ -16,6 +16,7 @@ from app.agent.client import AgentResponseError, AgentUnavailableError, agent_er
 from app.agent.schemas import AgentRequest
 from app.bot.keyboards import (
     cancellation_retry_keyboard,
+    delivery_retry_keyboard,
     draft_keyboard,
     poster_input,
     source_choice_keyboard,
@@ -26,8 +27,8 @@ from app.bot.middleware import AllowedUserMiddleware
 from app.bot.states import EventStates
 from app.container import AppServices
 from app.db.database import Database
-from app.models import DraftStatus, EventDraft, PendingEvent, TemplateData, VerificationCleanup
-from app.services.entities import utf16_length
+from app.models import DraftStatus, EventDraft, PendingEvent, PreparedPreview, TemplateData, VerificationCleanup
+from app.services.entities import stored_entities, telegram_entities, utf16_length
 from app.services.event_enrichment import source_confirmation_text
 from app.services.event_parser import DATE_RE, TIME_RE, URL_RE
 from app.services.post_builder import CaptionTooLongError
@@ -36,6 +37,8 @@ from app.services.template_service import TemplateCaptureError
 
 
 logger = logging.getLogger(__name__)
+
+DELIVERY_RETRY_TEXT = "Превью готово, но Telegram не подтвердил отправку. Нажми «Повторить отправку»."
 
 MANUAL_REGEN_UNAVAILABLE = (
     "«Новый текст» недоступен: в ручном тексте не удалось надёжно выделить описание "
@@ -109,8 +112,21 @@ def build_router(services: AppServices) -> Router:
             "Если времени нет, поставлю 19:00.\n\n"
             f"Площадки: {venue_names}.\n"
             "✅ Проверено оставляет чистовой пост и убирает переписку по нему.\n"
-            "🔄 Новый текст меняет только описание. 📝 Редактировать даёт прислать весь caption заново."
+            "🔄 Новый текст меняет только описание. 📝 Редактировать даёт прислать весь caption заново.\n"
+            "/retry_preview показывает готовые превью, отправку которых можно повторить."
         )
+
+    @router.message(Command("retry_preview"))
+    async def show_pending_previews(message: Message) -> None:
+        pending = await services.database.pending_deliveries(message.from_user.id)
+        if not pending:
+            await message.answer("Нет превью, ожидающих отправки.")
+            return
+        for draft_id, artist in pending:
+            await _answer_for_draft(
+                message, services, draft_id, f"Готовое превью для «{artist[:100]}».",
+                reply_markup=delivery_retry_keyboard(draft_id),
+            )
 
     @router.message(Command("venues"))
     async def venues_command(message: Message, editor_city: str) -> None:
@@ -455,6 +471,30 @@ def build_router(services: AppServices) -> Router:
             return
         await callback.answer("Неизвестное поле", show_alert=True)
 
+    @router.callback_query(F.data.startswith("deliver:"))
+    async def retry_preview(callback: CallbackQuery) -> None:
+        draft_id = callback.data.split(":", 1)[1]
+        draft = await services.database.get_draft(draft_id)
+        if draft is None or draft.telegram_user_id != callback.from_user.id or callback.message is None:
+            await callback.answer("Черновик не найден.", show_alert=True)
+            return
+        if draft.status != DraftStatus.PENDING_DELIVERY:
+            await callback.answer("Это превью уже отправлено.")
+            return
+        await callback.answer("Повторяю отправку…")
+
+        async def resend() -> None:
+            latest = await services.database.get_draft(draft_id)
+            if latest is None or latest.status != DraftStatus.PENDING_DELIVERY:
+                return
+            if await _deliver_prepared_preview(callback.message, latest, services):
+                with suppress(TelegramAPIError):
+                    await callback.message.edit_reply_markup(reply_markup=None)
+            else:
+                await _offer_delivery_retry(callback.message, draft_id, services)
+
+        await services.queue.run(resend)
+
     @router.callback_query(F.data.startswith("regen:"))
     async def regenerate(callback: CallbackQuery) -> None:
         draft_id = callback.data.split(":", 1)[1]
@@ -734,9 +774,9 @@ async def _generate_preview_in_queue(
             )
             draft = draft.model_copy(update={"description": shorter.description, "agent_warnings": shorter.warnings})
             built = services.builder.build(draft, template)
-            await services.database.update_draft_description(draft.id, shorter.description, shorter.warnings)
-        else:
-            await services.database.update_draft_description(draft.id, result.description, result.warnings)
+        prepared = PreparedPreview(text=built.text, entities=stored_entities(built.entities))
+        await services.database.prepare_draft_delivery(draft, prepared)
+        draft = draft.model_copy(update={"status": DraftStatus.PENDING_DELIVERY, "pending_preview": prepared})
     except CaptionTooLongError:
         logger.warning("Generated caption exceeds Telegram limit for event message %s", pending.telegram_message_id)
         if draft:
@@ -759,14 +799,36 @@ async def _generate_preview_in_queue(
             await services.database.update_draft_status(draft.id, DraftStatus.ERROR)
         await _answer_for_event(message, pending, "Не получилось собрать черновик. Пришли афишу ещё раз.")
         return
-    preview = await message.answer_photo(
-        photo=draft.image_file_id,
-        caption=built.text,
-        caption_entities=built.entities,
-        reply_markup=draft_keyboard(draft.id),
-    )
-    await services.database.append_draft_message(draft.id, preview.message_id)
+    if not await _deliver_prepared_preview(message, draft, services):
+        await _offer_delivery_retry(message, draft.id, services)
+
+
+async def _deliver_prepared_preview(message: Message, draft: EventDraft, services: AppServices) -> bool:
+    prepared = draft.pending_preview
+    assert prepared is not None
+    try:
+        preview = await message.answer_photo(
+            photo=draft.image_file_id,
+            caption=prepared.text,
+            caption_entities=telegram_entities(prepared.entities),
+            reply_markup=draft_keyboard(draft.id),
+        )
+    except TelegramAPIError as error:
+        logger.warning("Preview delivery for draft %s failed: %s", draft.id, type(error).__name__)
+        return False
+    await services.database.finish_draft_delivery(draft.id, preview.message_id)
     logger.info("Draft %s is ready", draft.id)
+    return True
+
+
+async def _offer_delivery_retry(message: Message, draft_id: str, services: AppServices) -> None:
+    try:
+        await _answer_for_draft(
+            message, services, draft_id, DELIVERY_RETRY_TEXT, reply_markup=delivery_retry_keyboard(draft_id),
+        )
+    except TelegramAPIError as error:
+        # The command can recover this prepared draft if the notice also fails.
+        logger.warning("Could not show retry for draft %s: %s", draft_id, type(error).__name__)
 
 
 async def _pending(state: FSMContext) -> PendingEvent:

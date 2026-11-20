@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 class DraftStatus(str, Enum):
     CREATING = "CREATING"
+    PENDING_DELIVERY = "PENDING_DELIVERY"
     READY = "READY"
     EDITING = "EDITING"
     ERROR = "ERROR"
@@ -98,6 +99,7 @@ class EventDraft(BaseModel):
     image_file_id: str
     local_image_path: str
     status: DraftStatus = DraftStatus.CREATING
+    pending_preview: PreparedPreview | None = None
     verified_message_id: int | None = None
     verification_cleanup: VerificationCleanup | None = None
     caption_text: str | None = None
@@ -122,6 +124,11 @@ class StoredEntity(BaseModel):
     user: dict[str, Any] | None = None
     language: str | None = None
     custom_emoji_id: str | None = None
+
+
+class PreparedPreview(BaseModel):
+    text: str
+    entities: list[StoredEntity]
 
 
 class RichFragment(BaseModel):

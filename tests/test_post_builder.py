@@ -127,6 +127,31 @@ def test_regenerating_manual_caption_preserves_ticket_and_rich_footer():
     assert emoji.custom_emoji_id == "42" and _entity_text(built.text, emoji) == "🙂"
 
 
+def test_manual_edit_restores_ticket_link_before_footer_and_keeps_custom_emoji():
+    draft = _draft("Описание.")
+    template = _template()
+    template.tickets.before_link = RichFragment(text="🎟 Билеты ", entities=[
+        StoredEntity(type="custom_emoji", offset=0, length=utf16_length("🎟"), custom_emoji_id="43"),
+    ])
+    template.footer.text = "🙂 Канал здесь"
+    channel_url = "https://t.me/example_channel"
+    template.footer.entities.append(StoredEntity(
+        type="text_link", offset=utf16_length("🙂 Канал "), length=utf16_length("здесь"), url=channel_url,
+    ))
+    builder = PostBuilder()
+    text = builder.build(draft, template).text.replace(" Описание!", " 🎸 Описание после правки.")
+    entities = builder.reapply_known_entities(text, draft, template)
+    links = [entity for entity in entities if entity.type == "text_link"][1:]
+    assert [(entity.url, entity.offset, entity.length) for entity in links] == [
+        (draft.event_url, utf16_length(text[:text.index("Билеты здесь") + len("Билеты ")]), utf16_length("здесь")),
+        (channel_url, utf16_length(text[:text.index("Канал здесь") + len("Канал ")]), utf16_length("здесь")),
+    ]
+    assert [_entity_text(text, entity) for entity in links] == ["здесь", "здесь"]
+    assert [(entity.custom_emoji_id, _entity_text(text, entity)) for entity in entities if entity.type == "custom_emoji"] == [
+        ("43", "🎟"), ("42", "🙂"),
+    ]
+
+
 def test_info_block_gets_plain_labels_and_bold_values_without_custom_emoji():
     custom = StoredEntity(type="custom_emoji", offset=0, length=2, custom_emoji_id="test-marker")
     template = _template().model_copy(update={"event_info": EventInfoTemplate(

@@ -193,9 +193,33 @@ class PostBuilder:
             value = match.group(2).rstrip()
             entities.append(StoredEntity(type="bold", offset=utf16_length(text[:value_start]), length=utf16_length(value)))
             cursor += len(line)
+        footer_start = len(text)
+        if template.footer.text and text.endswith(template.footer.text):
+            footer_start -= len(template.footer.text)
+            entities.extend(rebase_entities(template.footer.entities, text[:footer_start]))
+        tickets = template.tickets
         if ticket_index is None:
-            ticket_index = text.casefold().rfind(template.tickets.link_text.casefold())
-        if ticket_index >= 0:
+            before = re.escape(tickets.before_link.text)
+            link = re.escape(tickets.link_text)
+            after = re.escape(tickets.after_link.rstrip())
+            pattern = re.compile(
+                rf"^{before}(?P<link>{link}){after}[^\S\r\n]*\r?$",
+                re.MULTILINE | re.IGNORECASE,
+            )
+            ticket_lines = list(pattern.finditer(text, header_end + 1, footer_start))
+            if not ticket_lines:
+                # Manual edits can change the decoration of the ticket line.
+                pattern = re.compile(
+                    rf"^[^\w\r\n]*билет\w*\b[^\w\r\n]*(?P<link>{link})[^\w\r\n]*\r?$",
+                    re.MULTILINE | re.IGNORECASE,
+                )
+                ticket_lines = list(pattern.finditer(text, header_end + 1, footer_start))
+            if len(ticket_lines) == 1:
+                ticket_index = ticket_lines[0].start("link")
+        if ticket_index is not None and header_end < ticket_index < footer_start:
+            line_start = text.rfind("\n", 0, ticket_index) + 1
+            if text[line_start:ticket_index] == tickets.before_link.text:
+                entities.extend(rebase_entities(tickets.before_link.entities, text[:line_start]))
             entities.append(
                 StoredEntity(
                     type="text_link",
@@ -204,7 +228,4 @@ class PostBuilder:
                     url=draft.event_url,
                 )
             )
-        if template.footer.text and text.endswith(template.footer.text):
-            footer_prefix = text[: len(text) - len(template.footer.text)]
-            entities.extend(rebase_entities(template.footer.entities, footer_prefix))
         return telegram_entities(sorted(entities, key=lambda entity: (entity.offset, entity.length)))

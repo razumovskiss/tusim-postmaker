@@ -22,7 +22,7 @@ def test_finds_versioned_codex_desktop_executable_without_path(monkeypatch, tmp_
 
 
 @pytest.mark.asyncio
-async def test_codex_client_pipes_unicode_prompt_to_stdin(monkeypatch, tmp_path: Path):
+async def test_codex_client_pipes_unicode_prompt_to_stdin(monkeypatch, tmp_path: Path, valid_description):
     captured: dict[str, object] = {}
 
     class FakeProcess:
@@ -37,7 +37,7 @@ async def test_codex_client_pipes_unicode_prompt_to_stdin(monkeypatch, tmp_path:
         captured["kwargs"] = kwargs
         captured["schema"] = json.loads(Path(command[command.index("--output-schema") + 1]).read_text(encoding="utf-8"))
         output = Path(command[command.index("--output-last-message") + 1])
-        output.write_text(json.dumps({"artist": "SALUKI", "description": "Тестовое описание события.", "age_restriction": None, "extra_info": None, "warnings": []}), encoding="utf-8")
+        output.write_text(json.dumps({"artist": "SALUKI", "description": valid_description, "age_restriction": None, "extra_info": None, "warnings": []}), encoding="utf-8")
         return FakeProcess()
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
@@ -57,7 +57,7 @@ async def test_codex_client_pipes_unicode_prompt_to_stdin(monkeypatch, tmp_path:
 
     result = await client.generate_event_post(AgentRequest(event=event, image_path=tmp_path / "poster.jpg"))
 
-    assert result.description == "Тестовое описание события."
+    assert result.description == valid_description
     assert captured["command"][-1] == "-"
     assert captured["command"][-2] == "--"
     schema = captured["schema"]
@@ -80,7 +80,7 @@ def test_agent_result_schema_forbids_undeclared_fields_for_codex():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("recover", [True, False])
-async def test_invalid_pydantic_result_retries_exactly_once(monkeypatch, tmp_path, recover):
+async def test_invalid_pydantic_result_retries_exactly_once(monkeypatch, tmp_path, recover, valid_description):
     calls = 0
     client = CodexExecClient(project_dir=tmp_path, runtime_dir=tmp_path, model=None, timeout_seconds=10)
 
@@ -89,13 +89,13 @@ async def test_invalid_pydantic_result_retries_exactly_once(monkeypatch, tmp_pat
         calls += 1
         if calls == 1 or not recover:
             return AgentResult.model_validate_json('{"description":"private value"}')
-        return AgentResult(artist=None, description="Valid reply", age_restriction=None, extra_info=None, warnings=[])
+        return AgentResult(artist=None, description=valid_description, age_restriction=None, extra_info=None, warnings=[])
 
     monkeypatch.setattr(client, "_run_once", fake_run)
     event = PendingEvent(telegram_user_id=1, telegram_message_id=1, photo_file_id="test", local_image_path="test.jpg")
     request = AgentRequest(event=event, image_path=tmp_path / "test.jpg")
     if recover:
-        assert (await client.generate_event_post(request)).description == "Valid reply"
+        assert (await client.generate_event_post(request)).description == valid_description
     else:
         with pytest.raises(AgentResponseError) as raised:
             await client.generate_event_post(request)
@@ -168,6 +168,8 @@ def test_prompt_removes_widget_link_from_all_source_text(tmp_path: Path, prefix)
 @pytest.mark.parametrize("description", [
     "Ждём вас 15 октября на большом концерте!",
     "Начало в 19:00, приходите заранее!",
+    "Начало в 19.00, приходите заранее!",
+    "Начало в 19 : 00, приходите заранее!",
     "Концерт состоится 15.10.2026 в центре города!",
 ])
 def test_detects_schedule_repetition_in_description(description):
@@ -183,7 +185,7 @@ def test_allows_description_without_schedule_repetition():
 
 
 @pytest.mark.asyncio
-async def test_schedule_repetition_is_regenerated(monkeypatch, tmp_path):
+async def test_schedule_repetition_is_regenerated(monkeypatch, tmp_path, valid_description):
     calls: list[tuple[str | None, bool]] = []
     client = CodexExecClient(project_dir=tmp_path, runtime_dir=tmp_path, model=None, timeout_seconds=10)
     event = PendingEvent(
@@ -192,13 +194,15 @@ async def test_schedule_repetition_is_regenerated(monkeypatch, tmp_path):
         venue_name="Площадка", venue_address="Адрес", event_url="https://example.com/event",
     )
 
+    invalid_description = "15 октября концерт начнётся в 19:00! " + valid_description
+
     async def fake_run(request, *, regenerate):
         calls.append((request.previous_description, regenerate))
-        description = "15 октября концерт начнётся в 19:00!" if len(calls) == 1 else "Живой концерт с мощной энергетикой!"
+        description = invalid_description if len(calls) == 1 else valid_description
         return AgentResult(artist=None, description=description, age_restriction=None, extra_info=None, warnings=[])
 
     monkeypatch.setattr(client, "_run_once", fake_run)
     result = await client.generate_event_post(AgentRequest(event=event, image_path=tmp_path / "test.jpg"))
 
-    assert result.description == "Живой концерт с мощной энергетикой!"
-    assert calls == [(None, False), ("15 октября концерт начнётся в 19:00!", True)]
+    assert result.description == valid_description
+    assert calls == [(None, False), (invalid_description, True)]

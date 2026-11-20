@@ -32,8 +32,12 @@ RUSSIAN_DATE_RE = re.compile(
 TIME_RE = re.compile(r"(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d(?!\d)")
 AGE_RE = re.compile(r"(?<!\d)(0\+|6\+|12\+|16\+|18\+|21\+)(?!\d)")
 NUMERIC_FULL_DATE_RE = re.compile(r"(?<!\d)(?P<day>0?[1-9]|[12]\d|3[01])[./-](?P<month>0?[1-9]|1[0-2])[./-](?P<year>\d{4})(?!\d)")
+YANDEX_WORD_DATE_RE = re.compile(
+    rf"(?<!\w)(?P<day>0?[1-9]|[12]\d|3[01])\s+(?P<month>{MONTH_PATTERN})(?:\s+(?P<year>\d{{4}}))?(?!\w)",
+    re.IGNORECASE,
+)
 SINGLE_SHOWTIME_RE = re.compile(
-    r'\\?"singleShowtime\\?"\s*:\s*\\?"(?P<value>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?)'
+    r'\\?"singleShowtime\\?"\s*:\s*\\?"(?P<value>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?)'
 )
 
 
@@ -244,22 +248,17 @@ def parse_event_page(url: str, html: str, *, requested_url: str | None = None) -
         return []
     provider = "yandex_afisha" if host == "afisha.yandex.ru" else "qtickets"
     events = _events_from_json_ld(parser.json_ld, provider, url)
+    if provider == "yandex_afisha":
+        base = _yandex_from_meta(parser.meta, url) if not events else None
+        date, times = _yandex_schedule(parser.meta, html)
+        return _deduplicate([
+            event.model_copy(update={"date": date, "time": time})
+            for event in (events or ([base] if base else []))
+            for time in times
+        ])
     if events:
-        if provider == "yandex_afisha":
-            schedule_date, schedule_time = _yandex_schedule(parser.meta, html)
-            if schedule_date or schedule_time:
-                events = [
-                    event.model_copy(update={
-                        "date": schedule_date or event.date,
-                        "time": schedule_time,
-                    })
-                    for event in events
-                ]
         return _deduplicate(events)
-    if provider == "qtickets":
-        event = _qtickets_from_meta(parser.meta, url)
-        return [event] if event else []
-    event = _generic_meta_event(parser.meta, provider, url)
+    event = _qtickets_from_meta(parser.meta, url)
     return [event] if event else []
 
 
@@ -284,9 +283,14 @@ def _json_ld_events(scripts: list[str]) -> Iterator[dict[str, Any]]:
 
 
 def _json_ld_event(item: dict[str, Any], provider: str, url: str) -> SourceEvent:
-    start_date, start_time = _format_start(item.get("startDate"), local_clock=provider == "afisha")
     location = item.get("location")
     location = location if isinstance(location, dict) else {}
+    start_date = start_time = None
+    if provider == "qtickets":
+        zone = _string(location.get("timeZone") or location.get("timezone") or item.get("timeZone") or item.get("timezone"))
+        start_date, start_time = _format_start(item.get("startDate"), utc_zone=zone, require_local_time=True)
+    elif provider != "yandex_afisha":
+        start_date, start_time = _format_start(item.get("startDate"))
     address = location.get("address")
     description = _plain_text(item.get("description"))
     return SourceEvent(
@@ -357,7 +361,7 @@ def _afisha_sessions(
                 continue
             if link.path.rstrip("/") != target.path.rstrip("/"):
                 continue
-            date, time = _format_start(session.get("DateTime"), local_clock=True)
+            date, time = _format_start(session.get("DateTime"))
             if not date:
                 continue
             slot = _local_slot(session.get("DateTime"))
@@ -438,20 +442,16 @@ def _qtickets_from_meta(meta: dict[str, str], url: str) -> SourceEvent | None:
     )
 
 
-def _generic_meta_event(meta: dict[str, str], provider: str, url: str) -> SourceEvent | None:
+def _yandex_from_meta(meta: dict[str, str], url: str) -> SourceEvent | None:
     title = meta.get("og:title") or meta.get("twitter:title")
     description = _plain_text(meta.get("og:description") or meta.get("description"))
     if not title and not description:
         return None
-    date_match = RUSSIAN_DATE_RE.search(title or "")
-    time_match = TIME_RE.search(title or "")
     return SourceEvent(
-        provider=provider,
+        provider="yandex_afisha",
         source_url=url,
         title=title,
         artist=title,
-        date=date_match.group("date") if date_match else None,
-        time=time_match.group(0) if time_match else None,
         description=description,
         age_restriction=_find_age(f"{title or ''} {description or ''}"),
         image_url=meta.get("og:image"),
@@ -468,40 +468,55 @@ def _parse_start(value: Any) -> tuple[datetime, bool] | None:
         return None
 
 
-def _format_start(value: Any, *, local_clock: bool = False) -> tuple[str | None, str | None]:
+def _format_start(
+    value: Any, *, utc_zone: str | None = None, require_local_time: bool = False,
+) -> tuple[str | None, str | None]:
     start = _parse_start(value)
     if start is None:
         return None, None
     parsed, has_time = start
-    if parsed.tzinfo is not None and not local_clock:
-        # TUSIM is fixed to Rostov-on-Don (UTC+3). JSON-LD from Яндекс uses Z
-        # timestamps, but its clock value is not the public showtime; the
-        # Yandex-specific schedule parser replaces the time when available.
-        parsed = parsed.astimezone(timezone(timedelta(hours=3)))
+    if require_local_time and parsed.utcoffset() == timedelta(0):
+        if not utc_zone:
+            return None, None
+        try:
+            parsed = parsed.astimezone(ZoneInfo(utc_zone))
+        except (ZoneInfoNotFoundError, ValueError, OverflowError):
+            return None, None
     date = f"{parsed.day} {MONTHS[parsed.month]}"
     time = parsed.strftime("%H:%M") if has_time else None
     return date, time
 
 
-def _yandex_schedule(meta: dict[str, str], html: str) -> tuple[str | None, str | None]:
-    """Read the selected local session instead of Яндекс's broad JSON-LD range."""
+def _yandex_schedule(meta: dict[str, str], html: str) -> tuple[str | None, list[str | None]]:
+    """Use the published title to select embedded local showtimes."""
     title = meta.get("og:title") or meta.get("twitter:title") or ""
-    date_match = NUMERIC_FULL_DATE_RE.search(title)
-    if not date_match:
-        return None, None
-    day = int(date_match.group("day"))
-    month = int(date_match.group("month"))
-    year = int(date_match.group("year"))
-    iso_date = f"{year:04d}-{month:02d}-{day:02d}"
-    showtimes = {
-        match.group("value")
-        for match in SINGLE_SHOWTIME_RE.finditer(html)
-        if match.group("value").startswith(f"{iso_date}T")
-    }
-    time: str | None = None
-    if len(showtimes) == 1:
-        time = next(iter(showtimes)).split("T", 1)[1][:5]
-    return f"{day} {MONTHS[month]}", time
+    dates: set[tuple[int, int]] = set()
+    years: set[int] = set()
+    for pattern in (NUMERIC_FULL_DATE_RE, YANDEX_WORD_DATE_RE):
+        for match in pattern.finditer(title):
+            day = int(match["day"])
+            month_text = match["month"]
+            month = int(month_text) if month_text.isdecimal() else MONTHS.index(month_text.casefold())
+            dates.add((month, day))
+            if match["year"]:
+                years.add(int(match["year"]))
+    if len(dates) != 1 or len(years) > 1:
+        return None, [None]
+    month, day = dates.pop()
+    year = next(iter(years), None)
+    try:
+        datetime(year if year is not None else 2000, month, day)
+    except ValueError:
+        return None, [None]
+    slots = set()
+    for match in SINGLE_SHOWTIME_RE.finditer(html):
+        slot = _local_slot(match["value"])
+        if slot and (slot.month, slot.day) == (month, day) and (year is None or slot.year == year):
+            slots.add(slot)
+    if len({slot.year for slot in slots}) > 1:
+        return None, [None]
+    times = sorted({slot.strftime("%H:%M") for slot in slots})
+    return f"{day} {MONTHS[month]}", times or [None]
 
 
 def _performer_name(value: Any) -> str | None:

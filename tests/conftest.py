@@ -2,10 +2,20 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 import pytest_asyncio
 
 from app.db.database import Database
 from app.services.venue_service import VenueService
+
+
+@pytest.fixture
+def valid_description() -> str:
+    return (
+        "На сцене встретятся плотный гитарный звук и мягкий вокал. "
+        "Программа постепенно меняет настроение, от спокойных куплетов до громких припевов. "
+        "В живом исполнении знакомые мелодии звучат иначе, с паузами и вниманием к деталям."
+    )
 
 
 @pytest_asyncio.fixture

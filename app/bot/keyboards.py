@@ -20,6 +20,12 @@ def draft_keyboard(draft_id: str, *, allow_regeneration: bool = True) -> InlineK
     )
 
 
+def delivery_retry_keyboard(draft_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Повторить отправку", callback_data=f"deliver:{draft_id}")],
+    ])
+
+
 def venue_save_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[

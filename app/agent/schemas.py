@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
 
 from app.models import PendingEvent
+
+
+DESCRIPTION_WORD_RE = re.compile(r"[^\W_]+(?:[-‑'’][^\W_]+)*")
 
 
 class AgentRequest(BaseModel):
@@ -23,7 +28,14 @@ class AgentResult(BaseModel):
 
     # Nullable is not optional: the wire contract requires every property.
     artist: str | None
-    description: str = Field(min_length=1, max_length=1200)
+    description: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1200)]
     age_restriction: str | None
     extra_info: str | None
     warnings: list[str]
+
+    @field_validator("description")
+    @classmethod
+    def check_word_count(cls, value: str) -> str:
+        if not 30 <= len(DESCRIPTION_WORD_RE.findall(value)) <= 60:
+            raise ValueError("Description must contain 30–60 words")
+        return value
