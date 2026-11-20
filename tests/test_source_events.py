@@ -247,6 +247,23 @@ def test_qtickets_combines_metadata_only_when_calendar_date_and_venue_are_compat
     assert (event.time, event.time_needs_confirmation) == (expected_time, expected_time is None)
 
 
+@pytest.mark.parametrize(("title", "time"), [
+    ("Двери в 18:00 — Группа А 12 декабря 2026, Клуб в 21:00", "21:00"),
+    ("Группа А 12 декабря 2026, Клуб в 18:00 и 21:00", None),
+    ("Группа А 12 декабря 2026, Клуб — двери в 18:00", None),
+    ("Группа Б 12 декабря 2026, Клуб в 21:00", None),
+])
+def test_qtickets_reconciles_artists_and_distinguishes_doors_from_showtime(title, time):
+    html = f"""
+    <meta property="og:title" content="{title}">
+    <script type="application/ld+json">
+      {{"@type":"Event","name":"Группа А","startDate":"2026-12-12","location":{{"name":"Клуб"}}}}
+    </script>"""
+    event, = parse_event_page("https://qtickets.ru/event/test", html)
+    assert (event.artist, event.venue_name) == ("Группа А", "Клуб")
+    assert (event.time, event.time_needs_confirmation) == (time, time is None)
+
+
 @pytest.mark.parametrize(("address", "city"), [
     ("ул. Арбат, д. 12А, Москва, Россия", "Москва"),
     ("Ленинский р-н, ул. Ленина, 1", None),

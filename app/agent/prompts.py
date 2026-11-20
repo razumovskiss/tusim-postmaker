@@ -59,10 +59,8 @@ def _word_clock_matches(text: str, hour: int, minute: int) -> bool:
     clock = hour % 12 or 12
     short_hours = rf"(?:0?{clock}|{_number_words(clock)})"
     next_clock = clock % 12 + 1
-    if hour == 17:
-        period = r"(?:дня|вечера)"
-    else:
-        period = "вечера" if hour >= 18 else "дня" if hour >= 12 else "утра" if hour >= 5 else "ночи"
+    period = "вечера" if hour >= 18 else "дня" if hour >= 12 else "утра" if hour >= 5 else "ночи"
+    period = {4: r"(?:ночи|утра)", 17: r"(?:дня|вечера)", 23: r"(?:вечера|ночи)"}.get(hour, period)
     hour_unit = r"час(?:а|ов)?"
     period_word = r"(?:утра|дня|вечера|ночи)"
     optional_period = rf"(?:\s+{period}\b|(?!\s+{period_word}\b))"
@@ -78,7 +76,7 @@ def _word_clock_matches(text: str, hour: int, minute: int) -> bool:
             rf"\bв\s+(?:{hour_marker}|{hours})\b{clock_context}",
             text,
         ))
-    if minute == 30 and re.search(rf"\b(?:пол|половине\s+){ORDINALS[next_clock]}\b{optional_period}", text):
+    if minute == 30 and re.search(rf"\b(?:пол[-– ]?|половине\s+){ORDINALS[next_clock]}\b{optional_period}", text):
         return True
     if minute == 45 and re.search(rf"\bбез\s+четверти\s+{_number_words(next_clock)}\b{optional_period}", text):
         return True

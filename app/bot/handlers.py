@@ -41,7 +41,7 @@ from app.services.event_enrichment import require_local_time, same_venue_address
 from app.services.event_parser import DATE_RE, TIME_RE, caption_links, choose_event_url
 from app.services.post_builder import CaptionTooLongError, TicketLineError
 from app.services.source_events import (
-    SourceEvent, SourcePageError, SourceSessionUnavailable, bare_city, matches_afisha_session, same_event_date,
+    SourceEvent, SourcePageError, SourceSessionUnavailable, address_city, bare_city, matches_afisha_session, same_event_date,
 )
 from app.services.template_service import TemplateCaptureError, TemplateService
 from app.services.venue_service import normalize_venue_key
@@ -274,7 +274,40 @@ def build_router(services: AppServices) -> Router:
             return
         pending.event_url = url
         pending.source_url = pending.event_url
-        await _enrich_or_advance(message, state, pending, services)
+        try:
+            await _enrich_or_advance(message, state, pending, services)
+        except TelegramAPIError:
+            if await state.get_state() != EventStates.waiting_url.state:
+                raise
+            await _notify_lookup(
+                message, state, pending,
+                "Telegram не показал следующий шаг. Ответь на запрос билетной ссылки ещё раз.",
+            )
+
+    @router.message(EventStates.waiting_source_city, F.text)
+    async def receive_source_city_address(message: Message, state: FSMContext) -> None:
+        pending = await _pending(state)
+        _remember_message(pending, message.message_id)
+        source = SourceEvent.model_validate((await state.get_data())["source_city_event"])
+        address = (message.text or "").strip()
+        locality, street, _ = address_city(address, pending.venue_name or source.venue_name)
+        if not locality or _city_key(locality) != _city_key(pending.city) or not street:
+            await _ask_for_city_address(message, state, pending, source, services.database)
+            return
+        venue_name = pending.venue_name or pending.unknown_venue_name or source.venue_name
+        if venue_name:
+            keep_venue = pending.venue_key and pending.venue_address and same_venue_address(
+                pending.venue_address, address, pending.city,
+            )
+            pending.venue_name = venue_name
+            if not keep_venue:
+                pending.venue_key = None
+                pending.unknown_venue_name = venue_name
+                pending.venue_save_decided = False
+            pending.user_fields = list(dict.fromkeys([*pending.user_fields, "venue"]))
+        pending.venue_address = address
+        source = source.model_copy(update={"venue_city": pending.city, "venue_city_candidate": None})
+        await _apply_source_or_ask(message, state, pending, source, services, selected=True)
 
     @router.message(EventStates.waiting_artist, F.text)
     async def receive_artist(message: Message, state: FSMContext) -> None:
@@ -326,6 +359,19 @@ def build_router(services: AppServices) -> Router:
             return
         pending.user_fields = list(dict.fromkeys([*pending.user_fields, "venue"]))
         known = await services.venues.for_city(pending.city).find(name)
+        if pending.venue_address:
+            if known and same_venue_address(known.address, pending.venue_address, pending.city):
+                pending.venue_key = known.key
+                pending.venue_name = known.name
+                pending.unknown_venue_name = None
+                pending.venue_save_decided = True
+            else:
+                pending.venue_key = None
+                pending.venue_name = name
+                pending.unknown_venue_name = name
+                pending.venue_save_decided = False
+            await _advance_or_generate(message, state, services, pending=pending)
+            return
         if known:
             pending.venue_key, pending.venue_name, pending.venue_address = known.key, known.name, known.address
             pending.unknown_venue_name = None
@@ -426,7 +472,10 @@ def build_router(services: AppServices) -> Router:
             with suppress(TelegramAPIError):
                 await callback.answer("Не удалось показать следующий шаг. Повтори выбор.", show_alert=True)
 
-    @router.callback_query(StateFilter(EventStates.waiting_source_choice, EventStates.waiting_url), F.data == "source:change_url")
+    @router.callback_query(
+        StateFilter(EventStates.waiting_source_choice, EventStates.waiting_source_city, EventStates.waiting_url),
+        F.data == "source:change_url",
+    )
     async def change_source_url(callback: CallbackQuery, state: FSMContext) -> None:
         if callback.message is None:
             return
@@ -454,7 +503,7 @@ def build_router(services: AppServices) -> Router:
 
     @router.callback_query(
         StateFilter(EventStates.waiting_source_confirmation, EventStates.waiting_source_choice,
-                    EventStates.waiting_url, EventStates.cancelling),
+                    EventStates.waiting_source_city, EventStates.waiting_url, EventStates.cancelling),
         F.data == "source:cancel",
     )
     async def cancel_source_event(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
@@ -714,10 +763,7 @@ async def _enrich_or_advance(
     if not pending.event_url:
         await _advance_or_generate(message, state, services)
         return
-    await _answer_for_pending(
-        message, services.database, state, pending, "🔎 Читаю страницу события…",
-        reply_markup=ReplyKeyboardRemove(),
-    )
+    await _notify_lookup(message, state, pending, "🔎 Читаю страницу события…")
     source_state = await state.get_data()
     expected_data = source_state.get("expected_source")
     expected = SourceEvent.model_validate(expected_data) if expected_data else None
@@ -736,12 +782,9 @@ async def _enrich_or_advance(
             )
             return
         logger.info("Source enrichment unavailable for message id=%s: %s", pending.telegram_message_id, type(error).__name__)
-        await _answer_for_pending(
-            message,
-            services.database, state,
-            pending,
+        await _notify_lookup(
+            message, state, pending,
             "Не получилось заполнить всё по странице — уточню только недостающие данные.",
-            reply_markup=ReplyKeyboardRemove(),
         )
         await _advance_or_generate(message, state, services)
         return
@@ -776,6 +819,30 @@ async def _enrich_or_advance(
     await _apply_source_or_ask(message, state, pending, events[0], services)
 
 
+async def _notify_lookup(message: Message, state: FSMContext, pending: PendingEvent, text: str) -> None:
+    with suppress(TelegramAPIError):
+        await _answer_for_event(message, pending, text)
+        await _store_pending(state, pending)
+
+
+def _city_key(city: str | None) -> str:
+    return normalize_venue_key(bare_city(city)) if city else ""
+
+
+async def _ask_for_city_address(
+    message: Message, state: FSMContext, pending: PendingEvent, source: SourceEvent, database: Database,
+) -> None:
+    await state.update_data(source_city_event=source.model_dump(mode="json"))
+    await _answer_for_pending(
+        message, database, state, pending,
+        f"Уточни город площадки. На странице указан адрес «{(source.venue_address or '')[:180]}». "
+        f"Если событие в городе «{pending.city}», ответь полным адресом с названием города. "
+        "Можно также уточнить ссылку или отменить заявку.",
+        next_state=EventStates.waiting_source_city,
+        reply_markup=source_choice_keyboard([], unavailable=True),
+    )
+
+
 async def _ask_for_source_url(
     message: Message, state: FSMContext, pending: PendingEvent, database: Database, text: str,
     *, allow_reset: bool = False,
@@ -799,14 +866,17 @@ async def _apply_source_or_ask(
     message: Message, state: FSMContext, pending: PendingEvent, source: SourceEvent, services: AppServices,
     *, selected: bool = False,
 ) -> None:
-    source_city = normalize_venue_key(bare_city(source.venue_city)) if source.venue_city else ""
-    city = normalize_venue_key(bare_city(pending.city))
+    source_city = _city_key(source.venue_city)
+    city = _city_key(pending.city)
+    candidate_matches = _city_key(source.venue_city_candidate) == city
     needs_city_check = (await state.get_data()).get("needs_city_check")
-    if (source_city and source_city != city) or (needs_city_check and not source_city):
-        reason = (
-            f"На странице указан город «{source.venue_city[:100]}», а заявка для города «{pending.city}»."
-            if source_city else f"По этой ссылке не удалось подтвердить город «{pending.city}»."
-        )
+    if (source_city and source_city != city) or (needs_city_check and not source_city and not candidate_matches):
+        if source.venue_city and source_city:
+            reason = f"На странице указан город «{source.venue_city[:100]}», а заявка для города «{pending.city}»."
+        elif source.venue_city_candidate:
+            reason = f"В адресе указан возможный город «{source.venue_city_candidate[:100]}» вместо «{pending.city}»."
+        else:
+            reason = f"По этой ссылке не удалось подтвердить город «{pending.city}»."
         await state.update_data(needs_city_check=True)
         await _answer_for_pending(
             message, services.database, state, pending,
@@ -814,6 +884,9 @@ async def _apply_source_or_ask(
             next_state=EventStates.waiting_source_choice,
             reply_markup=source_choice_keyboard([], unavailable=True),
         )
+        return
+    if source.venue_city_candidate:
+        await _ask_for_city_address(message, state, pending, source, services.database)
         return
     pending = await services.enrichment.apply(pending, source)
     if selected:

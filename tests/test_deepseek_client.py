@@ -73,6 +73,10 @@ async def test_deepseek_retries_invalid_description(monkeypatch, tmp_path, valid
     ("Зрители встретятся в семь часов тридцать минут утра", None, "19:30", False),
     ("В семь часов двадцать одну минуту вечера начнётся концерт", None, "19:21", True),
     ("В программе семь часов тридцать минут живой музыки", None, "19:30", False),
+    ("В полдвенадцатого ночи начнётся выступление", None, "23:30", True),
+    ("Музыканты начнут в полпятого утра", None, "04:30", True),
+    ("В пол-двенадцатого ночи начнётся выступление", None, "23:30", True),
+    ("Музыканты начнут в полпятого вечера", None, "04:30", False),
 ])
 def test_schedule_repetition_in_russian_words(text, date, time, expected):
     assert description_repeats_schedule(text, date, time) is expected

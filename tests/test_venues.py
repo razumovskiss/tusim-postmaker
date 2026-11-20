@@ -1,5 +1,7 @@
-import pytest
+import asyncio
 from pathlib import Path
+
+import pytest
 
 from app.models import PendingEvent, Venue
 from app.services.venue_service import VenueService
@@ -48,3 +50,18 @@ async def test_migration_preserves_customized_venue_name(database):
     await service.initialize()
 
     assert (await service.find("med")).name == "Пользовательское название"
+
+
+@pytest.mark.asyncio
+async def test_custom_venue_identity_uses_normalized_name_address_and_city(venue_service):
+    city = venue_service.for_city("Иркутск")
+    first, repeated, different = await asyncio.gather(
+        city.add_custom_venue("Зал Ёлка", "Улица, 1"),
+        venue_service.for_city("Иркутск").add_custom_venue("ЗАЛ ЕЛКА", "улица 1"),
+        city.add_custom_venue("Зал Ёлка", "Улица, 2"),
+    )
+    other_city = await venue_service.for_city("Томск").add_custom_venue("Зал Ёлка", "Улица, 1")
+    assert repeated == first
+    assert different.key != first.key
+    assert len(await city.list_venues()) == 2
+    assert await venue_service.for_city("Томск").list_venues() == [other_city]

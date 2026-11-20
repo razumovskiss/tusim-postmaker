@@ -11,6 +11,10 @@ from app.services.venue_service import VenueService
 
 
 URL_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
+LINK_LABEL_RE = re.compile(
+    r"(?:купить\s+(?:билет(?:ы)?|билеты\s+здесь)|билет(?:ы)?(?:\s+здесь)?|"
+    r"ссылка\s+на\s+билеты|профиль|подробнее|регистрация)", re.IGNORECASE,
+)
 TIME_RE = re.compile(r"(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d(?!\d)")
 MONTHS = "января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря"
 DATE_RE = re.compile(
@@ -20,7 +24,9 @@ DATE_RE = re.compile(
 )
 
 
-def caption_links(text: str, entities: list[MessageEntity] | None = None) -> list[tuple[str, tuple[int, int]]]:
+def caption_links(
+    text: str, entities: list[MessageEntity] | None = None,
+) -> list[tuple[str, tuple[int, int] | None]]:
     links = []
     for entity in entities or ():
         if entity.type not in {"url", "text_link"}:
@@ -29,9 +35,11 @@ def caption_links(text: str, entities: list[MessageEntity] | None = None) -> lis
         end = utf16_offset_to_python_index(text, entity.offset + entity.length)
         url = entity.url if entity.type == "text_link" else text[start:end]
         if url and URL_RE.fullmatch(url):
-            links.append((url, (start, end)))
+            label = re.sub(r"^[^\w]+|[^\w]+$", "", text[start:end])
+            mask = entity.type == "url" or bool(URL_RE.fullmatch(text[start:end]) or LINK_LABEL_RE.fullmatch(label))
+            links.append((url, (start, end) if mask else None))
     for match in URL_RE.finditer(text):
-        if any(start < match.end() and match.start() < end for _, (start, end) in links):
+        if any(span and span[0] < match.end() and match.start() < span[1] for _, span in links):
             continue
         line_start = text.rfind("\n", 0, match.start()) + 1
         line_end = text.find("\n", match.end())
@@ -42,7 +50,7 @@ def caption_links(text: str, entities: list[MessageEntity] | None = None) -> lis
     return links
 
 
-def choose_event_url(links: list[tuple[str, tuple[int, int]]]) -> str | None:
+def choose_event_url(links: list[tuple[str, tuple[int, int] | None]]) -> str | None:
     urls = list(dict.fromkeys(url for url, _ in links))
     candidates = [url for url in urls if is_supported_source_url(url)] or urls
     return candidates[0] if len(candidates) == 1 else None
@@ -58,8 +66,8 @@ class EventParser:
     ) -> ParsedCaption:
         raw = caption or ""
         links = caption_links(raw, entities)
-        spans = [span for _, span in links]
-        # Links and their labels cannot supply explicit dates, artists or venues.
+        spans = [span for _, span in links if span is not None]
+        # Keep visible artist and venue names when they're clickable.
         caption_text = self._remove_spans(raw, spans)
         empty_link_lines = []
         for start, end in spans:

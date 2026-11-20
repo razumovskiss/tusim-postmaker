@@ -104,7 +104,7 @@ def same_venue_address(first: str, second: str, city: str) -> bool:
     normalized = []
     city_key = normalize_venue_key(bare_city(city))
     for address in (first, second):
-        locality, street = address_city(address)
+        locality, street, _ = address_city(address)
         if locality and street and normalize_venue_key(bare_city(locality)) == city_key:
             address = street
         key = normalize_venue_key(address)

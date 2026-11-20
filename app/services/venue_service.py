@@ -56,11 +56,21 @@ class VenueService:
         return venue, span
 
     async def add_custom_venue(self, name: str, address: str) -> Venue:
-        base_key = normalize_venue_key(name) or "venue"
-        suffix = 1
+        name_key = normalize_venue_key(name)
+        base_key = name_key or "venue"
+        address_key = normalize_venue_key(address)
         while True:
-            key = base_key if suffix == 1 else f"{base_key}-{suffix}"
+            venues = await self.list_venues()
+            for existing in venues:
+                if normalize_venue_key(existing.name) == name_key and normalize_venue_key(existing.address) == address_key:
+                    return existing
+            occupied = {venue.key for venue in venues}
+            key, suffix = base_key, 1
+            while key in occupied:
+                suffix += 1
+                key = f"{base_key}-{suffix}"
             venue = Venue(key=key, name=name.strip(), address=address.strip(), aliases=[name.strip()])
             if await self._database.insert_city_venue(self.city, venue):
                 return venue
-            suffix += 1
+            # Another request may have inserted this venue under the same key.
+            # Refresh the directory before choosing a different key.

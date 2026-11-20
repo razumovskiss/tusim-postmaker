@@ -419,6 +419,141 @@ async def test_profile_cannot_displace_ticket_link_or_resolve_competing_tickets(
 
 
 @pytest.mark.asyncio
+async def test_linked_artist_text_remains_editor_fact_in_the_preview(chat, venue_service):
+    url = "https://qtickets.ru/event/test"
+    artist = "Группа редактора 🎸"
+    await chat.database.insert_city_venue("Иркутск", Venue(key="club", name="Клуб", address="Улица, 1"))
+    chat.services.parser = EventParser(venue_service)
+    chat.services.sources.fetch.return_value = [
+        SourceEvent(provider="qtickets", source_url=url, artist="Группа из источника",
+                    description="Описание события."),
+    ]
+    chat.services.enrichment = EventEnrichmentService(venue_service)
+    await chat.send_poster(caption=f"{artist}\n21 ноября\nКлуб\n{url}", caption_entities=[
+        {"type": "text_link", "offset": 0, "length": utf16_length(artist), "url": "https://example.com/profile"},
+    ])
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
+    preview = chat.outgoing[-1][1]
+    assert preview.caption.startswith("ГРУППА РЕДАКТОРА 🎸 В ИРКУТСКЕ!")
+    assert [entity.url for entity in preview.caption_entities if entity.type == "text_link"] == [url, url]
+
+
+@pytest.mark.asyncio
+async def test_qtickets_ask_for_time_when_metadata_describes_another_artist(chat, venue_service):
+    url = "https://qtickets.ru/event/test"
+    chat.services.parser.parse.return_value.artist = None
+    chat.services.parser.parse.return_value.date = None
+    chat.services.parser.parse.return_value.event_url = url
+    chat.services.sources.fetch.return_value = parse_event_page(url, """
+        <meta property="og:title" content="Группа Б 12 декабря 2026, Клуб в 21:00">
+        <script type="application/ld+json">
+          {"@type":"Event","name":"Группа А","startDate":"2026-12-12","location":{"name":"Клуб"}}
+        </script>""")
+    chat.services.enrichment = EventEnrichmentService(venue_service)
+    await chat.send_poster()
+    assert "Пришли точное время" in chat.outgoing[-1][1].text
+    chat.agent.generate_event_post.assert_not_awaited()
+    await chat.reply(11, "19:30")
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
+    assert chat.outgoing[-1][1].caption.startswith("ГРУППА А В ИРКУТСКЕ!")
+    assert "Время: 19:30" in chat.outgoing[-1][1].caption
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_city_suffix_requires_a_corrected_local_address(chat, venue_service):
+    url = "https://qtickets.ru/event/test"
+    chat.services.parser.parse.return_value.event_url = url
+    chat.services.sources.fetch.return_value = parse_event_page(url, """
+        <script type="application/ld+json">
+          {"@type":"Event","name":"Артист","location":{"name":"Клуб","address":"Арбат, 12, Москва"}}
+        </script>""")
+    chat.services.enrichment = EventEnrichmentService(venue_service)
+    await chat.send_poster()
+    assert "Уточни город площадки" in chat.outgoing[-1][1].text
+    assert "Арбат, 12, Москва" in chat.outgoing[-1][1].text
+    for mid, invalid in ((11, "г. Москва, ул. Арбат, 12"), (12, "г. Иркутск, Россия")):
+        await chat.reply(mid, invalid)
+        assert "Уточни город площадки" in chat.outgoing[-1][1].text
+    chat.agent.generate_event_post.assert_not_awaited()
+    address = "г. Иркутск, ул. Ленина, 7"
+    await chat.reply(13, address)
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
+    await chat.click(chat.outgoing[-1][0], "venue:once")
+    assert f"Адрес площадки: {address}" in chat.outgoing[-1][1].caption
+    assert "Москва" not in chat.outgoing[-1][1].caption
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("venue", ["ДК Энергетик", "Энергетик"])
+async def test_venue_name_at_start_of_string_address_is_not_a_city(chat, venue_service, venue):
+    url = "https://qtickets.ru/event/test"
+    address = f"{venue}, ул. Ленина, 1"
+    chat.services.parser.parse.return_value.venue = None
+    chat.services.parser.parse.return_value.event_url = url
+    chat.services.sources.fetch.return_value = parse_event_page(url, f"""
+        <script type="application/ld+json">
+          {{"@type":"Event","name":"Артист","location":{{"name":"{venue}","address":"{address}"}}}}
+        </script>""")
+    chat.services.enrichment = EventEnrichmentService(venue_service)
+    await chat.send_poster()
+    assert "Проверь перед генерацией" in chat.outgoing[-1][1].text
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
+    await chat.click(chat.outgoing[-1][0], "venue:once")
+    assert f"Адрес площадки: {address}" in chat.outgoing[-1][1].caption
+
+
+@pytest.mark.asyncio
+async def test_structured_city_and_country_do_not_fill_unknown_venue_address(chat, venue_service):
+    url = "https://qtickets.ru/event/test"
+    chat.services.venues = venue_service
+    chat.services.parser.parse.return_value.venue = None
+    chat.services.parser.parse.return_value.event_url = url
+    chat.services.sources.fetch.return_value = parse_event_page(url, """
+        <script type="application/ld+json">
+          {"@type":"Event","name":"Артист","location":{"name":"Зал А","address":{
+            "@type":"PostalAddress","addressLocality":"Иркутск","addressCountry":"Россия"}}}
+        </script>""")
+    chat.services.enrichment = EventEnrichmentService(venue_service)
+    await chat.send_poster()
+    assert "Пришли её адрес" in chat.outgoing[-1][1].text
+    chat.agent.generate_event_post.assert_not_awaited()
+    city = venue_service.for_city("Иркутск")
+    assert await city.list_venues() == []
+    await chat.reply(11, "ул. Ленина, 7")
+    await chat.click(chat.outgoing[-1][0], "venue:save")
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
+    assert "Адрес площадки: ул. Ленина, 7" in chat.outgoing[-1][1].caption
+    venue, = await city.list_venues()
+    assert venue.address == "ул. Ленина, 7"
+
+
+@pytest.mark.asyncio
+async def test_link_prompt_survives_failed_confirmation_card_after_lookup(chat):
+    url = "https://qtickets.ru/event/test"
+    chat.services.parser.parse.return_value.event_url = None
+    await chat.send_poster()
+    link_prompt_id = chat.outgoing[-1][0]
+
+    async def fail_confirmation_once(method):
+        if isinstance(method, SendMessage) and method.text.startswith("Нашёл данные"):
+            chat.before_request.side_effect = None
+            raise TelegramNetworkError(method, "offline")
+
+    chat.before_request.side_effect = fail_confirmation_once
+    await chat.reply(11, url, prompt_id=link_prompt_id)
+    lookup_id = next(mid for mid, method in chat.outgoing if method.text.startswith("🔎 Читаю страницу"))
+    assert await chat.database.request_for_prompt(42, lookup_id) is None
+    assert "Ответь на запрос билетной ссылки ещё раз" in chat.outgoing[-1][1].text
+    await chat.reply(12, url, prompt_id=link_prompt_id)
+    assert "Проверь перед генерацией" in chat.outgoing[-1][1].text
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
+    preview_id, preview = chat.outgoing[-1]
+    draft_id = chat.preview_keyboard(preview_id).inline_keyboard[0][0].callback_data.split(":", 1)[1]
+    assert lookup_id in (await chat.database.get_draft(draft_id)).workflow_message_ids
+    assert isinstance(preview, SendPhoto) and chat.services.sources.fetch.await_count == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("address", "conflicting"), [
     ("ул. Арбат, 12, Москва", True),
     ("Ленинский район, ул. Ленина, 1", False),
@@ -489,6 +624,26 @@ async def test_saving_venue_twice_after_telegram_failure_keeps_one_row(chat, ven
         ("Зал А", "Улица А, 1"),
     ]
     chat.agent.generate_event_post.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_open_posters_reuse_the_same_saved_venue(chat, venue_service):
+    chat.services.venues = venue_service
+    chat.services.parser.parse.return_value.venue = None
+    chat.services.parser.parse.return_value.unknown_venue_name = "Зал А"
+    chat.services.sources.fetch.side_effect = SourcePageError("offline")
+    await chat.send_poster(10)
+    first_prompt = chat.outgoing[-1][0]
+    await chat.send_poster(11)
+    second_prompt = chat.outgoing[-1][0]
+    await chat.reply(12, "Улица А, 1", prompt_id=first_prompt)
+    first_save = chat.outgoing[-1][0]
+    await chat.reply(13, "Улица А, 1", prompt_id=second_prompt)
+    second_save = chat.outgoing[-1][0]
+    await asyncio.gather(chat.click(first_save, "venue:save"), chat.click(second_save, "venue:save"))
+    saved, = await venue_service.for_city("Иркутск").list_venues()
+    assert (saved.name, saved.address) == ("Зал А", "Улица А, 1")
+    assert chat.agent.generate_event_post.await_count == 2
 
 
 @pytest.mark.asyncio
