@@ -1,5 +1,7 @@
 import pytest
+from aiogram.types import MessageEntity
 
+from app.services.entities import utf16_length
 from app.services.event_parser import EventParser
 
 
@@ -37,6 +39,17 @@ async def test_schedule_and_venue_inside_link_are_not_editor_input(venue_service
     assert (parsed.artist, parsed.venue, parsed.date) == (None, None, None)
     parsed = await parser.parse(url + "\n18 декабря 22:30")
     assert (parsed.date, parsed.time) == ("18 декабря", "22:30")
+
+
+@pytest.mark.asyncio
+async def test_keeps_url_punctuation_on_its_own_line_and_in_telegram_url_entity(venue_service):
+    url = "https://www.afisha.ru/concert/test/?priorityDates=12-11-2026!"
+    parser = EventParser(venue_service)
+    assert (await parser.parse(f"  {url} \n")).event_url == url
+    lead = "🎸 "
+    entity = MessageEntity(type="url", offset=utf16_length(lead), length=utf16_length(url))
+    parsed = await parser.parse(f"{lead}{url} 18 декабря", entities=[entity])
+    assert parsed.event_url == url and parsed.date == "18 декабря"
 
 
 @pytest.mark.asyncio

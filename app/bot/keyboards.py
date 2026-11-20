@@ -26,6 +26,12 @@ def delivery_retry_keyboard(draft_id: str) -> InlineKeyboardMarkup:
     ])
 
 
+def verification_retry_keyboard(draft_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Завершить проверку", callback_data=f"verify_retry:{draft_id}")],
+    ])
+
+
 def venue_save_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[

@@ -21,15 +21,73 @@ RUSSIAN_MONTH_NUMBERS = {
     "мая": 5, "июня": 6, "июля": 7, "августа": 8,
     "сентября": 9, "октября": 10, "ноября": 11, "декабря": 12,
 }
+CARDINALS = (
+    "ноль", "один", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять", "десять",
+    "одиннадцать", "двенадцать", "тринадцать", "четырнадцать", "пятнадцать", "шестнадцать",
+    "семнадцать", "восемнадцать", "девятнадцать",
+)
+ORDINALS = (
+    "", "первого", "второго", "третьего", "четвертого", "пятого", "шестого", "седьмого",
+    "восьмого", "девятого", "десятого", "одиннадцатого", "двенадцатого", "тринадцатого",
+    "четырнадцатого", "пятнадцатого", "шестнадцатого", "семнадцатого", "восемнадцатого", "девятнадцатого",
+)
+
+
+def _number_words(number: int) -> str:
+    if number < 20:
+        return CARDINALS[number]
+    tens, units = divmod(number, 10)
+    prefix = ("двадцать", "тридцать", "сорок", "пятьдесят")[tens - 2]
+    return f"{prefix} {CARDINALS[units]}" if units else prefix
+
+
+def _ordinal_words(day: int) -> str:
+    if day < 20:
+        return ORDINALS[day]
+    if day % 10 == 0:
+        return "двадцатого" if day == 20 else "тридцатого"
+    return f"{_number_words(day // 10 * 10)} {ORDINALS[day % 10]}"
+
+
+def _word_clock_matches(text: str, hour: int, minute: int) -> bool:
+    hours = rf"(?:0?{hour}|{_number_words(hour)})"
+    clock = hour % 12 or 12
+    short_hours = rf"(?:0?{clock}|{_number_words(clock)})"
+    next_clock = clock % 12 + 1
+    period = "вечера" if hour >= 18 else "дня" if hour >= 12 else "утра" if hour >= 5 else "ночи"
+    hour_unit = r"час(?:а|ов)?"
+    period_word = r"(?:утра|дня|вечера|ночи)"
+    optional_period = rf"(?:\s+{period}\b|(?!\s+{period_word}\b))"
+    if minute == 0:
+        if re.search(rf"\b{short_hours}(?:\s+{hour_unit})?\s+{period}\b", text):
+            return True
+        return bool(re.search(
+            rf"\b(?:в\s+{hours}(?:\s+{hour_unit})?|{hours}\s+{hour_unit})"
+            rf"(?!\s+(?:{hour_unit}|{period_word}|\d+|минут\w*|секунд\w*|раз\w*|{'|'.join(CARDINALS)}"
+            rf"|двадцать|тридцать|сорок|пятьдесят)\b)(?!\w)",
+            text,
+        ))
+    if minute == 30 and re.search(rf"\b(?:пол|половине\s+){ORDINALS[next_clock]}\b{optional_period}", text):
+        return True
+    if minute == 45 and re.search(rf"\bбез\s+четверти\s+{_number_words(next_clock)}\b{optional_period}", text):
+        return True
+    minutes = rf"(?:{minute:02d}|{minute}|{_number_words(minute)})"
+    if re.search(rf"\b{hours}\s+{hour_unit}\s+{minutes}\s+минут\w*\b", text):
+        return True
+    if re.search(rf"\bв\s+{hours}\s+{minutes}(?!\w|\s+{period_word}\b)", text):
+        return True
+    return bool(re.search(rf"\b{short_hours}\s+{minutes}\s+{period}\b", text))
 
 
 def description_repeats_schedule(description: str, date: str | None, time: str | None) -> bool:
-    text = description.casefold()
+    text = re.sub(r"\s+", " ", description.casefold().replace("ё", "е"))
     if time:
         clock = DISPLAY_TIME_RE.fullmatch(time.strip())
         if clock:
             hour, minute = int(clock[1]), clock[2]
             if any(int(match[1]) == hour and match[2] == minute for match in DISPLAY_TIME_RE.finditer(text)):
+                return True
+            if _word_clock_matches(text, hour, int(minute)):
                 return True
         elif re.search(rf"(?<!\d){re.escape(time.casefold())}(?!\d)", text):
             return True
@@ -43,6 +101,7 @@ def description_repeats_schedule(description: str, date: str | None, time: str |
         + r")(?:\s+(?P<year>\d{4}))?",
         raw_date,
     )
+    day = month = None
     if word_date:
         day = int(word_date.group("day"))
         month = RUSSIAN_MONTH_NUMBERS[word_date.group("month")]
@@ -50,13 +109,19 @@ def description_repeats_schedule(description: str, date: str | None, time: str |
         if word_date.group("year"):
             variants.add(f"{day:02d}.{month:02d}.{word_date.group('year')}")
     numeric_date = re.search(
-        r"(?<!\d)(?P<day>0?[1-9]|[12]\d|3[01])[./-](?P<month>0?[1-9]|1[0-2])(?:[./-](?P<year>\d{2,4}))?",
+        r"(?<!\d)(?P<day>0?[1-9]|[12]\d|3[01])[./-](?P<month>0?[1-9]|1[0-2])(?:[./-](?P<year>\d{2,4}))?(?!\d)",
         raw_date,
     )
     if numeric_date:
         day, month = int(numeric_date.group("day")), int(numeric_date.group("month"))
         month_name = next(name for name, number in RUSSIAN_MONTH_NUMBERS.items() if number == month)
         variants.update({f"{day} {month_name}", f"{day:02d}.{month:02d}", f"{day}.{month}"})
+    if day is not None and month is not None:
+        month_name = next(name for name, number in RUSSIAN_MONTH_NUMBERS.items() if number == month)
+        ordinal = _ordinal_words(day)
+        nominative = ordinal[:-3] + ("ое" if ordinal.endswith("ого") else "е")
+        if re.search(rf"(?<!\w)(?:0?{day}(?:[-–]?(?:го|е))?|{ordinal}|{nominative})\s*{month_name}\b", text):
+            return True
     return any(
         variant and re.search(rf"(?<!\w){re.escape(variant)}(?!\w)", text)
         for variant in variants

@@ -6,6 +6,7 @@ import pytest
 from pydantic import SecretStr
 
 from app.agent.deepseek_client import DeepSeekClient
+from app.agent.prompts import description_repeats_schedule
 from app.agent.schemas import AgentRequest
 from app.models import PendingEvent
 
@@ -13,6 +14,7 @@ from app.models import PendingEvent
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalid", [
     "   ", "слово " * 29, "слово " * 61, "Начало в 19.00. ", "Начало в 19 : 00. ",
+    "Начало в семь вечера. ", "Начало двадцать первого ноября. ",
 ])
 async def test_deepseek_retries_invalid_description(monkeypatch, tmp_path, valid_description, invalid):
     path = tmp_path / "poster.jpg"
@@ -47,3 +49,19 @@ async def test_deepseek_retries_invalid_description(monkeypatch, tmp_path, valid
 
     assert result.description == valid_description
     assert session.post.call_count == 2
+
+
+@pytest.mark.parametrize(("text", "date", "time", "expected"), [
+    ("Концерт первого декабря в семь вечера", "1 декабря", "19:00", True),
+    ("Концерт двадцать четвёртого декабря", "24.12", None, True),
+    ("Первое декабря", "01/12", None, True),
+    ("Сбор в девятнадцать тридцать", None, "19:30", True),
+    ("Сбор в полвосьмого вечера", None, "19:30", True),
+    ("Финал без четверти восемь", None, "19:45", True),
+    ("Сбор в семь тридцать вечера", None, "07:30", False),
+    ("Сбор в семь часов утра", None, "19:00", False),
+    ("Сбор в семь вечера", None, "07:00", False),
+    ("Программа длится семь минут", None, "07:00", False),
+])
+def test_schedule_repetition_in_russian_words(text, date, time, expected):
+    assert description_repeats_schedule(text, date, time) is expected

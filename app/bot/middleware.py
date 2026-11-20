@@ -41,7 +41,7 @@ class AllowedUserMiddleware(BaseMiddleware):
         job_id = None
         if isinstance(event, CallbackQuery):
             action, _, draft_id = (event.data or "").partition(":")
-            if action in {"regen", "edit", "verify", "delete", "deliver"} and draft_id:
+            if action in {"regen", "edit", "verify", "verify_retry", "delete", "deliver"} and draft_id:
                 lock = self._locks.setdefault((user.id, draft_id), asyncio.Lock())
                 async with lock:
                     return await handler(event, data)

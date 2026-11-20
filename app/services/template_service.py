@@ -41,6 +41,12 @@ class TemplateService:
         return await self.load() is not None
 
     async def capture(self, text: str, entities: list[MessageEntity] | None) -> TemplateData:
+        template = self.parse(text, entities)
+        await self.save(template)
+        return template
+
+    @staticmethod
+    def parse(text: str, entities: list[MessageEntity] | None) -> TemplateData:
         if not text.strip():
             raise TemplateCaptureError("В пересланном посте нет текста или подписи.")
         source_entities = stored_entities(entities)
@@ -87,7 +93,7 @@ class TemplateService:
             ticket_start,
             ticket_start + link_match.start(),
         )
-        template = TemplateData(
+        return TemplateData(
             captured_at=datetime.now(timezone.utc),
             header=HeaderTemplate(
                 suffix=suffix,
@@ -103,8 +109,6 @@ class TemplateService:
             footer=footer,
             source_text=text,
         )
-        await self.save(template)
-        return template
 
     async def save(self, template: TemplateData) -> None:
         self._template_path.parent.mkdir(parents=True, exist_ok=True)

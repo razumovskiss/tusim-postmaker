@@ -148,7 +148,10 @@ async def test_cancel_removes_only_selected_request_and_rejects_old_card(databas
 async def test_stale_session_waits_for_an_explicit_choice(database, monkeypatch, click):
     bot = Bot(token="123:test")
     dispatcher = Dispatcher()
-    alternative = SourceEvent(provider="afisha", source_url="https://afisha.ru/concert/test/", date="12 ноября", time="21:00")
+    alternative = SourceEvent(
+        provider="afisha", source_url="https://afisha.ru/concert/test/", date="12 ноября", time="21:00",
+        session_key=("/concert/test", "12-11-2026"),
+    )
     fetch = AsyncMock(side_effect=SourceSessionUnavailable([alternative]))
     enrich = AsyncMock(side_effect=lambda pending, source: pending.model_copy(update={"date": source.date}))
     advance = AsyncMock()
@@ -191,13 +194,11 @@ async def test_stale_session_waits_for_an_explicit_choice(database, monkeypatch,
         "update_id": 2, "callback_query": {"id": "cb", "from": user, "chat_instance": "private",
                                            "message": {**chat_message, "message_id": card.message_id}, "data": click},
     }))
-    if click == "source:pick:0":
-        assert enrich.call_args.args[1] == alternative
-        advance.assert_awaited_once()
-    else:
-        enrich.assert_not_awaited()
-        state = dispatcher.fsm.get_context(bot, chat_id=1, user_id=1, destiny="poster:10")
-        assert await state.get_state() == EventStates.waiting_url.state
-        assert "Пришли ссылку на нужный сеанс." == sent_methods[-1].text
+    enrich.assert_not_awaited()
+    advance.assert_not_awaited()
+    state = dispatcher.fsm.get_context(bot, chat_id=1, user_id=1, destiny="poster:10")
+    assert await state.get_state() == EventStates.waiting_url.state
+    prompt = [method for method in sent_methods if isinstance(method, SendMessage)][-1]
+    assert "Пришли ссылку" in prompt.text
     await dispatcher.storage.close()
     await bot.session.close()

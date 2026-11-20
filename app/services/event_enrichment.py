@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import re
+
 from app.models import PendingEvent
-from app.services.source_events import SourceEvent
+from app.services.source_events import MONTHS, SourceEvent
 from app.services.venue_service import VenueService, normalize_venue_key
 
 
@@ -11,6 +13,7 @@ class EventEnrichmentService:
 
     async def apply(self, pending: PendingEvent, source: SourceEvent) -> PendingEvent:
         applied: list[str] = []
+        venues = self._venues.for_city(pending.city)
         updates: dict[str, object] = {
             "source_url": pending.source_url or source.source_url,
             "source_provider": source.provider,
@@ -26,12 +29,7 @@ class EventEnrichmentService:
         if source.date and "date" not in pending.user_fields:
             updates["date"] = source.date
             applied.append("date")
-        if source.time and "time" not in pending.user_fields:
-            updates["time"] = source.time
-            applied.append("time")
-
         if source.venue_name and "venue" not in pending.user_fields:
-            venues = self._venues.for_city(pending.city)
             known = await venues.find(source.venue_name)
             if known:
                 updates.update(
@@ -63,6 +61,27 @@ class EventEnrichmentService:
             updates.update(venue_name=pending.unknown_venue_name, venue_address=source.venue_address, venue_save_decided=False)
             applied.append("venue_address")
 
+        if source.time and "time" not in pending.user_fields:
+            venue_name = updates.get("venue_name", pending.venue_name or pending.unknown_venue_name)
+            venue_address = updates.get("venue_address", pending.venue_address)
+            conflicting_venue = False
+            if source.venue_name and "venue" in pending.user_fields:
+                known = await venues.find(source.venue_name)
+                source_name = known.name if known else source.venue_name
+                conflicting_venue = (
+                    not isinstance(venue_name, str)
+                    or normalize_venue_key(source_name) != normalize_venue_key(venue_name)
+                )
+            conflicting_date = bool(
+                source.date and pending.date and "date" in pending.user_fields
+                and calendar_day(pending.date) != calendar_day(source.date)
+            )
+            if conflicting_date or conflicting_venue:
+                updates["source_time_needs_confirmation"] = True
+            else:
+                updates.update(time=source.time, source_time_venue_name=venue_name, source_time_venue_address=venue_address)
+                applied.append("time")
+
         if source.description:
             applied.append("description")
         if source.age_restriction:
@@ -71,6 +90,23 @@ class EventEnrichmentService:
         updates["source_enriched"] = bool(applied)
         updates["source_confirmed"] = False
         return pending.model_copy(update=updates)
+
+
+def calendar_day(date: str) -> tuple[int, int] | str:
+    word_date = re.fullmatch(r"(\d{1,2})\s*([а-я]+)(?:\s+\d{4})?", date.casefold())
+    if word_date and word_date[2] in MONTHS[1:]:
+        return int(word_date[1]), MONTHS.index(word_date[2])
+    for separator in (".", "/", "-"):
+        parts = date.split(separator)
+        if len(parts) in (2, 3) and all(part.isdecimal() for part in parts):
+            return int(parts[0]), int(parts[1])
+    return date
+
+
+def require_local_time(pending: PendingEvent) -> None:
+    if "time" in pending.source_fields and "time" not in pending.user_fields:
+        pending.source_fields.remove("time")
+        pending.source_time_needs_confirmation = True
 
 
 def source_confirmation_text(pending: PendingEvent) -> str:

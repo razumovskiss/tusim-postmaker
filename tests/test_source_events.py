@@ -157,6 +157,29 @@ def test_yandex_without_unambiguous_public_date_ignores_technical_start(title):
     assert event.artist == "Концерт"
 
 
+def test_yandex_deduplicates_venue_and_ignores_other_events_showtimes():
+    event = {
+        "@type": "Event", "name": "Концерт", "location": {"name": "Зал А"},
+        "regularity": {"singleShowtime": "2026-12-01T18:00:00"},
+    }
+    html = f"""
+    <meta property="og:title" content="Концерт 1 декабря 2026">
+    <script type="application/ld+json">{json.dumps([event, event])}</script>
+    <script>otherEvent={{"regularity":{{"singleShowtime":"2026-12-01T21:00:00"}}}}</script>"""
+    selected, = parse_event_page("https://afisha.yandex.ru/event/test", html)
+    assert (selected.venue_name, selected.time, selected.time_needs_confirmation) == ("Зал А", "18:00", False)
+
+
+def test_yandex_deduplicates_equal_unscoped_events_before_matching_showtime():
+    event = {"@type": "Event", "name": "Концерт", "location": {"name": "Зал А"}}
+    html = f"""
+    <meta property="og:title" content="Концерт 1 декабря 2026">
+    <script type="application/ld+json">{json.dumps([event, event])}</script>
+    <script>state={{"regularity":{{"singleShowtime":"2026-12-01T18:00:00"}}}}</script>"""
+    selected, = parse_event_page("https://afisha.yandex.ru/event/test", html)
+    assert (selected.time, selected.time_needs_confirmation) == ("18:00", False)
+
+
 @pytest.mark.parametrize(("start", "zone", "date", "time"), [
     ("2026-12-01T00:30:00+07:00", None, "1 декабря", "00:30"),
     ("2026-11-30T17:30:00Z", "Asia/Krasnoyarsk", "1 декабря", "00:30"),
@@ -168,6 +191,7 @@ def test_qtickets_keeps_local_clock_at_midnight(start, zone, date, time):
     html = f'<script type="application/ld+json">{json.dumps(data)}</script>'
     event, = parse_event_page("https://qtickets.ru/event/123", html)
     assert (event.date, event.time) == (date, time)
+    assert event.time_needs_confirmation == (time is None)
 
 
 def test_parses_qtickets_open_graph_fallback():

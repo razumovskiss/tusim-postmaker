@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import re
 
+from aiogram.types import MessageEntity
+
 from app.models import ParsedCaption
+from app.services.entities import utf16_offset_to_python_index
 from app.services.venue_service import VenueService
 
 
@@ -16,17 +19,39 @@ DATE_RE = re.compile(
 )
 
 
+def caption_url(text: str, entities: list[MessageEntity] | None = None) -> tuple[str, tuple[int, int]] | None:
+    for entity in entities or ():
+        if entity.type != "url":
+            continue
+        start = utf16_offset_to_python_index(text, entity.offset)
+        end = utf16_offset_to_python_index(text, entity.offset + entity.length)
+        if URL_RE.fullmatch(text[start:end]):
+            return text[start:end], (start, end)
+    match = URL_RE.search(text)
+    if match:
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        line_end = text.find("\n", match.end())
+        if line_end == -1:
+            line_end = len(text)
+        if text[line_start:line_end].strip() == match[0]:
+            return match[0], match.span()
+        return match[0].rstrip(".,!?)"), match.span()
+    return None
+
+
 class EventParser:
     def __init__(self, venues: VenueService, default_time: str = "19:00") -> None:
         self._venues = venues
         self._default_time = default_time
 
-    async def parse(self, caption: str | None, *, city: str | None = None) -> ParsedCaption:
-        raw = (caption or "").strip()
+    async def parse(
+        self, caption: str | None, *, city: str | None = None, entities: list[MessageEntity] | None = None,
+    ) -> ParsedCaption:
+        raw = caption or ""
         spans: list[tuple[int, int]] = []
-        url_match = URL_RE.search(raw)
-        if url_match:
-            spans.append(url_match.span())
+        link = caption_url(raw, entities)
+        if link:
+            spans.append(link[1])
         # A ticket link can itself contain dates, times and venue aliases.
         caption_text = self._remove_spans(raw, spans)
         date_match = DATE_RE.search(caption_text)
@@ -55,12 +80,12 @@ class EventParser:
             artist = lines[0]
 
         return ParsedCaption(
-            raw_caption=raw,
+            raw_caption=raw.strip(),
             artist=artist,
             date=date_match.group(0).strip() if date_match else None,
             time=time_match.group(0) if time_match else self._default_time,
             time_explicit=time_match is not None,
-            event_url=url_match.group(0).rstrip(".,!?)") if url_match else None,
+            event_url=link[0] if link else None,
             venue=venue,
             unknown_venue_name=unknown_venue_name,
         )

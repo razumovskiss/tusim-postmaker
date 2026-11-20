@@ -63,6 +63,8 @@ class PendingEvent(BaseModel):
     source_enriched: bool = False
     source_confirmed: bool = False
     source_time_needs_confirmation: bool = False
+    source_time_venue_name: str | None = None
+    source_time_venue_address: str | None = None
     venue_save_decided: bool = True
     age_restriction: str | None = None
     workflow_message_ids: list[int] = Field(default_factory=list)
@@ -101,6 +103,7 @@ class EventDraft(BaseModel):
     local_image_path: str
     status: DraftStatus = DraftStatus.CREATING
     pending_preview: PreparedPreview | None = None
+    template: TemplateData | None = None
     verified_message_id: int | None = None
     verification_cleanup: VerificationCleanup | None = None
     caption_text: str | None = None
@@ -130,6 +133,7 @@ class StoredEntity(BaseModel):
 class PreparedPreview(BaseModel):
     text: str
     entities: list[StoredEntity]
+    message_id: int | None = None
 
 
 class RichFragment(BaseModel):

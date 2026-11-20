@@ -64,6 +64,8 @@ class SourceEvent(BaseModel):
     date: str | None = None
     time: str | None = None
     time_needs_confirmation: bool = False
+    session_key: tuple[str, ...] | None = None
+    venue_city: str | None = None
     venue_name: str | None = None
     venue_address: str | None = None
     description: str | None = None
@@ -215,9 +217,11 @@ def _ticketscloud_event(payload: Any, event_id: str, url: str) -> list[SourceEve
     lifetime = event.get("lifetime")
     start = lifetime.get("start") if isinstance(lifetime, dict) else None
     date = time = None
-    if isinstance(start, str) and re.search(r"[T ]\d{2}:\d{2}", start) and isinstance(payload.get("tz"), str):
+    parsed_start = _parse_start(start)
+    has_time = parsed_start is not None and parsed_start[1]
+    if parsed_start and has_time and isinstance(payload.get("tz"), str):
         try:
-            instant = datetime.fromisoformat(start)
+            instant = parsed_start[0]
             if instant.tzinfo is None:
                 instant = instant.replace(tzinfo=timezone.utc)
             local = instant.astimezone(ZoneInfo(payload["tz"]))
@@ -228,6 +232,7 @@ def _ticketscloud_event(payload: Any, event_id: str, url: str) -> list[SourceEve
     age = _string(event.get("age_rating"))
     return [SourceEvent(
         provider="ticketscloud", source_url=url, title=name, artist=name, date=date, time=time,
+        time_needs_confirmation=has_time and time is None,
         venue_name=_plain_text(venue.get("name")), venue_address=_plain_text(venue.get("address")),
         description=_plain_text(title.get("desc")), age_restriction=_find_age(f"{age}+") if age else None,
     )]
@@ -281,9 +286,12 @@ def _json_ld_event(item: dict[str, Any], provider: str, url: str) -> SourceEvent
     location = item.get("location")
     location = location if isinstance(location, dict) else {}
     start_date = start_time = None
+    needs_time = False
     if provider == "qtickets":
         zone = _string(location.get("timeZone") or location.get("timezone") or item.get("timeZone") or item.get("timezone"))
         start_date, start_time = _format_start(item.get("startDate"), utc_zone=zone, require_local_time=True)
+        parsed_start = _parse_start(item.get("startDate"))
+        needs_time = bool(parsed_start and parsed_start[1] and start_time is None)
     elif provider != "yandex_afisha":
         start_date, start_time = _format_start(item.get("startDate"))
     address = location.get("address")
@@ -295,6 +303,8 @@ def _json_ld_event(item: dict[str, Any], provider: str, url: str) -> SourceEvent
         artist=_performer_name(item.get("performer")) or _string(item.get("name")),
         date=start_date,
         time=start_time,
+        time_needs_confirmation=needs_time,
+        venue_city=_string(address.get("addressLocality")) if isinstance(address, dict) else None,
         venue_name=_string(location.get("name")),
         venue_address=(_string(address.get("streetAddress")) if provider == "afisha" and isinstance(address, dict)
                        else _address_text(address)),
@@ -369,19 +379,38 @@ def _afisha_sessions(
             artist = name if not namesakes else None
             if details:
                 artist = details.artist
+            session_selector = parse_qs(link.query).get("priorityDates")
             event = SourceEvent(
                 provider="afisha", source_url=url, title=name, artist=artist,
+                session_key=(target.path.rstrip("/"), *session_selector) if session_selector else None,
+                venue_city=details.venue_city if details else None,
                 date=date, time=time, venue_name=venue,
                 venue_address=(details.venue_address if details and details.venue_address else address),
                 description=details.description if details else None,
                 age_restriction=details.age_restriction if details else None,
             )
             sessions.append(event)
-            if selector and all(selector) and parse_qs(link.query).get("priorityDates") == selector:
+            if selector and all(selector) and session_selector == selector:
                 selected.append(event)
     if selector is not None and not selected:
         raise SourceSessionUnavailable(_deduplicate(sessions))
     return _deduplicate(selected or sessions or [event for event, _ in metadata])
+
+
+def matches_afisha_session(url: str, events: list[SourceEvent], expected: SourceEvent) -> bool:
+    try:
+        supplied = urlparse(url)
+    except ValueError:
+        return False
+    selector = parse_qs(supplied.query).get("priorityDates")
+    return bool(
+        supplied.hostname in AFISHA_HOSTS
+        and selector
+        and expected.session_key
+        and tuple(selector) == expected.session_key[1:]
+        and len(events) == 1
+        and events[0].session_key == expected.session_key
+    )
 
 
 def _local_slot(value: Any) -> datetime | None:
@@ -488,27 +517,31 @@ def _yandex_events(parser: _PageParser, html: str, url: str) -> list[SourceEvent
         slot for match in SINGLE_SHOWTIME_RE.finditer(html) if (slot := _local_slot(match["value"])) is not None
     }
     date, matching_slots, title_time = _yandex_schedule(title, published_slots)
-    items = list(_json_ld_events(parser.json_ld))
-    candidates = [(_json_ld_event(item, "yandex_afisha", url), item) for item in items]
+    candidates = {}
+    for item in _json_ld_events(parser.json_ld):
+        event = _json_ld_event(item, "yandex_afisha", url)
+        association = _yandex_linked_slot(item, matching_slots)
+        key = (event.title, event.venue_name, event.venue_address, event.venue_city, association[0])
+        if key not in candidates or association[1]:
+            candidates[key] = (event, association)
     if not candidates:
         event = _yandex_from_meta(parser.meta, url)
         if event is None:
             return []
-        candidates.append((event, {}))
+        candidates[None] = (event, (None, False))
 
-    associations = [_yandex_linked_slot(item, matching_slots) for _, item in candidates]
-    claims = Counter(slot for slot, _ in associations if slot is not None)
+    claims = Counter(slot for _, (slot, _) in candidates.values() if slot is not None)
     resolved = []
-    for (event, _), (linked, scoped) in zip(candidates, associations):
-        if len(candidates) == 1:
+    for event, (linked, scoped) in candidates.values():
+        if len(candidates) == 1 and linked is None and not scoped:
             slots = matching_slots
         else:
             # A page-level showtime is insufficient to assign a specific venue.
             slots = {linked} if linked is not None and (scoped or claims[linked] == 1) else set()
         times = sorted({slot.strftime("%H:%M") for slot in slots})
-        if not times and len(candidates) == 1 and not published_slots and title_time:
+        if not times and len(candidates) == 1 and not scoped and not published_slots and title_time:
             times = [title_time]
-        needs_time = not times and (len(candidates) > 1 or bool(published_slots) or bool(TIME_RE.search(title)))
+        needs_time = not times and (scoped or len(candidates) > 1 or bool(published_slots) or bool(TIME_RE.search(title)))
         resolved.extend(event.model_copy(update={
             "date": date, "time": time, "time_needs_confirmation": needs_time,
         }) for time in (times or [None]))
@@ -520,7 +553,7 @@ def _yandex_linked_slot(item: dict[str, Any], matching_slots: set[datetime]) -> 
     scoped = regularity.get("singleShowtime") if isinstance(regularity, dict) else None
     slot = _local_slot(scoped or item.get("singleShowtime"))
     if slot is not None:
-        return (slot, True) if slot in matching_slots else (None, False)
+        return (slot if slot in matching_slots else None), True
     # A structured start is only evidence when its local clock matches a
     # published showtime. Яндекс also uses UTC and technical date ranges.
     start = _parse_start(item.get("startDate"))
@@ -630,7 +663,8 @@ def _deduplicate(events: list[SourceEvent]) -> list[SourceEvent]:
     result: list[SourceEvent] = []
     seen: set[tuple[str | None, ...]] = set()
     for event in events:
-        key = (event.title, event.date, event.time, event.venue_name, event.venue_address)
+        key = (event.title, event.date, event.time, event.venue_name, event.venue_address,
+               event.venue_city, event.session_key, event.time_needs_confirmation)
         if key not in seen:
             seen.add(key)
             result.append(event)

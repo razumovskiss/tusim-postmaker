@@ -37,6 +37,7 @@ def test_afisha_uses_selected_session_and_local_clock():
     ])
     event, = parse_event_page(AFISHA_URL + selection, html)
     assert (event.provider, event.artist, event.date, event.time) == ("afisha", "Тест", "17 января", "00:30")
+    assert event.session_key == ("/concert/test", "11-01-2027")
     assert (event.venue_name, event.venue_address, event.description) == ("Клуб", "Улица, 1", "Описание со страницы")
     assert len(parse_event_page(AFISHA_URL, html)) == 2
 
@@ -154,6 +155,19 @@ async def test_widget_fetches_only_linked_event_and_uses_venue_timezone(widget):
     assert (event.venue_name, event.venue_address, event.description, event.age_restriction) == (
         "Клуб", "Улица, 1", "Описание.", "16+",
     )
+
+
+@pytest.mark.asyncio
+async def test_widget_asks_for_published_time_without_timezone(widget, venue_service):
+    payload, _ = widget
+    del payload["tz"]
+    event, = await SourceEventClient().fetch(WIDGET_URL)
+    pending = PendingEvent(
+        telegram_user_id=1, telegram_message_id=2, photo_file_id="file", local_image_path="poster.jpg",
+        artist="Артист", venue_name="Клуб", venue_address="Улица, 1", date="17 января", user_fields=["venue", "date"],
+    )
+    enriched = await EventEnrichmentService(venue_service).apply(pending, event)
+    assert enriched.source_time_needs_confirmation and "time" not in enriched.source_fields
 
 
 @pytest.mark.asyncio
