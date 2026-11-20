@@ -38,6 +38,10 @@ class CaptionTooLongError(ValueError):
     pass
 
 
+class TicketLineError(ValueError):
+    pass
+
+
 @dataclass(frozen=True)
 class BuiltPost:
     text: str
@@ -112,15 +116,15 @@ class PostBuilder:
         return BuiltPost(text=composer.text, entities=telegram_entities(entities))
 
     def parse_manual_caption(self, text: str, draft: EventDraft, template: TemplateData) -> ManualCaption | None:
-        # Require the template's section boundaries before replacing any copy.
-        tickets = template.tickets
-        tail = f"\n\n{tickets.before_link.text}{tickets.link_text}{tickets.after_link}"
-        if template.footer.text:
-            tail += "\n\n" + template.footer.text
-        tail = tail.rstrip()
-        if not text.endswith(tail):
+        try:
+            ticket_index, _ = self._manual_ticket_layout(text, template)
+        except TicketLineError:
             return None
-        header, separator, body = text[:-len(tail)].partition("\n\n")
+        ticket_line_start = text.rfind("\n", 0, ticket_index) + 1
+        if text[ticket_line_start - 2:ticket_line_start] != "\n\n":
+            return None
+        before_tickets = ticket_line_start - 2
+        header, separator, body = text[:before_tickets].partition("\n\n")
         info, info_separator, description = body.partition("\n\n")
         prefix = template.header.prefix.text
         suffix = _header_suffix(draft, template)
@@ -147,15 +151,14 @@ class PostBuilder:
             "artist": artist, "date": date, "time": time, "venue_name": venue_name,
             "venue_address": venue_address, "description": description.strip(),
         })
-        return ManualCaption(event, header + separator + info + info_separator, tail)
+        return ManualCaption(event, header + separator + info + info_separator, text[before_tickets:])
 
     def replace_manual_description(self, caption: ManualCaption, description: str, template: TemplateData) -> BuiltPost:
         lead = caption.before_description + _description_with_exclamation(description)
         text = lead + caption.after_description
         if utf16_length(text) > self._caption_limit:
             raise CaptionTooLongError(f"Caption exceeds Telegram's {self._caption_limit}-unit limit")
-        ticket_index = len(lead + "\n\n" + template.tickets.before_link.text)
-        entities = self.reapply_known_entities(text, caption.event, template, ticket_index=ticket_index)
+        entities = self.reapply_known_entities(text, caption.event, template)
         return BuiltPost(text, entities)
 
     @staticmethod
@@ -166,10 +169,36 @@ class PostBuilder:
             composer.entities.append(StoredEntity(type="bold", offset=start, length=utf16_length(value)))
         composer.append("\n")
 
-    def reapply_known_entities(
-        self, text: str, draft: EventDraft, template: TemplateData, *, ticket_index: int | None = None,
-    ) -> list[MessageEntity]:
-        """Best-effort formatting after a user replaces the entire caption manually."""
+    @staticmethod
+    def _manual_ticket_layout(text: str, template: TemplateData) -> tuple[int, int]:
+        footer_start = len(text)
+        footer = template.footer.text
+        if footer:
+            if not text.endswith(footer):
+                raise TicketLineError("Верни нижний блок из шаблона и пришли пост целиком.")
+            footer_start -= len(footer)
+        tickets = template.tickets
+        link = re.escape(tickets.link_text)
+        literal = re.compile(
+            re.escape(tickets.before_link.text) + link + re.escape(tickets.after_link.rstrip()) + r"[^\S\r\n]*",
+            re.IGNORECASE,
+        )
+        link_word = re.compile(rf"(?<!\w){link}(?!\w)", re.IGNORECASE)
+        title_end = text.find("\n")
+        cursor = len(text) if title_end < 0 else title_end + 1
+        candidates = []
+        for raw_line in text[cursor:footer_start].splitlines(keepends=True):
+            line = raw_line.rstrip("\r\n")
+            if literal.fullmatch(line) or re.match(r"^[^\w]*билет\w*\b", line, re.IGNORECASE):
+                candidates.extend(cursor + match.start() for match in link_word.finditer(line))
+            cursor += len(raw_line)
+        if len(candidates) != 1:
+            raise TicketLineError("Оставь перед нижним блоком одну строку с билетами и одним словом «здесь».")
+        return candidates[0], footer_start
+
+    def reapply_known_entities(self, text: str, draft: EventDraft, template: TemplateData) -> list[MessageEntity]:
+        """Restore entities for a manual caption with a unique ticket link."""
+        ticket_index, footer_start = self._manual_ticket_layout(text, template)
         entities: list[StoredEntity] = []
         header_end = text.find("\n")
         if header_end < 0:
@@ -193,39 +222,18 @@ class PostBuilder:
             value = match.group(2).rstrip()
             entities.append(StoredEntity(type="bold", offset=utf16_length(text[:value_start]), length=utf16_length(value)))
             cursor += len(line)
-        footer_start = len(text)
-        if template.footer.text and text.endswith(template.footer.text):
-            footer_start -= len(template.footer.text)
+        if template.footer.text:
             entities.extend(rebase_entities(template.footer.entities, text[:footer_start]))
         tickets = template.tickets
-        if ticket_index is None:
-            before = re.escape(tickets.before_link.text)
-            link = re.escape(tickets.link_text)
-            after = re.escape(tickets.after_link.rstrip())
-            pattern = re.compile(
-                rf"^{before}(?P<link>{link}){after}[^\S\r\n]*\r?$",
-                re.MULTILINE | re.IGNORECASE,
+        line_start = text.rfind("\n", 0, ticket_index) + 1
+        if text[line_start:ticket_index] == tickets.before_link.text:
+            entities.extend(rebase_entities(tickets.before_link.entities, text[:line_start]))
+        entities.append(
+            StoredEntity(
+                type="text_link",
+                offset=utf16_length(text[:ticket_index]),
+                length=utf16_length(text[ticket_index:ticket_index + len(tickets.link_text)]),
+                url=draft.event_url,
             )
-            ticket_lines = list(pattern.finditer(text, header_end + 1, footer_start))
-            if not ticket_lines:
-                # Manual edits can change the decoration of the ticket line.
-                pattern = re.compile(
-                    rf"^[^\w\r\n]*билет\w*\b[^\w\r\n]*(?P<link>{link})[^\w\r\n]*\r?$",
-                    re.MULTILINE | re.IGNORECASE,
-                )
-                ticket_lines = list(pattern.finditer(text, header_end + 1, footer_start))
-            if len(ticket_lines) == 1:
-                ticket_index = ticket_lines[0].start("link")
-        if ticket_index is not None and header_end < ticket_index < footer_start:
-            line_start = text.rfind("\n", 0, ticket_index) + 1
-            if text[line_start:ticket_index] == tickets.before_link.text:
-                entities.extend(rebase_entities(tickets.before_link.entities, text[:line_start]))
-            entities.append(
-                StoredEntity(
-                    type="text_link",
-                    offset=utf16_length(text[:ticket_index]),
-                    length=utf16_length(text[ticket_index : ticket_index + len(template.tickets.link_text)]),
-                    url=draft.event_url,
-                )
-            )
+        )
         return telegram_entities(sorted(entities, key=lambda entity: (entity.offset, entity.length)))

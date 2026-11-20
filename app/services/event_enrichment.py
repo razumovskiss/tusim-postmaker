@@ -15,6 +15,7 @@ class EventEnrichmentService:
             "source_url": pending.source_url or source.source_url,
             "source_provider": source.provider,
             "source_description": source.description,
+            "source_time_needs_confirmation": source.time_needs_confirmation,
             "source_fetched_at": source.fetched_at,
             "age_restriction": source.age_restriction,
         }

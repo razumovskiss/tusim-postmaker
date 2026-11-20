@@ -5,6 +5,7 @@ import json
 import re
 import urllib.error
 import urllib.request
+from collections import Counter
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from html import unescape
@@ -62,6 +63,7 @@ class SourceEvent(BaseModel):
     artist: str | None = None
     date: str | None = None
     time: str | None = None
+    time_needs_confirmation: bool = False
     venue_name: str | None = None
     venue_address: str | None = None
     description: str | None = None
@@ -246,16 +248,9 @@ def parse_event_page(url: str, html: str, *, requested_url: str | None = None) -
     if host == "ticketscloud.com":
         # Its HTML is a launcher; event facts are returned by the widget API.
         return []
-    provider = "yandex_afisha" if host == "afisha.yandex.ru" else "qtickets"
-    events = _events_from_json_ld(parser.json_ld, provider, url)
-    if provider == "yandex_afisha":
-        base = _yandex_from_meta(parser.meta, url) if not events else None
-        date, times = _yandex_schedule(parser.meta, html)
-        return _deduplicate([
-            event.model_copy(update={"date": date, "time": time})
-            for event in (events or ([base] if base else []))
-            for time in times
-        ])
+    if host == "afisha.yandex.ru":
+        return _yandex_events(parser, html, url)
+    events = _events_from_json_ld(parser.json_ld, "qtickets", url)
     if events:
         return _deduplicate(events)
     event = _qtickets_from_meta(parser.meta, url)
@@ -487,36 +482,94 @@ def _format_start(
     return date, time
 
 
-def _yandex_schedule(meta: dict[str, str], html: str) -> tuple[str | None, list[str | None]]:
-    """Use the published title to select embedded local showtimes."""
-    title = meta.get("og:title") or meta.get("twitter:title") or ""
+def _yandex_events(parser: _PageParser, html: str, url: str) -> list[SourceEvent]:
+    title = parser.meta.get("og:title") or parser.meta.get("twitter:title") or ""
+    published_slots = {
+        slot for match in SINGLE_SHOWTIME_RE.finditer(html) if (slot := _local_slot(match["value"])) is not None
+    }
+    date, matching_slots, title_time = _yandex_schedule(title, published_slots)
+    items = list(_json_ld_events(parser.json_ld))
+    candidates = [(_json_ld_event(item, "yandex_afisha", url), item) for item in items]
+    if not candidates:
+        event = _yandex_from_meta(parser.meta, url)
+        if event is None:
+            return []
+        candidates.append((event, {}))
+
+    associations = [_yandex_linked_slot(item, matching_slots) for _, item in candidates]
+    claims = Counter(slot for slot, _ in associations if slot is not None)
+    resolved = []
+    for (event, _), (linked, scoped) in zip(candidates, associations):
+        if len(candidates) == 1:
+            slots = matching_slots
+        else:
+            # A page-level showtime is insufficient to assign a specific venue.
+            slots = {linked} if linked is not None and (scoped or claims[linked] == 1) else set()
+        times = sorted({slot.strftime("%H:%M") for slot in slots})
+        if not times and len(candidates) == 1 and not published_slots and title_time:
+            times = [title_time]
+        needs_time = not times and (len(candidates) > 1 or bool(published_slots) or bool(TIME_RE.search(title)))
+        resolved.extend(event.model_copy(update={
+            "date": date, "time": time, "time_needs_confirmation": needs_time,
+        }) for time in (times or [None]))
+    return _deduplicate(resolved)
+
+
+def _yandex_linked_slot(item: dict[str, Any], matching_slots: set[datetime]) -> tuple[datetime | None, bool]:
+    regularity = item.get("regularity")
+    scoped = regularity.get("singleShowtime") if isinstance(regularity, dict) else None
+    slot = _local_slot(scoped or item.get("singleShowtime"))
+    if slot is not None:
+        return (slot, True) if slot in matching_slots else (None, False)
+    # A structured start is only evidence when its local clock matches a
+    # published showtime. Яндекс also uses UTC and technical date ranges.
+    start = _parse_start(item.get("startDate"))
+    if start is None:
+        return None, False
+    instant, has_time = start
+    if not has_time or instant.utcoffset() == timedelta(0):
+        return None, False
+    slot = instant.replace(tzinfo=None)
+    return (slot if slot in matching_slots else None), False
+
+
+def _yandex_schedule(title: str, published_slots: set[datetime]) -> tuple[str | None, set[datetime], str | None]:
     dates: set[tuple[int, int]] = set()
     years: set[int] = set()
+    date_ends: list[int] = []
     for pattern in (NUMERIC_FULL_DATE_RE, YANDEX_WORD_DATE_RE):
         for match in pattern.finditer(title):
             day = int(match["day"])
             month_text = match["month"]
             month = int(month_text) if month_text.isdecimal() else MONTHS.index(month_text.casefold())
             dates.add((month, day))
+            date_ends.append(match.end())
             if match["year"]:
                 years.add(int(match["year"]))
     if len(dates) != 1 or len(years) > 1:
-        return None, [None]
+        return None, set(), None
     month, day = dates.pop()
     year = next(iter(years), None)
     try:
         datetime(year if year is not None else 2000, month, day)
     except ValueError:
-        return None, [None]
-    slots = set()
-    for match in SINGLE_SHOWTIME_RE.finditer(html):
-        slot = _local_slot(match["value"])
-        if slot and (slot.month, slot.day) == (month, day) and (year is None or slot.year == year):
-            slots.add(slot)
+        return None, set(), None
+    slots = {
+        slot for slot in published_slots
+        if (slot.month, slot.day) == (month, day) and (year is None or slot.year == year)
+    }
     if len({slot.year for slot in slots}) > 1:
-        return None, [None]
-    times = sorted({slot.strftime("%H:%M") for slot in slots})
-    return f"{day} {MONTHS[month]}", times or [None]
+        return None, set(), None
+    clock = None
+    times = list(TIME_RE.finditer(title))
+    if len(times) == 1:
+        match = times[0]
+        if any(end <= match.start() and re.fullmatch(
+            r"[\s,–—-]*(?:в\s+)?", title[end:match.start()], re.IGNORECASE,
+        ) for end in date_ends):
+            hour, minute = match[0].split(":")
+            clock = f"{int(hour):02d}:{minute}"
+    return f"{day} {MONTHS[month]}", slots, clock
 
 
 def _performer_name(value: Any) -> str | None:

@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import pytest
 
 from app.models import PendingEvent
-from app.services.event_enrichment import EventEnrichmentService
+from app.services.event_enrichment import EventEnrichmentService, source_confirmation_text
 from app.services.source_events import SourceEvent, UnsupportedSourceError, parse_event_page
 
 
@@ -97,6 +97,51 @@ def test_yandex_keeps_multiple_public_sessions_for_user_choice(title_date):
 
     assert [event.time for event in events] == ["18:00", "21:00"]
     assert {event.date for event in events} == {"1 декабря"}
+
+
+@pytest.mark.parametrize("association", ["startDate", "regularity", "duplicated_start", None])
+def test_yandex_preserves_venue_showtime_pairs(association):
+    rows = []
+    for venue, time in [("Зал А", "18:00"), ("Зал Б", "21:00")]:
+        local = f"2026-12-01T{time}:00"
+        row = {
+            "@type": "MusicEvent", "name": "Концерт", "location": {"name": venue},
+            "startDate": "2020-01-01T00:00:00Z",
+        }
+        if association == "startDate":
+            row["startDate"] = local + "+03:00"
+        elif association == "duplicated_start":
+            row["startDate"] = "2026-12-01T18:00:00+03:00"
+        elif association == "regularity":
+            row["regularity"] = {"singleShowtime": local}
+        rows.append(row)
+    html = f"""
+    <meta property="og:title" content="Концерт 1 декабря 2026">
+    <script type="application/ld+json">{json.dumps(rows, ensure_ascii=False)}</script>
+    <script>state=[{{"singleShowtime":"2026-12-01T21:00:00"}},{{"singleShowtime":"2026-12-01T18:00:00"}}]</script>
+    """
+    events = parse_event_page("https://afisha.yandex.ru/event/test", html)
+
+    confirmed = association in {"startDate", "regularity"}
+    times = ("18:00", "21:00") if confirmed else (None, None)
+    assert [(event.venue_name, event.time) for event in events] == list(zip(("Зал А", "Зал Б"), times))
+    assert all(event.time_needs_confirmation == (not confirmed) for event in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("title_suffix", "schedule", "expected_time"), [
+    (" в 21:45", "", "21:45"),
+    ("", "", None),
+    (" в 21:45", '<script>state={"singleShowtime":"2026-12-01T20:00:00"}</script>', "20:00"),
+])
+async def test_yandex_title_time_is_used_when_no_published_schedule_disagrees(
+    venue_service, title_suffix, schedule, expected_time,
+):
+    html = f'<meta property="og:title" content="Концерт 1 декабря 2026{title_suffix}">' + schedule
+    event, = parse_event_page("https://afisha.yandex.ru/event/test", html)
+    assert (event.date, event.time, event.time_needs_confirmation) == ("1 декабря", expected_time, False)
+    enriched = await EventEnrichmentService(venue_service).apply(_pending(), event)
+    assert f"Время: {expected_time or '19:00 (по умолчанию)'}" in source_confirmation_text(enriched).splitlines()
 
 
 @pytest.mark.parametrize("title", ["Концерт", "Концерт 1 декабря или 2 декабря 2026", "Концерт 31.11.2026"])

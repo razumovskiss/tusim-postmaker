@@ -62,6 +62,7 @@ class PendingEvent(BaseModel):
     user_fields: list[str] = Field(default_factory=list)
     source_enriched: bool = False
     source_confirmed: bool = False
+    source_time_needs_confirmation: bool = False
     venue_save_decided: bool = True
     age_restriction: str | None = None
     workflow_message_ids: list[int] = Field(default_factory=list)

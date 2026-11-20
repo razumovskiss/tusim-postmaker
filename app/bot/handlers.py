@@ -31,7 +31,7 @@ from app.models import DraftStatus, EventDraft, PendingEvent, PreparedPreview, T
 from app.services.entities import stored_entities, telegram_entities, utf16_length
 from app.services.event_enrichment import source_confirmation_text
 from app.services.event_parser import DATE_RE, TIME_RE, URL_RE
-from app.services.post_builder import CaptionTooLongError
+from app.services.post_builder import CaptionTooLongError, TicketLineError
 from app.services.source_events import SourceEvent, SourcePageError, SourceSessionUnavailable
 from app.services.template_service import TemplateCaptureError
 
@@ -523,13 +523,14 @@ def build_router(services: AppServices) -> Router:
                 built = services.builder.replace_manual_description(manual_caption, result.description, template)
             else:
                 built = services.builder.build(draft.model_copy(update={"description": result.description}), template)
-        except CaptionTooLongError:
+        except (CaptionTooLongError, TicketLineError) as error:
             await services.database.update_draft_status(draft.id, DraftStatus.ERROR)
             await _answer_for_draft(
                 callback.message,
                 services,
                 draft.id,
-                "Описание не помещается в caption. Попробуй отредактировать его вручную.",
+                str(error) if isinstance(error, TicketLineError)
+                else "Описание не помещается в caption. Попробуй отредактировать его вручную.",
             )
             return
         except (AgentUnavailableError, AgentResponseError) as error:
@@ -578,7 +579,13 @@ def build_router(services: AppServices) -> Router:
                 "Этот caption длиннее лимита Telegram. Ответь на это сообщение сокращённым постом.",
             )
             return
-        entities = services.builder.reapply_known_entities(text, draft, template)
+        try:
+            entities = services.builder.reapply_known_entities(text, draft, template)
+        except TicketLineError as error:
+            await _ask_for_full_edit(
+                message, services, draft.id, f"{error} Ответь на это сообщение исправленным постом целиком.",
+            )
+            return
         allow_regeneration = services.builder.parse_manual_caption(text, draft, template) is not None
         preview = await message.answer_photo(
             photo=draft.image_file_id,
@@ -713,6 +720,13 @@ async def _advance_or_generate(message: Message, state: FSMContext, services: Ap
     if not pending.venue_name:
         await state.set_state(EventStates.waiting_venue_name)
         await _answer_for_pending(message, services.database, state, pending, "На какой площадке будет мероприятие?")
+        return
+    if pending.source_time_needs_confirmation and "time" not in pending.user_fields:
+        await state.set_state(EventStates.waiting_date)
+        await _answer_for_pending(
+            message, services.database, state, pending,
+            f"Не могу подтвердить время сеанса на площадке «{pending.venue_name}». Пришли точное время.",
+        )
         return
     if pending.source_enriched and not pending.source_confirmed:
         await state.set_state(EventStates.waiting_source_confirmation)

@@ -179,6 +179,34 @@ async def test_yandex_public_schedule_routes_to_choice_or_manual_date(chat, venu
 
 
 @pytest.mark.asyncio
+async def test_yandex_asks_for_time_after_selecting_venue_without_linked_showtime(chat, venue_service):
+    url = "https://afisha.yandex.ru/event/test"
+    html = """
+    <meta property="og:title" content="Концерт 1 декабря 2026">
+    <script type="application/ld+json">[
+      {"@type":"Event","name":"Концерт","location":{"name":"Зал А","address":"Улица, 1"}},
+      {"@type":"Event","name":"Концерт","location":{"name":"Зал Б","address":"Улица, 2"}}
+    ]</script>
+    <script>state=[{"singleShowtime":"2026-12-01T18:00:00"},{"singleShowtime":"2026-12-01T21:00:00"}]</script>
+    """
+    chat.services.sources.fetch.return_value = parse_event_page(url, html)
+    chat.services.enrichment = EventEnrichmentService(venue_service)
+    parsed = chat.services.parser.parse.return_value
+    chat.services.parser.parse.return_value = parsed.model_copy(update={"date": None, "venue": None, "event_url": url})
+    photo = [{"file_id": "file", "file_unique_id": "unique", "width": 1, "height": 1}]
+    await chat.send(10, photo=photo)
+    markup = next(method.reply_markup for method in chat.requests if isinstance(method, EditMessageReplyMarkup))
+    assert [row[0].text for row in markup.inline_keyboard] == ["1 декабря · Зал А", "1 декабря · Зал Б"]
+    await chat.click(chat.outgoing[-1][0], "source:pick:1")
+    prompt_id, prompt = chat.outgoing[-1]
+    assert "Зал Б" in prompt.text and "Пришли точное время" in prompt.text
+    chat.agent.generate_event_post.assert_not_awaited()
+    await chat.send(11, text="21:00", reply_to_message={**chat.message_fields, "message_id": prompt_id})
+    assert "Время: 21:00" in chat.outgoing[-1][1].text
+    assert "Место: Зал Б" in chat.outgoing[-1][1].text
+
+
+@pytest.mark.asyncio
 async def test_initial_and_regenerated_headers_use_city_at_intake(chat, database):
     photo = [{"file_id": "file", "file_unique_id": "unique", "width": 1, "height": 1}]
     await chat.send(10, photo=photo)
@@ -217,17 +245,18 @@ async def test_edit_reply_updates_the_draft_named_by_its_prompt(chat, database):
     await chat.click(21, f"edit:{draft_b.id}")
     prompt_b, _ = chat.outgoing[-1]
 
-    await chat.send(22, text="Правка первого", reply_to_message={
+    caption = "Правка первого\n\nБилеты здесь"
+    await chat.send(22, text=caption, reply_to_message={
         **chat.message_fields, "message_id": prompt_a,
     })
     preview_id, preview = chat.outgoing[-2]
     notice_id, notice = chat.outgoing[-1]
     assert isinstance(preview, SendPhoto)
-    assert preview.caption == "Правка первого"
+    assert preview.caption == caption
     assert isinstance(notice, SendMessage)
     updated_a = await database.get_draft(draft_a.id)
     untouched_b = await database.get_draft(draft_b.id)
-    assert updated_a.caption_text == "Правка первого"
+    assert updated_a.caption_text == caption
     assert updated_a.workflow_message_ids == [10, 20, prompt_a, 22, preview_id, notice_id]
     assert untouched_b.caption_text is None
     assert untouched_b.workflow_message_ids == [11, 21, prompt_b]
@@ -235,7 +264,8 @@ async def test_edit_reply_updates_the_draft_named_by_its_prompt(chat, database):
 
 
 @pytest.mark.asyncio
-async def test_manual_edit_keeps_ticket_and_footer_links_separate(chat):
+@pytest.mark.parametrize("ticket_line", ["Билеты 🎟 здесь", "Билеты можно купить здесь"])
+async def test_manual_edit_keeps_ticket_and_footer_links_separate(chat, ticket_line):
     draft = await chat.create_draft([10, 20])
     channel_url = "https://t.me/example_channel"
     template = TemplateData(
@@ -246,20 +276,53 @@ async def test_manual_edit_keeps_ticket_and_footer_links_separate(chat):
         ]),
     )
     chat.services.templates.load.return_value = template
-    text = PostBuilder().build(draft, template).text.replace("Билеты здесь", "Билеты 🎟 здесь")
+    text = PostBuilder().build(draft, template).text.replace("Билеты здесь", ticket_line)
     await chat.click(20, f"edit:{draft.id}")
     await chat.send(22, text=text, reply_to_message={**chat.message_fields, "message_id": chat.outgoing[-1][0]})
 
     preview = next(method for _, method in chat.outgoing if isinstance(method, SendPhoto))
     assert preview.caption == text
     expected = {
-        (draft.event_url, utf16_length(text[:text.index("Билеты 🎟 здесь") + len("Билеты 🎟 ")]), 5),
+        (draft.event_url, utf16_length(text[:text.index(ticket_line) + ticket_line.index("здесь")]), 5),
         (channel_url, utf16_length(text[:text.index("Канал здесь") + len("Канал ")]), 5),
     }
     links = [entity for entity in preview.caption_entities if entity.type == "text_link"][1:]
     assert {(entity.url, entity.offset, entity.length) for entity in links} == expected
     emoji, = [entity for entity in preview.caption_entities if entity.type == "custom_emoji"]
     assert (emoji.offset, emoji.length, emoji.custom_emoji_id) == (utf16_length(text[:text.index("🙂")]), 2, "42")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ticket_lines", ["Билеты здесь\nБилеты здесь", "", "Билеты здесь\nБилеты можно купить здесь"])
+async def test_manual_edit_requires_ticket_correction_before_preview(chat, database, ticket_lines):
+    draft = await chat.create_draft([10, 20])
+    channel_url = "https://t.me/example_channel"
+    template = TemplateData(
+        captured_at=datetime.now(timezone.utc),
+        footer=RichFragment(text="🙂 Канал здесь", entities=[
+            StoredEntity(type="text_link", offset=utf16_length("🙂 Канал "), length=5, url=channel_url),
+        ]),
+    )
+    chat.services.templates.load.return_value = template
+    original = PostBuilder().build(draft, template).text
+    await chat.click(20, f"edit:{draft.id}")
+    prompt_id, _ = chat.outgoing[-1]
+    await chat.send(22, text=original.replace("Билеты здесь", ticket_lines), reply_to_message={
+        **chat.message_fields, "message_id": prompt_id,
+    })
+    assert not any(isinstance(method, SendPhoto) for method in chat.requests)
+    assert (await database.get_draft(draft.id)).caption_text is None
+    correction_id, correction = chat.outgoing[-1]
+    assert "одну строку с билетами" in correction.text and isinstance(correction.reply_markup, ForceReply)
+    assert await database.draft_for_edit_prompt(42, correction_id) == draft.id
+
+    fixed = original.replace("Билеты здесь", "Билеты можно купить здесь")
+    await chat.send(23, text=fixed, reply_to_message={**chat.message_fields, "message_id": correction_id})
+    _, preview = chat.outgoing[-1]
+    assert isinstance(preview, SendPhoto)
+    assert preview.caption == fixed
+    footer_link = next(entity for entity in preview.caption_entities if entity.url == channel_url)
+    assert (footer_link.offset, footer_link.length) == (utf16_length(fixed[:fixed.index("Канал здесь") + len("Канал ")]), 5)
 
 
 @pytest.mark.asyncio
@@ -299,7 +362,7 @@ async def test_regeneration_uses_latest_manual_facts_from_either_preview(chat, d
 async def test_freeform_caption_disables_regeneration_even_from_old_preview(chat, database):
     draft = await chat.create_draft([10, 20], date="1 декабря")
     await chat.click(20, f"edit:{draft.id}")
-    caption = "Концерт в новом зале\nВстречаемся 9 декабря."
+    caption = "Концерт в новом зале\nВстречаемся 9 декабря.\n\nБилеты здесь"
     await chat.send(22, text=caption, reply_to_message={
         **chat.message_fields, "message_id": chat.outgoing[-1][0],
     })
