@@ -143,6 +143,12 @@ class Database:
             row = await cursor.fetchone()
         return row["request_id"] if row else None
 
+    async def forget_request_prompts(self, user_id: int, request_id: int) -> None:
+        await self.connection.execute(
+            "DELETE FROM request_prompts WHERE user_id=? AND request_id=?", (user_id, request_id)
+        )
+        await self.connection.commit()
+
     async def list_city_venues(self, city: str) -> list[Venue]:
         if city == DEFAULT_CITY:
             return await self.list_venues()

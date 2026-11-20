@@ -5,6 +5,14 @@ import re
 from app.agent.schemas import AgentRequest
 
 
+DESCRIPTION_STYLE = (
+    "Площадка и адрес уже указаны в блоке «Место». В описании опусти их. "
+    "Имя артиста можно повторить, когда оно помогает рассказать о событии. "
+    "Избегай перечней исполнителей. Если источник приводит примеры музыки, "
+    "не выдавай этих артистов за участников."
+)
+
+
 RUSSIAN_MONTH_NUMBERS = {
     "января": 1, "февраля": 2, "марта": 3, "апреля": 4,
     "мая": 5, "июня": 6, "июля": 7, "августа": 8,
@@ -47,6 +55,10 @@ def description_repeats_schedule(description: str, date: str | None, time: str |
 
 
 def build_prompt(request: AgentRequest, *, regenerate: bool) -> str:
+    return DESCRIPTION_STYLE + "\n\n" + build_user_prompt(request, regenerate=regenerate)
+
+
+def build_user_prompt(request: AgentRequest, *, regenerate: bool) -> str:
     event = request.event
     mode = "Создай другой вариант описания; не повторяй прошлый текст." if regenerate else "Подготовь описание события."
     if request.shorten:
@@ -58,6 +70,8 @@ def build_prompt(request: AgentRequest, *, regenerate: bool) -> str:
     )
     examples = request.style_examples or ""
     previous = request.previous_description or ""
+    # The exact widget URL belongs in the post, its token is not copy material.
+    caption = re.sub(r"https?://\S+", "", event.source_caption or "", flags=re.IGNORECASE).strip()
     return f"""Ты — редактор Telegram-канала ТУСИМ. Город события: {event.city}.
 
 {mode}
@@ -75,7 +89,7 @@ def build_prompt(request: AgentRequest, *, regenerate: bool) -> str:
 - площадка: {event.venue_name or "не указана"}
 - адрес: {event.venue_address or "не указан"}
 - возрастное ограничение: {event.age_restriction or "не указано"}
-- исходная подпись: {event.source_caption or "нет"}
+- исходная подпись: {caption or "нет"}
 - подтверждённое описание со страницы события: {event.source_description or "нет"}
 
 Предыдущий вариант: {previous}

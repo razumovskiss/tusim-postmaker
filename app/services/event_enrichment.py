@@ -76,6 +76,8 @@ def source_confirmation_text(pending: PendingEvent) -> str:
     provider = {
         "qtickets": "QTickets",
         "yandex_afisha": "Яндекс Афиша",
+        "afisha": "Афиша.ру",
+        "ticketscloud": "Ticketscloud",
     }.get(pending.source_provider or "", pending.source_provider or "страница события")
     time_display = pending.time or "—"
     if "time" not in pending.source_fields and "time" not in pending.user_fields:

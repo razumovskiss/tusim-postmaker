@@ -29,6 +29,17 @@ async def test_preserves_explicit_time(venue_service):
 
 
 @pytest.mark.asyncio
+async def test_schedule_and_venue_inside_link_are_not_editor_input(venue_service):
+    url = "https://www.afisha.ru/concert/krop-test/?priorityDates=12-11-2026"
+    parser = EventParser(venue_service)
+    parsed = await parser.parse(url)
+    assert parsed.event_url == url
+    assert (parsed.artist, parsed.venue, parsed.date) == (None, None, None)
+    parsed = await parser.parse(url + "\n18 декабря 22:30")
+    assert (parsed.date, parsed.time) == ("18 декабря", "22:30")
+
+
+@pytest.mark.asyncio
 async def test_keeps_unknown_venue_for_address_dialogue(venue_service):
     parser = EventParser(venue_service)
 

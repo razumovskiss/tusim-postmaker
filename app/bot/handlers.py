@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import logging
 import unicodedata
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardMarkup, Message, ReplyKeyboardRemove
@@ -15,6 +16,7 @@ from app.agent.client import AgentResponseError, AgentUnavailableError, agent_er
 from app.agent.schemas import AgentRequest
 from app.bot.keyboards import (
     draft_keyboard,
+    poster_input,
     source_choice_keyboard,
     source_confirmation_keyboard,
     venue_save_keyboard,
@@ -34,7 +36,7 @@ from app.services.template_service import TemplateCaptureError
 
 logger = logging.getLogger(__name__)
 
-START_TEXT = """Отправь афишу и ссылку на QTickets или Яндекс Афишу.
+START_TEXT = """Отправь афишу со ссылкой на QTickets, Яндекс Афишу, Афишу.ру или Ticketscloud.
 
 Я попробую сам найти артиста, дату, время, площадку и адрес, а потом покажу всё для проверки.
 
@@ -57,7 +59,7 @@ def build_router(services: AppServices) -> Router:
     @router.message(CommandStart())
     async def start(message: Message, state: FSMContext, editor_city: str) -> None:
         await state.clear()
-        await message.answer(f"Твой город: {editor_city}.\n\n{START_TEXT}")
+        await message.answer(f"Твой город: {editor_city}.\n\n{START_TEXT}", reply_markup=poster_input())
 
     @router.message(Command("editor_add", "editor_remove", "editors"))
     async def manage_editors(message: Message, is_owner: bool) -> None:
@@ -95,7 +97,7 @@ def build_router(services: AppServices) -> Router:
         venues = await services.venues.for_city(editor_city).list_venues()
         venue_names = ", ".join(venue.name for venue in venues)
         await message.answer(
-            "Пришли одну афишу со ссылкой на QTickets или Яндекс Афишу.\n"
+            "Пришли одну афишу со ссылкой на QTickets, Яндекс Афишу, Афишу.ру или Ticketscloud.\n"
             "Данные страницы появятся одной карточкой для проверки.\n\n"
             "Если источник не отдаст часть данных, я задам только недостающие вопросы.\n"
             "Если времени нет, поставлю 19:00.\n\n"
@@ -137,7 +139,8 @@ def build_router(services: AppServices) -> Router:
         await message.answer(
             "✅ Шаблон сохранён. Footer и его Telegram entities сохранены отдельно. Теперь можно прислать афишу."
             if template.footer.text
-            else "✅ Шаблон сохранён. В нём не найден нижний блок, но его можно настроить повторно через /setup_template."
+            else "✅ Шаблон сохранён. В нём не найден нижний блок, но его можно настроить повторно через /setup_template.",
+            reply_markup=poster_input(),
         )
 
     @router.message(StateFilter(None), F.photo)
@@ -150,7 +153,7 @@ def build_router(services: AppServices) -> Router:
             local_path = await services.images.save_photo(bot, photo.file_id)
         except Exception:
             logger.exception("Could not save poster for message %s", message.message_id)
-            await message.answer("Не получилось скачать афишу. Пришли её ещё раз.")
+            await message.answer("Не получилось скачать афишу. Пришли её ещё раз.", reply_markup=poster_input())
             return
         parsed = await services.parser.parse(message.caption, city=editor_city)
         venue = parsed.venue
@@ -336,6 +339,36 @@ def build_router(services: AppServices) -> Router:
         await callback.message.edit_reply_markup(reply_markup=None)
         await _advance_or_generate(callback.message, state, services)
 
+    @router.callback_query(EventStates.waiting_source_confirmation, F.data == "source:cancel")
+    async def cancel_source_event(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+        card = callback.message
+        if card is None:
+            await callback.answer("Сообщение недоступно", show_alert=True)
+            return
+        pending = await _pending(state)
+        await card.edit_text("отменена реализация поста", reply_markup=None)
+        await state.clear()
+        await services.database.forget_request_prompts(pending.telegram_user_id, pending.telegram_message_id)
+        # An expired callback acknowledgement must not interrupt chat cleanup.
+        with suppress(TelegramAPIError):
+            await callback.answer()
+        ids = _message_ids_to_delete(pending.workflow_message_ids, keep_message_id=card.message_id)
+        incomplete = False
+        for batch in _message_id_batches(ids):
+            try:
+                await bot.delete_messages(chat_id=card.chat.id, message_ids=batch)
+            except TelegramBadRequest:
+                # One expired Telegram message must not keep newer replies visible.
+                for message_id in batch:
+                    try:
+                        await bot.delete_messages(chat_id=card.chat.id, message_ids=[message_id])
+                    except TelegramAPIError:
+                        incomplete = True
+            except TelegramAPIError:
+                incomplete = True
+        if incomplete:
+            await card.answer("Telegram не дал удалить часть сообщений этой заявки.", reply_markup=ReplyKeyboardRemove())
+
     @router.callback_query(EventStates.waiting_source_confirmation, F.data.startswith("source:edit:"))
     async def edit_source_event(callback: CallbackQuery, state: FSMContext) -> None:
         field = callback.data.rsplit(":", 1)[1]
@@ -491,7 +524,7 @@ def build_router(services: AppServices) -> Router:
 
     @router.message(StateFilter(None), F.text)
     async def text_without_poster(message: Message) -> None:
-        await message.answer("Сначала отправь афишу мероприятия.")
+        await message.answer("Пришли фото афиши со ссылкой в подписи.", reply_markup=poster_input())
 
     return router
 

@@ -9,12 +9,15 @@ from datetime import datetime, timedelta, timezone
 from html import unescape
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import aiohttp
 from pydantic import BaseModel, Field
 
 
-ALLOWED_SOURCE_HOSTS = frozenset({"qtickets.ru", "www.qtickets.ru", "afisha.yandex.ru"})
+AFISHA_HOSTS = {"afisha.ru", "www.afisha.ru"}
+ALLOWED_SOURCE_HOSTS = frozenset({"qtickets.ru", "www.qtickets.ru", "afisha.yandex.ru", "ticketscloud.com", *AFISHA_HOSTS})
 MAX_PAGE_BYTES = 2_000_000
 MONTHS = (
     "", "января", "февраля", "марта", "апреля", "мая", "июня",
@@ -90,13 +93,19 @@ class _PageParser(HTMLParser):
 
 
 def _validate_source_url(url: str) -> str:
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").casefold()
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").casefold()
+        port = parsed.port
+    except ValueError:
+        raise UnsupportedSourceError("Недопустимый формат ссылки на событие.") from None
     is_qtickets_event = host == "qtickets.events" or host.endswith(".qtickets.events")
     if parsed.scheme.casefold() != "https" or not (host in ALLOWED_SOURCE_HOSTS or is_qtickets_event):
-        raise UnsupportedSourceError("Поддерживаются только HTTPS-ссылки QTickets и Яндекс Афиши.")
-    if parsed.username or parsed.password or parsed.port not in (None, 443):
+        raise UnsupportedSourceError("Поддерживаются HTTPS-ссылки QTickets, Яндекс Афиши, Афиши.ру и Ticketscloud.")
+    if parsed.username is not None or parsed.password is not None or port not in (None, 443):
         raise UnsupportedSourceError("Недопустимый формат ссылки на событие.")
+    if host == "ticketscloud.com" and parsed.path.rstrip("/") != "/v1/widgets/common":
+        raise UnsupportedSourceError("Нужна ссылка на виджет события Ticketscloud.")
     return host
 
 
@@ -111,9 +120,14 @@ class SourceEventClient:
         self._timeout_seconds = timeout_seconds
 
     async def fetch(self, url: str) -> list[SourceEvent]:
-        _validate_source_url(url)
-        html, final_url = await asyncio.to_thread(self._fetch_html, url)
-        events = parse_event_page(final_url, html)
+        host = _validate_source_url(url)
+        if host == "ticketscloud.com":
+            events = await self._fetch_widget(url)
+        else:
+            html, final_url = await asyncio.to_thread(self._fetch_html, url)
+            events = parse_event_page(final_url, html)
+            for event in events:
+                event.source_url = url
         useful = [event for event in events if event.useful_fields()]
         if not useful:
             raise SourcePageError("Страница не содержит распознаваемых данных события.")
@@ -124,7 +138,7 @@ class SourceEventClient:
         request = urllib.request.Request(
             url,
             headers={
-                "Accept": "text/html,application/xhtml+xml",
+                "Accept": "*/*" if urlparse(url).hostname in AFISHA_HOSTS else "text/html,application/xhtml+xml",
                 "Accept-Encoding": "identity",
                 "User-Agent": "TUSIM-Post-Generator/1.1 (+local editorial tool)",
             },
@@ -135,7 +149,7 @@ class SourceEventClient:
                 _validate_source_url(final_url)
                 content_type = response.headers.get_content_type()
                 if content_type not in {"text/html", "application/xhtml+xml"}:
-                    raise SourcePageError("Источник вернул не HTML-страницу.")
+                    raise SourcePageError("Источник вернул неожиданный формат данных.")
                 raw = response.read(MAX_PAGE_BYTES + 1)
                 if len(raw) > MAX_PAGE_BYTES:
                     raise SourcePageError("Страница события слишком большая.")
@@ -143,14 +157,78 @@ class SourceEventClient:
                 return raw.decode(charset, errors="replace"), final_url
         except UnsupportedSourceError:
             raise
-        except (urllib.error.URLError, TimeoutError, OSError) as error:
-            raise SourcePageError("Не удалось загрузить страницу события.") from error
+        except (urllib.error.URLError, TimeoutError, OSError, LookupError):
+            raise SourcePageError("Не удалось загрузить страницу события.") from None
+
+    async def _fetch_widget(self, url: str) -> list[SourceEvent]:
+        params = parse_qs(urlparse(url).query)
+        ids = params.get("event", params.get("e", []))
+        tokens = params.get("token", [])
+        if len(ids) != 1 or len(tokens) != 1:
+            raise SourcePageError("В ссылке Ticketscloud не указан виджет одного события.")
+        event_id, token = ids[0], tokens[0]
+        if not re.fullmatch(r"[a-fA-F0-9]{24}", event_id) or not re.fullmatch(r"[A-Za-z0-9._-]+", token):
+            raise SourcePageError("Некорректная ссылка на виджет Ticketscloud.")
+        timeout = aiohttp.ClientTimeout(total=self._timeout_seconds)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout, cookie_jar=aiohttp.DummyCookieJar()) as session:
+                async with session.post(
+                    "https://ticketscloud.com/v1/services/widget", json={"event": event_id},
+                    headers={"Authorization": "token " + token, "Accept-Encoding": "identity"},
+                    allow_redirects=False,
+                ) as response:
+                    if response.status != 200 or response.content_type != "application/json":
+                        raise SourcePageError("Виджет Ticketscloud недоступен.")
+                    body = bytearray()
+                    async for chunk in response.content.iter_chunked(64 * 1024):
+                        if len(body) + len(chunk) > MAX_PAGE_BYTES:
+                            raise SourcePageError("Ответ виджета слишком большой.")
+                        body.extend(chunk)
+            payload = json.loads(body)
+        except (aiohttp.ClientError, TimeoutError, ValueError, RecursionError):
+            raise SourcePageError("Не удалось прочитать данные Ticketscloud.") from None
+        return _ticketscloud_event(payload, event_id, url)
+
+
+def _ticketscloud_event(payload: Any, event_id: str, url: str) -> list[SourceEvent]:
+    event = payload.get("event") if isinstance(payload, dict) else None
+    if not isinstance(event, dict) or event.get("id") != event_id:
+        return []
+    title = event.get("title")
+    if not isinstance(title, dict) or not isinstance(title.get("text"), str):
+        return []
+    venue = payload.get("venue")
+    venue = venue if isinstance(venue, dict) else {}
+    lifetime = event.get("lifetime")
+    start = lifetime.get("start") if isinstance(lifetime, dict) else None
+    date = time = None
+    if isinstance(start, str) and re.search(r"[T ]\d{2}:\d{2}", start) and isinstance(payload.get("tz"), str):
+        try:
+            instant = datetime.fromisoformat(start)
+            if instant.tzinfo is None:
+                instant = instant.replace(tzinfo=timezone.utc)
+            local = instant.astimezone(ZoneInfo(payload["tz"]))
+            date, time = f"{local.day} {MONTHS[local.month]}", local.strftime("%H:%M")
+        except (ValueError, ZoneInfoNotFoundError, OverflowError):
+            pass
+    name = _plain_text(title["text"])
+    age = _string(event.get("age_rating"))
+    return [SourceEvent(
+        provider="ticketscloud", source_url=url, title=name, artist=name, date=date, time=time,
+        venue_name=_plain_text(venue.get("name")), venue_address=_plain_text(venue.get("address")),
+        description=_plain_text(title.get("desc")), age_restriction=_find_age(f"{age}+") if age else None,
+    )]
 
 
 def parse_event_page(url: str, html: str) -> list[SourceEvent]:
     host = _validate_source_url(url)
     parser = _PageParser()
     parser.feed(html)
+    if host in AFISHA_HOSTS:
+        return _afisha_sessions(url, html, _events_from_json_ld(parser.json_ld, "afisha", url))
+    if host == "ticketscloud.com":
+        # Its HTML is a launcher; event facts are returned by the widget API.
+        return []
     provider = "yandex_afisha" if host == "afisha.yandex.ru" else "qtickets"
     events = _events_from_json_ld(parser.json_ld, provider, url)
     if events:
@@ -187,7 +265,7 @@ def _events_from_json_ld(scripts: list[str], provider: str, url: str) -> list[So
                 kinds = []
             if not any(str(kind).casefold().endswith("event") for kind in kinds):
                 continue
-            start_date, start_time = _format_start(item.get("startDate"))
+            start_date, start_time = _format_start(item.get("startDate"), local_clock=provider == "afisha")
             location = item.get("location") if isinstance(item.get("location"), dict) else {}
             address = location.get("address") if isinstance(location, dict) else None
             description = _plain_text(item.get("description"))
@@ -199,7 +277,8 @@ def _events_from_json_ld(scripts: list[str], provider: str, url: str) -> list[So
                 date=start_date,
                 time=start_time,
                 venue_name=_string(location.get("name")) if isinstance(location, dict) else None,
-                venue_address=_address_text(address),
+                venue_address=(_string(address.get("streetAddress")) if provider == "afisha" and isinstance(address, dict)
+                               else _address_text(address)),
                 description=description,
                 age_restriction=_string(item.get("typicalAgeRange")) or _find_age(description),
                 image_url=_image_url(item.get("image")),
@@ -216,6 +295,59 @@ def _json_ld_objects(payload: Any) -> list[dict[str, Any]]:
     if isinstance(graph, list):
         return [item for value in graph for item in _json_ld_objects(value)]
     return [payload]
+
+
+def _afisha_sessions(url: str, html: str, metadata: list[SourceEvent]) -> list[SourceEvent]:
+    # priorityDates is an opaque provider selection key. The calendar day and
+    # local clock come from each session, even when the URL looks like a date.
+    marker = re.search(r"""\(window\.__nrp\s*=\s*window\.__nrp\s*\|\|\s*\{\}\)\[['"]root['"]\]\s*=\s*""", html)
+    if not marker:
+        return _deduplicate(metadata)
+    try:
+        root, _ = json.JSONDecoder().raw_decode(html, marker.end())
+    except (ValueError, RecursionError):
+        return _deduplicate(metadata)
+    model = root.get("model") if isinstance(root, dict) else None
+    schedule = model.get("Schedule") if isinstance(model, dict) else None
+    if not isinstance(schedule, list):
+        return _deduplicate(metadata)
+    target = urlparse(url)
+    selector = parse_qs(target.query).get("priorityDates")
+    sessions: list[SourceEvent] = []
+    selected: list[SourceEvent] = []
+    for row in schedule:
+        if not isinstance(row, dict) or not isinstance(row.get("Sessions"), list):
+            continue
+        name = _plain_text(row.get("Name"))
+        place = row.get("Place")
+        if not name or not isinstance(place, dict):
+            continue
+        details = next((event for event in metadata if event.title == name), None)
+        for session in row["Sessions"]:
+            if not isinstance(session, dict):
+                continue
+            link = urlparse(_string(session.get("Url") or row.get("Url")) or "")
+            if link.path.rstrip("/") != target.path.rstrip("/"):
+                continue
+            date, time = _format_start(session.get("DateTime"), local_clock=True)
+            if not date:
+                continue
+            venue = _plain_text(place.get("Name"))
+            # JSON-LD usually has the street address without a redundant city.
+            address = _plain_text(place.get("Address"))
+            if details and details.venue_name == venue and details.venue_address:
+                if not address or address.endswith(details.venue_address):
+                    address = details.venue_address
+            event = SourceEvent(
+                provider="afisha", source_url=url, title=name, artist=details.artist if details else name,
+                date=date, time=time, venue_name=venue, venue_address=address,
+                description=details.description if details else None,
+                age_restriction=details.age_restriction if details else None,
+            )
+            sessions.append(event)
+            if selector and parse_qs(link.query).get("priorityDates") == selector:
+                selected.append(event)
+    return _deduplicate(selected or sessions or metadata)
 
 
 def _qtickets_from_meta(meta: dict[str, str], url: str) -> SourceEvent | None:
@@ -276,7 +408,7 @@ def _generic_meta_event(meta: dict[str, str], provider: str, url: str) -> Source
     )
 
 
-def _format_start(value: Any) -> tuple[str | None, str | None]:
+def _format_start(value: Any, *, local_clock: bool = False) -> tuple[str | None, str | None]:
     raw = _string(value)
     if not raw:
         return None, None
@@ -285,7 +417,7 @@ def _format_start(value: Any) -> tuple[str | None, str | None]:
         parsed = datetime.fromisoformat(normalized)
     except ValueError:
         return None, None
-    if parsed.tzinfo is not None:
+    if parsed.tzinfo is not None and not local_clock:
         # TUSIM is fixed to Rostov-on-Don (UTC+3). JSON-LD from Яндекс uses Z
         # timestamps, but its clock value is not the public showtime; the
         # Yandex-specific schedule parser replaces the time when available.
@@ -351,10 +483,9 @@ def _image_url(value: Any) -> str | None:
 
 
 def _plain_text(value: Any) -> str | None:
-    text = _string(value)
-    if not text:
+    if not isinstance(value, str):
         return None
-    text = re.sub(r"<[^>]+>", " ", unescape(text))
+    text = re.sub(r"<[^>]+>", " ", unescape(value))
     text = re.sub(r"\s+", " ", text).strip()
     return text[:4_000] or None
 
@@ -373,9 +504,9 @@ def _string(value: Any) -> str | None:
 
 def _deduplicate(events: list[SourceEvent]) -> list[SourceEvent]:
     result: list[SourceEvent] = []
-    seen: set[tuple[str | None, str | None, str | None]] = set()
+    seen: set[tuple[str | None, ...]] = set()
     for event in events:
-        key = (event.title, event.date, event.time)
+        key = (event.title, event.date, event.time, event.venue_name, event.venue_address)
         if key not in seen:
             seen.add(key)
             result.append(event)

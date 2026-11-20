@@ -9,7 +9,7 @@ import aiohttp
 from pydantic import ValidationError
 
 from app.agent.client import AgentClient, AgentResponseError, AgentUnavailableError
-from app.agent.prompts import build_prompt, description_repeats_schedule
+from app.agent.prompts import DESCRIPTION_STYLE, build_user_prompt, description_repeats_schedule
 from app.agent.schemas import AgentRequest, AgentResult
 from app.config import Settings
 
@@ -38,16 +38,19 @@ class DeepSeekClient(AgentClient):
             raise AgentUnavailableError("Poster is unavailable", reason="image") from None
         mime = mimetypes.guess_type(request.image_path.name)[0] or "image/jpeg"
         encoded = base64.b64encode(image).decode("ascii")
-        prompt = build_prompt(
+        prompt = build_user_prompt(
             request.model_copy(update={"allow_external_research": False}), regenerate=regenerate
         )
         prompt += "\nJSON Schema: " + json.dumps(AgentResult.model_json_schema(), ensure_ascii=False)
         payload = {
             "model": self.model,
-            "messages": [{"role": "user", "content": [
-                {"type": "text", "text": prompt},
-                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}},
-            ]}],
+            "messages": [
+                {"role": "system", "content": DESCRIPTION_STYLE},
+                {"role": "user", "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}},
+                ]},
+            ],
             "response_format": {"type": "json_object"},
             "thinking": {"type": "disabled"},
             "max_tokens": 1024,

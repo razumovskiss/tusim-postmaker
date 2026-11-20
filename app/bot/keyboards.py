@@ -1,6 +1,10 @@
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup
 
 from app.services.source_events import SourceEvent
+
+
+def poster_input() -> ForceReply:
+    return ForceReply(input_field_placeholder="Сообщение - ссылка+фотка")
 
 
 def draft_keyboard(draft_id: str) -> InlineKeyboardMarkup:
@@ -44,5 +48,6 @@ def source_confirmation_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="📅 Дата/время", callback_data="source:edit:date"),
             ],
             [InlineKeyboardButton(text="📍 Место/адрес", callback_data="source:edit:venue")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="source:cancel")],
         ]
     )

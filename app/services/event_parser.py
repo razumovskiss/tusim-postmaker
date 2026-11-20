@@ -25,14 +25,18 @@ class EventParser:
         raw = (caption or "").strip()
         spans: list[tuple[int, int]] = []
         url_match = URL_RE.search(raw)
-        date_match = DATE_RE.search(raw)
-        time_match = TIME_RE.search(raw)
-        for match in (url_match, date_match, time_match):
+        if url_match:
+            spans.append(url_match.span())
+        # A ticket link can itself contain dates, times and venue aliases.
+        caption_text = self._remove_spans(raw, spans)
+        date_match = DATE_RE.search(caption_text)
+        time_match = TIME_RE.search(caption_text)
+        for match in (date_match, time_match):
             if match:
                 spans.append(match.span())
 
         venues = self._venues.for_city(city) if city else self._venues
-        venue_result = await venues.find_in_text(raw)
+        venue_result = await venues.find_in_text(caption_text)
         venue = None
         if venue_result:
             venue, venue_span = venue_result

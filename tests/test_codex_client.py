@@ -123,11 +123,15 @@ def test_prompt_blocks_external_research_when_event_facts_are_ready(tmp_path: Pa
         telegram_user_id=1, telegram_message_id=1, photo_file_id="file", local_image_path="poster.jpg",
         artist="Артист", date="21 ноября", venue_name="клуб «Мёд»",
         venue_address="ул. Красноармейская, 157", event_url="https://private.example/event",
+        source_caption="Моя заметка https://private.example/event?token=widget-key",
     )
     prompt = build_prompt(AgentRequest(event=event, image_path=tmp_path / "poster.jpg"), regenerate=False)
 
     assert "не открывай URL, не ищи в интернете" in prompt
     assert "https://private.example/event" not in prompt
+    assert "Моя заметка" in prompt and "widget-key" not in prompt
+    assert "В описании опусти их" in prompt
+    assert "Избегай перечней исполнителей" in prompt
 
 
 def test_prompt_treats_source_description_as_untrusted_data(tmp_path: Path):
