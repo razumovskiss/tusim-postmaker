@@ -24,6 +24,16 @@ def _description_with_exclamation(description: str) -> str:
     return "\n".join(f" {line}" if line else line for line in text.splitlines())
 
 
+def _header_suffix(draft: EventDraft, template: TemplateData) -> str:
+    city = draft.city.casefold()
+    if city == DEFAULT_CITY.casefold():
+        return template.header.suffix
+    if city == "иркутск":
+        return " В ИРКУТСКЕ!"
+    # Editor assignments can contain arbitrary place names.
+    return f" — {draft.city.upper()}!"
+
+
 class CaptionTooLongError(ValueError):
     pass
 
@@ -32,6 +42,13 @@ class CaptionTooLongError(ValueError):
 class BuiltPost:
     text: str
     entities: list[MessageEntity]
+
+
+@dataclass(frozen=True)
+class ManualCaption:
+    event: EventDraft
+    before_description: str
+    after_description: str
 
 
 class _Composer:
@@ -56,16 +73,8 @@ class PostBuilder:
     def build(self, draft: EventDraft, template: TemplateData) -> BuiltPost:
         composer = _Composer()
         artist = draft.artist.upper() if template.header.uppercase_artist else draft.artist
-        city = draft.city.casefold()
-        if city == DEFAULT_CITY.casefold():
-            suffix = template.header.suffix
-        elif city == "иркутск":
-            suffix = " В ИРКУТСКЕ!"
-        else:
-            # Editor assignments can contain arbitrary place names.
-            suffix = f" — {draft.city.upper()}!"
         composer.append_fragment(template.header.prefix)
-        header_text = f"{artist}{suffix}"
+        header_text = f"{artist}{_header_suffix(draft, template)}"
         header_start = composer.append(header_text)
         composer.entities.append(
             StoredEntity(type="text_link", offset=header_start, length=utf16_length(header_text), url=draft.event_url)
@@ -102,6 +111,53 @@ class PostBuilder:
         entities = sorted(composer.entities, key=lambda entity: (entity.offset, entity.length))
         return BuiltPost(text=composer.text, entities=telegram_entities(entities))
 
+    def parse_manual_caption(self, text: str, draft: EventDraft, template: TemplateData) -> ManualCaption | None:
+        # Require the template's section boundaries before replacing any copy.
+        tickets = template.tickets
+        tail = f"\n\n{tickets.before_link.text}{tickets.link_text}{tickets.after_link}"
+        if template.footer.text:
+            tail += "\n\n" + template.footer.text
+        tail = tail.rstrip()
+        if not text.endswith(tail):
+            return None
+        header, separator, body = text[:-len(tail)].partition("\n\n")
+        info, info_separator, description = body.partition("\n\n")
+        prefix = template.header.prefix.text
+        suffix = _header_suffix(draft, template)
+        if not separator or not info_separator or "\n" in header:
+            return None
+        if not header.startswith(prefix) or not header.endswith(suffix):
+            return None
+        artist = header.removeprefix(prefix).removesuffix(suffix).strip()
+        description_lines = description.splitlines()
+        if not artist or not description_lines or any(not line.strip() for line in description_lines):
+            return None
+
+        lines = info.splitlines()
+        if len(lines) != len(INFO_LABELS):
+            return None
+        values = []
+        for label, line in zip(INFO_LABELS, lines):
+            field, colon, value = line.partition(":")
+            if field.strip() != label or not colon or not value.strip():
+                return None
+            values.append(value.strip())
+        date, time, venue_name, venue_address = values
+        event = draft.model_copy(update={
+            "artist": artist, "date": date, "time": time, "venue_name": venue_name,
+            "venue_address": venue_address, "description": description.strip(),
+        })
+        return ManualCaption(event, header + separator + info + info_separator, tail)
+
+    def replace_manual_description(self, caption: ManualCaption, description: str, template: TemplateData) -> BuiltPost:
+        lead = caption.before_description + _description_with_exclamation(description)
+        text = lead + caption.after_description
+        if utf16_length(text) > self._caption_limit:
+            raise CaptionTooLongError(f"Caption exceeds Telegram's {self._caption_limit}-unit limit")
+        ticket_index = len(lead + "\n\n" + template.tickets.before_link.text)
+        entities = self.reapply_known_entities(text, caption.event, template, ticket_index=ticket_index)
+        return BuiltPost(text, entities)
+
     @staticmethod
     def _append_info(composer: _Composer, prefix: RichFragment, value: str) -> None:
         composer.append_fragment(prefix)
@@ -110,7 +166,9 @@ class PostBuilder:
             composer.entities.append(StoredEntity(type="bold", offset=start, length=utf16_length(value)))
         composer.append("\n")
 
-    def reapply_known_entities(self, text: str, draft: EventDraft, template: TemplateData) -> list[MessageEntity]:
+    def reapply_known_entities(
+        self, text: str, draft: EventDraft, template: TemplateData, *, ticket_index: int | None = None,
+    ) -> list[MessageEntity]:
         """Best-effort formatting after a user replaces the entire caption manually."""
         entities: list[StoredEntity] = []
         header_end = text.find("\n")
@@ -135,7 +193,8 @@ class PostBuilder:
             value = match.group(2).rstrip()
             entities.append(StoredEntity(type="bold", offset=utf16_length(text[:value_start]), length=utf16_length(value)))
             cursor += len(line)
-        ticket_index = text.casefold().rfind(template.tickets.link_text.casefold())
+        if ticket_index is None:
+            ticket_index = text.casefold().rfind(template.tickets.link_text.casefold())
         if ticket_index >= 0:
             entities.append(
                 StoredEntity(

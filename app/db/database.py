@@ -7,7 +7,7 @@ from pathlib import Path
 
 import aiosqlite
 
-from app.models import DEFAULT_CITY, DraftStatus, EventDraft, PendingEvent, TemplateData, Venue
+from app.models import DEFAULT_CITY, DraftStatus, EventDraft, PendingEvent, TemplateData, Venue, VerificationCleanup
 
 
 def _now() -> datetime:
@@ -51,7 +51,7 @@ class Database:
                 agent_warnings_json TEXT NOT NULL DEFAULT '[]',
                 image_file_id TEXT NOT NULL, local_image_path TEXT NOT NULL,
                 status TEXT NOT NULL, caption_text TEXT,
-                verified_message_id INTEGER, edit_prompt_message_id INTEGER,
+                verified_message_id INTEGER, edit_prompt_message_id INTEGER, verification_cleanup_json TEXT,
                 workflow_message_ids_json TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL
             );
@@ -90,6 +90,7 @@ class Database:
             "workflow_message_ids_json": "ALTER TABLE drafts ADD COLUMN workflow_message_ids_json TEXT NOT NULL DEFAULT '[]'",
             "verified_message_id": "ALTER TABLE drafts ADD COLUMN verified_message_id INTEGER",
             "edit_prompt_message_id": "ALTER TABLE drafts ADD COLUMN edit_prompt_message_id INTEGER",
+            "verification_cleanup_json": "ALTER TABLE drafts ADD COLUMN verification_cleanup_json TEXT",
         }
         for name, statement in migrations.items():
             if name not in columns:
@@ -253,8 +254,10 @@ class Database:
         row = await (await self.connection.execute("SELECT * FROM drafts WHERE id=?", (draft_id,))).fetchone()
         if row is None:
             return None
+        cleanup = row["verification_cleanup_json"]
         return EventDraft(
             verified_message_id=row["verified_message_id"],
+            verification_cleanup=VerificationCleanup.model_validate_json(cleanup) if cleanup else None,
             id=row["id"], telegram_user_id=row["telegram_user_id"], telegram_message_id=row["telegram_message_id"], city=row["city"], artist=row["artist"], date=row["date_display"], time=row["time_display"], venue_key=row["venue_key"], venue_name=row["venue_name"], venue_address=row["venue_address"], event_url=row["event_url"], source_url=row["source_url"], source_provider=row["source_provider"], source_description=row["source_description"], source_fetched_at=datetime.fromisoformat(row["source_fetched_at"]) if row["source_fetched_at"] else None, source_fields=json.loads(row["source_fields_json"] or "[]"), description=row["description"], age_restriction=row["age_restriction"], extra_info=row["extra_info"], agent_warnings=json.loads(row["agent_warnings_json"]), image_file_id=row["image_file_id"], local_image_path=row["local_image_path"], status=DraftStatus(row["status"]), caption_text=row["caption_text"], workflow_message_ids=json.loads(row["workflow_message_ids_json"] or "[]"), created_at=datetime.fromisoformat(row["created_at"]), updated_at=datetime.fromisoformat(row["updated_at"]),
         )
 
@@ -302,10 +305,20 @@ class Database:
         )
         await self.connection.commit()
 
-    async def update_draft_description(self, draft_id: str, description: str, warnings: list[str]) -> None:
+    async def save_verification_cleanup(self, draft_id: str, progress: VerificationCleanup) -> None:
         await self.connection.execute(
-            "UPDATE drafts SET description=?,agent_warnings_json=?,caption_text=NULL,status=?,updated_at=? WHERE id=?",
-            (description, json.dumps(warnings,ensure_ascii=False), DraftStatus.READY.value, _now().isoformat(), draft_id),
+            "UPDATE drafts SET verification_cleanup_json=? WHERE id=?",
+            (progress.model_dump_json(), draft_id),
+        )
+        await self.connection.commit()
+
+    async def update_draft_description(
+        self, draft_id: str, description: str, warnings: list[str], *, caption_text: str | None = None,
+    ) -> None:
+        await self.connection.execute(
+            "UPDATE drafts SET description=?,agent_warnings_json=?,caption_text=?,status=?,updated_at=? WHERE id=?",
+            (description, json.dumps(warnings, ensure_ascii=False), caption_text,
+             DraftStatus.READY.value, _now().isoformat(), draft_id),
         )
         await self.connection.commit()
 

@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from aiogram import Bot, Dispatcher
-from aiogram.methods import DeleteMessages, EditMessageCaption, EditMessageReplyMarkup, SendMessage, SendPhoto
+from aiogram.methods import AnswerCallbackQuery, DeleteMessages, EditMessageCaption, EditMessageReplyMarkup, SendMessage, SendPhoto
 from aiogram.types import ForceReply, Message, Update
 
 from app.agent.schemas import AgentResult
@@ -78,10 +78,10 @@ class DraftChat:
             "message": {**self.message_fields, "message_id": message_id}, "data": data,
         })
 
-    async def create_draft(self, message_ids):
+    async def create_draft(self, message_ids, *, date="21 ноября"):
         pending = PendingEvent(
             telegram_user_id=42, telegram_message_id=message_ids[0], artist="Артист",
-            date="21 ноября", event_url="https://example.com/event", venue_name="Клуб", venue_address="Улица, 1",
+            date=date, event_url="https://example.com/event", venue_name="Клуб", venue_address="Улица, 1",
             photo_file_id="file", local_image_path="poster.jpg", workflow_message_ids=message_ids,
         )
         return await self.database.create_draft(pending, description="Описание!", age_restriction=None, extra_info=None, warnings=[])
@@ -138,16 +138,73 @@ async def test_edit_reply_updates_the_draft_named_by_its_prompt(chat, database):
     await chat.send(22, text="Правка первого", reply_to_message={
         **chat.message_fields, "message_id": prompt_a,
     })
-    preview_id, preview = chat.outgoing[-1]
+    preview_id, preview = chat.outgoing[-2]
+    notice_id, notice = chat.outgoing[-1]
     assert isinstance(preview, SendPhoto)
     assert preview.caption == "Правка первого"
+    assert isinstance(notice, SendMessage)
     updated_a = await database.get_draft(draft_a.id)
     untouched_b = await database.get_draft(draft_b.id)
     assert updated_a.caption_text == "Правка первого"
-    assert updated_a.workflow_message_ids == [10, 20, prompt_a, 22, preview_id]
+    assert updated_a.workflow_message_ids == [10, 20, prompt_a, 22, preview_id, notice_id]
     assert untouched_b.caption_text is None
     assert untouched_b.workflow_message_ids == [11, 21, prompt_b]
     assert await database.draft_for_edit_prompt(42, prompt_b) == draft_b.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_preview", [False, True])
+async def test_regeneration_uses_latest_manual_facts_from_either_preview(chat, database, old_preview):
+    draft = await chat.create_draft([10, 20], date="1 декабря")
+    template = TemplateData(captured_at=datetime.now(timezone.utc))
+    original = PostBuilder().build(draft, template).text
+    manual = original.replace("1 декабря", "9 декабря").replace("19:00", "20:15").replace("Клуб", "Новый зал")
+    await chat.click(20, f"edit:{draft.id}")
+    await chat.send(22, text=manual, reply_to_message={
+        **chat.message_fields, "message_id": chat.outgoing[-1][0],
+    })
+    manual_id, preview = chat.outgoing[-1]
+    assert isinstance(preview, SendPhoto)
+    assert preview.caption == manual
+
+    clicked_id = 20 if old_preview else manual_id
+    await chat.click(clicked_id, f"regen:{draft.id}")
+    edit, = [method for method in chat.requests if isinstance(method, EditMessageCaption)]
+    assert edit.message_id == clicked_id
+    assert edit.caption == manual.replace(" Описание!", " Другой вариант!")
+    request = chat.agent.regenerate_description.call_args.args[0]
+    assert (request.event.date, request.event.time, request.event.venue_name) == ("9 декабря", "20:15", "Новый зал")
+    assert request.previous_description == "Описание!"
+    stored = await database.get_draft(draft.id)
+    assert stored.caption_text == edit.caption
+
+    second_result = chat.agent.regenerate_description.return_value.model_copy(update={"description": "Ещё вариант."})
+    chat.agent.regenerate_description.return_value = second_result
+    await chat.click(clicked_id, f"regen:{draft.id}")
+    assert chat.agent.regenerate_description.call_args.args[0].event.date == "9 декабря"
+    assert (await database.get_draft(draft.id)).caption_text == manual.replace(" Описание!", " Ещё вариант!")
+
+
+@pytest.mark.asyncio
+async def test_freeform_caption_disables_regeneration_even_from_old_preview(chat, database):
+    draft = await chat.create_draft([10, 20], date="1 декабря")
+    await chat.click(20, f"edit:{draft.id}")
+    caption = "Концерт в новом зале\nВстречаемся 9 декабря."
+    await chat.send(22, text=caption, reply_to_message={
+        **chat.message_fields, "message_id": chat.outgoing[-1][0],
+    })
+    _, preview = chat.outgoing[-2]
+    _, notice = chat.outgoing[-1]
+    actions = [button.callback_data for row in preview.reply_markup.inline_keyboard for button in row]
+    assert f"regen:{draft.id}" not in actions
+    assert "не удалось надёжно выделить описание" in notice.text
+
+    await chat.click(20, f"regen:{draft.id}")
+    answer = chat.requests[-1]
+    assert isinstance(answer, AnswerCallbackQuery) and answer.show_alert and answer.text == notice.text
+    chat.agent.regenerate_description.assert_not_awaited()
+    assert not any(isinstance(method, EditMessageCaption) for method in chat.requests)
+    assert (await database.get_draft(draft.id)).caption_text == caption
 
 
 @pytest.mark.asyncio

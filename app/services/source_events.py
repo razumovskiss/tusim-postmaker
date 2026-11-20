@@ -386,12 +386,10 @@ def _afisha_sessions(
 
 
 def _local_slot(value: Any) -> datetime | None:
-    if not isinstance(value, str) or not re.search(r"[T ]\d{2}:\d{2}", value):
+    start = _parse_start(value)
+    if start is None or not start[1]:
         return None
-    try:
-        return datetime.fromisoformat(value.strip()).replace(tzinfo=None)
-    except ValueError:
-        return None
+    return start[0].replace(tzinfo=None)
 
 
 def _compatible_addresses(schedule: str | None, metadata: str | None) -> bool:
@@ -460,22 +458,28 @@ def _generic_meta_event(meta: dict[str, str], provider: str, url: str) -> Source
     )
 
 
-def _format_start(value: Any, *, local_clock: bool = False) -> tuple[str | None, str | None]:
+def _parse_start(value: Any) -> tuple[datetime, bool] | None:
     raw = _string(value)
     if not raw:
-        return None, None
-    normalized = raw.replace("Z", "+00:00")
+        return None
     try:
-        parsed = datetime.fromisoformat(normalized)
+        return datetime.fromisoformat(raw), "T" in raw or " " in raw
     except ValueError:
+        return None
+
+
+def _format_start(value: Any, *, local_clock: bool = False) -> tuple[str | None, str | None]:
+    start = _parse_start(value)
+    if start is None:
         return None, None
+    parsed, has_time = start
     if parsed.tzinfo is not None and not local_clock:
         # TUSIM is fixed to Rostov-on-Don (UTC+3). JSON-LD from Яндекс uses Z
         # timestamps, but its clock value is not the public showtime; the
         # Yandex-specific schedule parser replaces the time when available.
         parsed = parsed.astimezone(timezone(timedelta(hours=3)))
     date = f"{parsed.day} {MONTHS[parsed.month]}"
-    time = parsed.strftime("%H:%M") if "T" in raw else None
+    time = parsed.strftime("%H:%M") if has_time else None
     return date, time
 
 

@@ -69,6 +69,11 @@ class PendingEvent(BaseModel):
         return all((self.artist, self.date, self.venue_name, self.venue_address, self.event_url))
 
 
+class VerificationCleanup(BaseModel):
+    remaining_message_ids: list[int]
+    has_undeletable_messages: bool
+
+
 class EventDraft(BaseModel):
     id: str
     telegram_user_id: int
@@ -94,6 +99,7 @@ class EventDraft(BaseModel):
     local_image_path: str
     status: DraftStatus = DraftStatus.CREATING
     verified_message_id: int | None = None
+    verification_cleanup: VerificationCleanup | None = None
     caption_text: str | None = None
     workflow_message_ids: list[int] = Field(default_factory=list)
     created_at: datetime

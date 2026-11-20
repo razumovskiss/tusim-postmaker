@@ -26,7 +26,7 @@ from app.bot.middleware import AllowedUserMiddleware
 from app.bot.states import EventStates
 from app.container import AppServices
 from app.db.database import Database
-from app.models import DraftStatus, EventDraft, PendingEvent, TemplateData
+from app.models import DraftStatus, EventDraft, PendingEvent, TemplateData, VerificationCleanup
 from app.services.entities import utf16_length
 from app.services.event_enrichment import source_confirmation_text
 from app.services.event_parser import DATE_RE, TIME_RE, URL_RE
@@ -36,6 +36,11 @@ from app.services.template_service import TemplateCaptureError
 
 
 logger = logging.getLogger(__name__)
+
+MANUAL_REGEN_UNAVAILABLE = (
+    "«Новый текст» недоступен: в ручном тексте не удалось надёжно выделить описание "
+    "между блоком события и строкой с билетами."
+)
 
 START_TEXT = """Отправь афишу со ссылкой на QTickets, Яндекс Афишу, Афишу.ру или Ticketscloud.
 
@@ -373,7 +378,7 @@ def build_router(services: AppServices) -> Router:
         except (OSError, ValueError):
             logger.warning("Could not delete image for cancelled request %s", pending.telegram_message_id)
             image_failed = True
-        remaining, undeletable, retry_after = await _delete_cancelled_messages(bot, card.chat.id, ids)
+        remaining, undeletable, retry_after = await _delete_workflow_messages(bot, card.chat.id, ids)
         undeletable = undeletable or data.get("cancel_undeletable", False)
         await state.update_data(cancel_remaining_messages=remaining, cancel_undeletable=undeletable)
 
@@ -461,14 +466,23 @@ def build_router(services: AppServices) -> Router:
         if draft.verification_started:
             await callback.answer("Чистовое превью уже выбрано.", show_alert=True)
             return
+        manual_caption = None
+        if draft.caption_text is not None:
+            manual_caption = services.builder.parse_manual_caption(draft.caption_text, draft, template)
+            if manual_caption is None:
+                await callback.answer(MANUAL_REGEN_UNAVAILABLE, show_alert=True)
+                return
+        event = manual_caption.event if manual_caption else draft
         await callback.answer("Делаю новый вариант…")
         await services.database.update_draft_status(draft.id, DraftStatus.CREATING)
         try:
             result = await services.queue.run(
-                lambda: services.agent.regenerate_description(_agent_request(services, draft, previous=draft.description))
+                lambda: services.agent.regenerate_description(_agent_request(services, event, previous=event.description))
             )
-            updated = draft.model_copy(update={"description": result.description, "agent_warnings": result.warnings})
-            built = services.builder.build(updated, template)
+            if manual_caption:
+                built = services.builder.replace_manual_description(manual_caption, result.description, template)
+            else:
+                built = services.builder.build(draft.model_copy(update={"description": result.description}), template)
         except CaptionTooLongError:
             await services.database.update_draft_status(draft.id, DraftStatus.ERROR)
             await _answer_for_draft(
@@ -483,8 +497,10 @@ def build_router(services: AppServices) -> Router:
             await services.database.update_draft_status(draft.id, DraftStatus.ERROR)
             await _answer_for_draft(callback.message, services, draft.id, agent_error_message(error))
             return
-        await services.database.update_draft_description(draft.id, result.description, result.warnings)
         await callback.message.edit_caption(caption=built.text, caption_entities=built.entities, reply_markup=draft_keyboard(draft.id))
+        await services.database.update_draft_description(
+            draft.id, result.description, result.warnings, caption_text=built.text if manual_caption else None,
+        )
 
     @router.callback_query(F.data.startswith("edit:"))
     async def edit_draft(callback: CallbackQuery) -> None:
@@ -523,14 +539,17 @@ def build_router(services: AppServices) -> Router:
             )
             return
         entities = services.builder.reapply_known_entities(text, draft, template)
+        allow_regeneration = services.builder.parse_manual_caption(text, draft, template) is not None
         preview = await message.answer_photo(
             photo=draft.image_file_id,
             caption=text,
             caption_entities=entities,
-            reply_markup=draft_keyboard(draft.id),
+            reply_markup=draft_keyboard(draft.id, allow_regeneration=allow_regeneration),
         )
         await services.database.append_draft_message(draft.id, preview.message_id)
         await services.database.update_draft_caption(draft.id, text)
+        if not allow_regeneration:
+            await _answer_for_draft(message, services, draft.id, MANUAL_REGEN_UNAVAILABLE)
 
     @router.callback_query(F.data.startswith("verify:"))
     async def verify_draft(callback: CallbackQuery, bot: Bot) -> None:
@@ -822,25 +841,20 @@ def _message_ids_to_delete(message_ids: list[int], *, keep_message_id: int) -> l
     return list(dict.fromkeys(message_id for message_id in message_ids if message_id != keep_message_id))
 
 
-def _message_id_batches(message_ids: list[int], *, size: int = 100) -> list[list[int]]:
-    if size < 1:
-        raise ValueError("Batch size must be positive")
-    return [message_ids[index:index + size] for index in range(0, len(message_ids), size)]
-
-
-async def _delete_cancelled_messages(
+async def _delete_workflow_messages(
     bot: Bot, chat_id: int, ids: list[int],
 ) -> tuple[list[int], bool, int | None]:
     offset = 0
-    batch_size = 100
+    individual_until = 0
     undeletable = False
     while offset < len(ids):
+        batch_size = 1 if offset < individual_until else 100
         batch = ids[offset:offset + batch_size]
         try:
             await bot.delete_messages(chat_id=chat_id, message_ids=batch)
         except TelegramBadRequest as error:
             if len(batch) > 1:
-                batch_size = 1
+                individual_until = offset + len(batch)
                 continue
             reason = error.message.lower()
             if "message can't be deleted" in reason:
@@ -874,25 +888,33 @@ async def _finalize_draft(
     selected_id = draft.verified_message_id
     assert selected_id is not None
     await database.append_draft_message(draft.id, selected_id)
-    cleanup_ids = _message_ids_to_delete(
-        draft.workflow_message_ids,
-        keep_message_id=selected_id,
-    )
+    progress = draft.verification_cleanup
+    cleanup_ids = (progress.remaining_message_ids if progress is not None else
+                   _message_ids_to_delete(draft.workflow_message_ids, keep_message_id=selected_id))
     chat_id = callback.message.chat.id
-    try:
-        for batch in _message_id_batches(cleanup_ids):
-            await bot.delete_messages(chat_id=chat_id, message_ids=batch)
-        try:
-            await bot.edit_message_reply_markup(chat_id=chat_id, message_id=selected_id, reply_markup=None)
-        except TelegramBadRequest as error:
-            if "message is not modified" not in error.message.lower():
-                raise
-    except TelegramAPIError:
-        logger.exception("Could not finalize draft %s chat cleanup", draft.id)
-        await callback.answer("Не всё удалилось — нажми «Проверено» ещё раз", show_alert=True)
+    remaining, undeletable, retry_after = await _delete_workflow_messages(bot, chat_id, cleanup_ids)
+    undeletable = undeletable or bool(progress and progress.has_undeletable_messages)
+    await database.save_verification_cleanup(draft.id, VerificationCleanup(
+        remaining_message_ids=remaining, has_undeletable_messages=undeletable,
+    ))
+    if remaining:
+        text = "Не всё удалилось — нажми «Проверено» ещё раз"
+        if retry_after:
+            text = f"Telegram ограничил запросы. Повтори проверку через {retry_after} сек."
+        await callback.answer(text, show_alert=True)
         return
+    try:
+        await bot.edit_message_reply_markup(chat_id=chat_id, message_id=selected_id, reply_markup=None)
+    except TelegramAPIError as error:
+        if not isinstance(error, TelegramBadRequest) or "message is not modified" not in error.message.lower():
+            logger.exception("Could not remove buttons from verified preview for draft %s", draft.id)
+            await callback.answer("Не удалось убрать кнопки. Нажми «Проверено» ещё раз.", show_alert=True)
+            return
     await database.update_draft_status(draft.id, DraftStatus.VERIFIED)
-    await callback.answer("Готово")
+    if undeletable:
+        await callback.answer("Превью сохранено. Telegram не дал удалить часть старых сообщений.", show_alert=True)
+    else:
+        await callback.answer("Готово")
 
 
 def _agent_request(

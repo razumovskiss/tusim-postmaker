@@ -3,6 +3,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from app.models import PendingEvent
+from app.services.event_enrichment import EventEnrichmentService, source_confirmation_text
 from app.services.source_events import SourceEventClient, SourcePageError, SourceSessionUnavailable, parse_event_page
 
 
@@ -37,6 +39,36 @@ def test_afisha_uses_selected_session_and_local_clock():
     assert (event.provider, event.artist, event.date, event.time) == ("afisha", "Тест", "17 января", "00:30")
     assert (event.venue_name, event.venue_address, event.description) == ("Клуб", "Улица, 1", "Описание со страницы")
     assert len(parse_event_page(AFISHA_URL, html)) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("start", "expected_time"), [
+    ("2027-01-17 21:45:00+08:00", "21:45"),
+    ("2027-01-17T21:45:00+08:00", "21:45"),
+    ("2027-01-17", None),
+])
+@pytest.mark.parametrize("embedded", [True, False])
+async def test_afisha_timestamp_formats_reach_confirmation_card(venue_service, start, expected_time, embedded):
+    rows = [{
+        "Name": "Концерт", "Place": {"Name": "Клуб", "Address": "Улица, 1"},
+        "Sessions": [{"DateTime": start, "Url": "/concert/test/"}],
+    }] if embedded else []
+    items = [{
+        "@type": "MusicEvent", "name": "Концерт",
+        "startDate": "2027-01-17T21:45:00+08:00" if embedded else start,
+        "performer": {"name": "Артист из JSON-LD"}, "location": {"name": "Клуб"},
+    }]
+    event, = parse_event_page(AFISHA_URL, afisha_page(rows, items))
+    assert event.date == "17 января" and event.time == expected_time
+    if expected_time or not embedded:
+        assert event.artist == "Артист из JSON-LD"
+    pending = PendingEvent(
+        telegram_user_id=1, telegram_message_id=2, photo_file_id="file", local_image_path="poster.jpg",
+        artist="Артист", venue_name="Клуб", venue_address="Улица, 1", user_fields=["venue"],
+    )
+    confirmed = await EventEnrichmentService(venue_service).apply(pending, event)
+    time_row = f"Время: {expected_time or '19:00 (по умолчанию)'}"
+    assert time_row in source_confirmation_text(confirmed).splitlines()
 
 
 @pytest.mark.parametrize("selector", ["stale", ""])

@@ -7,14 +7,14 @@ def poster_input() -> ForceReply:
     return ForceReply(input_field_placeholder="Сообщение - ссылка+фотка")
 
 
-def draft_keyboard(draft_id: str) -> InlineKeyboardMarkup:
+def draft_keyboard(draft_id: str, *, allow_regeneration: bool = True) -> InlineKeyboardMarkup:
+    edit_row = [InlineKeyboardButton(text="📝 Редактировать", callback_data=f"edit:{draft_id}")]
+    if allow_regeneration:
+        edit_row.insert(0, InlineKeyboardButton(text="🔄 Новый текст", callback_data=f"regen:{draft_id}"))
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="✅ Проверено", callback_data=f"verify:{draft_id}")],
-            [
-                InlineKeyboardButton(text="🔄 Новый текст", callback_data=f"regen:{draft_id}"),
-                InlineKeyboardButton(text="📝 Редактировать", callback_data=f"edit:{draft_id}"),
-            ],
+            edit_row,
             [InlineKeyboardButton(text="🗑 Удалить черновик", callback_data=f"delete:{draft_id}")],
         ]
     )

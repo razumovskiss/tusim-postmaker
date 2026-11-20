@@ -7,7 +7,7 @@ import aiosqlite
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.methods import DeleteMessages, EditMessageReplyMarkup
 
-from app.bot.handlers import _finalize_draft, _message_id_batches, _message_ids_to_delete
+from app.bot.handlers import _finalize_draft, _message_ids_to_delete
 from app.bot.keyboards import draft_keyboard
 from app.db.database import Database
 from app.models import DraftStatus, PendingEvent
@@ -38,13 +38,6 @@ def test_draft_keyboard_starts_with_verified_action() -> None:
 
 def test_cleanup_ids_are_deduplicated_and_keep_the_final_post() -> None:
     assert _message_ids_to_delete([1, 2, 2, 3, 4, 3], keep_message_id=3) == [1, 2, 4]
-
-
-def test_cleanup_batches_respect_telegram_limit() -> None:
-    batches = _message_id_batches(list(range(205)))
-
-    assert [len(batch) for batch in batches] == [100, 100, 5]
-    assert [message_id for batch in batches for message_id in batch] == list(range(205))
 
 
 @pytest.mark.asyncio
@@ -133,6 +126,77 @@ class FailingBot(FakeBot):
             method=DeleteMessages(chat_id=chat_id, message_ids=message_ids),
             message="offline",
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transient", [False, True])
+async def test_verification_skips_expired_message_and_retries_only_remaining_work(database, transient):
+    draft = await database.create_draft(
+        ready_event(workflow_message_ids=[10, 11, 12, 99, 100]),
+        description="Описание!", age_restriction=None, extra_info=None, warnings=[],
+    )
+    failed_once = False
+
+    class ExpiredPosterBot(FakeBot):
+        async def delete_messages(self, *, chat_id, message_ids):
+            nonlocal failed_once
+            await super().delete_messages(chat_id=chat_id, message_ids=message_ids)
+            method = DeleteMessages(chat_id=chat_id, message_ids=message_ids)
+            if 10 in message_ids:
+                raise TelegramBadRequest(method, "message can't be deleted")
+            if transient and message_ids == [12] and not failed_once:
+                failed_once = True
+                raise TelegramNetworkError(method, "offline")
+            return True
+
+    bot = ExpiredPosterBot()
+    primary = FakeCallback(FakeMessage(message_id=99, chat_id=42))
+    await _finalize_draft(primary, bot, database, draft.id)
+    assert bot.deletions == [(42, [10, 11, 12, 100]), (42, [10]), (42, [11]), (42, [12])] + (
+        [] if transient else [(42, [100])]
+    )
+    stored = await database.get_draft(draft.id)
+    assert stored.verified_message_id == 99
+    assert stored.verification_cleanup.has_undeletable_messages
+    if transient:
+        assert stored.status != DraftStatus.VERIFIED and bot.edits == []
+        assert stored.verification_cleanup.remaining_message_ids == [12, 100]
+        assert primary.answers == [("Не всё удалилось — нажми «Проверено» ещё раз", True)]
+        bot.deletions.clear()
+        retry = FakeCallback(FakeMessage(message_id=100, chat_id=42))
+        await _finalize_draft(retry, bot, database, draft.id)
+        assert bot.deletions == [(42, [12, 100])]
+    else:
+        retry = primary
+    assert bot.edits == [(42, 99, None)]
+    assert retry.answers == [("Превью сохранено. Telegram не дал удалить часть старых сообщений.", True)]
+    stored = await database.get_draft(draft.id)
+    assert stored.status == DraftStatus.VERIFIED
+    assert stored.verified_message_id == 99
+    assert stored.verification_cleanup.remaining_message_ids == []
+
+
+@pytest.mark.asyncio
+async def test_retry_skips_already_deleted_batches(database):
+    message_ids = list(range(100, 205))
+    draft = await database.create_draft(
+        ready_event(workflow_message_ids=[*message_ids, 99]),
+        description="Описание!", age_restriction=None, extra_info=None, warnings=[],
+    )
+
+    class FailingSecondBatch(FakeBot):
+        async def delete_messages(self, *, chat_id, message_ids):
+            await super().delete_messages(chat_id=chat_id, message_ids=message_ids)
+            if len(self.deletions) == 2:
+                raise TelegramNetworkError(DeleteMessages(chat_id=chat_id, message_ids=message_ids), "offline")
+            return True
+
+    bot = FailingSecondBatch()
+    callback = FakeCallback(FakeMessage(message_id=99, chat_id=42))
+    await _finalize_draft(callback, bot, database, draft.id)
+    await _finalize_draft(callback, bot, database, draft.id)
+    assert bot.deletions == [(42, message_ids[:100]), (42, message_ids[100:]), (42, message_ids[100:])]
+    assert bot.edits == [(42, 99, None)]
 
 
 @pytest.mark.asyncio

@@ -109,6 +109,24 @@ def _entity_text(text, entity):
     return raw[entity.offset * 2 : (entity.offset + entity.length) * 2].decode("utf-16-le")
 
 
+def test_regenerating_manual_caption_preserves_ticket_and_rich_footer():
+    draft = _draft("Описание.")
+    template = _template()
+    template.footer.text = "🙂 ТУСИМ здесь"
+    builder = PostBuilder()
+    original = builder.build(draft, template).text.replace("21 ноября", "29 ноября")
+    manual = builder.parse_manual_caption(original, draft, template)
+    assert manual is not None
+    built = builder.replace_manual_description(manual, "🎸 Новый вариант.", template)
+    assert built.text == original.replace(" Описание!", " 🎸 Новый вариант!")
+    links = [entity for entity in built.entities if entity.type == "text_link"]
+    assert len(links) == 2
+    assert links[1].offset == utf16_length(built.text[:built.text.index("Билеты ") + len("Билеты ")])
+    assert links[1].url == draft.event_url
+    emoji = next(entity for entity in built.entities if entity.type == "custom_emoji")
+    assert emoji.custom_emoji_id == "42" and _entity_text(built.text, emoji) == "🙂"
+
+
 def test_info_block_gets_plain_labels_and_bold_values_without_custom_emoji():
     custom = StoredEntity(type="custom_emoji", offset=0, length=2, custom_emoji_id="test-marker")
     template = _template().model_copy(update={"event_info": EventInfoTemplate(
