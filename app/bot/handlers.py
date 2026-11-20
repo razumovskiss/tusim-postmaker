@@ -458,6 +458,9 @@ def build_router(services: AppServices) -> Router:
         if draft is None or draft.telegram_user_id != callback.from_user.id or template is None or callback.message is None:
             await callback.answer("Черновик или шаблон не найден", show_alert=True)
             return
+        if draft.verification_started:
+            await callback.answer("Чистовое превью уже выбрано.", show_alert=True)
+            return
         await callback.answer("Делаю новый вариант…")
         await services.database.update_draft_status(draft.id, DraftStatus.CREATING)
         try:
@@ -484,45 +487,42 @@ def build_router(services: AppServices) -> Router:
         await callback.message.edit_caption(caption=built.text, caption_entities=built.entities, reply_markup=draft_keyboard(draft.id))
 
     @router.callback_query(F.data.startswith("edit:"))
-    async def edit_draft(callback: CallbackQuery, state: FSMContext) -> None:
+    async def edit_draft(callback: CallbackQuery) -> None:
         draft_id = callback.data.split(":", 1)[1]
         draft = await services.database.get_draft(draft_id)
-        if draft is None or draft.telegram_user_id != callback.from_user.id:
+        if draft is None or draft.telegram_user_id != callback.from_user.id or callback.message is None:
             await callback.answer("Черновик не найден", show_alert=True)
             return
-        await state.update_data(edit_draft_id=draft_id)
-        await state.set_state(EventStates.waiting_full_edit)
+        if draft.verification_started:
+            await callback.answer("Чистовое превью уже выбрано.", show_alert=True)
+            return
         await callback.answer()
-        if callback.message:
-            await _answer_for_draft(
-                callback.message,
-                services,
-                draft_id,
-                "Отправь мне исправленный пост целиком.",
-            )
+        await _ask_for_full_edit(
+            callback.message, services, draft_id,
+            "Ответь на это сообщение исправленным постом целиком.",
+        )
 
     @router.message(EventStates.waiting_full_edit, F.text)
-    async def receive_full_edit(message: Message, state: FSMContext) -> None:
-        data = await state.get_data()
-        draft = await services.database.get_draft(data.get("edit_draft_id", ""))
+    async def receive_full_edit(message: Message, edit_draft_id: str) -> None:
+        draft = await services.database.get_draft(edit_draft_id)
         template = await services.templates.load()
         text = (message.text or "").strip()
         if draft is None or draft.telegram_user_id != message.from_user.id or template is None:
-            await state.clear()
             await message.answer("Черновик или шаблон не найден. Пришли афишу ещё раз.")
+            return
+        if draft.verification_started:
+            await message.answer("Чистовое превью уже выбрано.")
             return
         await services.database.append_draft_message(draft.id, message.message_id)
         if utf16_length(text) > services.settings.caption_limit:
-            await _answer_for_draft(
+            await _ask_for_full_edit(
                 message,
                 services,
                 draft.id,
-                "Этот caption длиннее лимита Telegram. Сократи его и пришли ещё раз.",
+                "Этот caption длиннее лимита Telegram. Ответь на это сообщение сокращённым постом.",
             )
             return
         entities = services.builder.reapply_known_entities(text, draft, template)
-        await services.database.update_draft_caption(draft.id, text)
-        await state.clear()
         preview = await message.answer_photo(
             photo=draft.image_file_id,
             caption=text,
@@ -530,6 +530,7 @@ def build_router(services: AppServices) -> Router:
             reply_markup=draft_keyboard(draft.id),
         )
         await services.database.append_draft_message(draft.id, preview.message_id)
+        await services.database.update_draft_caption(draft.id, text)
 
     @router.callback_query(F.data.startswith("verify:"))
     async def verify_draft(callback: CallbackQuery, bot: Bot) -> None:
@@ -546,6 +547,9 @@ def build_router(services: AppServices) -> Router:
         draft = await services.database.get_draft(draft_id)
         if draft is None or draft.telegram_user_id != callback.from_user.id:
             await callback.answer("Черновик не найден", show_alert=True)
+            return
+        if draft.verification_started:
+            await callback.answer("Чистовое превью уже выбрано.", show_alert=True)
             return
         await services.database.delete_draft(draft_id)
         await callback.answer("Черновик удалён")
@@ -809,6 +813,11 @@ async def _answer_for_draft(
     return sent
 
 
+async def _ask_for_full_edit(message: Message, services: AppServices, draft_id: str, text: str) -> None:
+    sent = await _answer_for_draft(message, services, draft_id, text, reply_markup=ForceReply())
+    await services.database.remember_draft_edit_prompt(draft_id, sent.message_id)
+
+
 def _message_ids_to_delete(message_ids: list[int], *, keep_message_id: int) -> list[int]:
     return list(dict.fromkeys(message_id for message_id in message_ids if message_id != keep_message_id))
 
@@ -852,23 +861,32 @@ async def _finalize_draft(
     database: Database,
     draft_id: str,
 ) -> None:
-    draft = await database.get_draft(draft_id)
-    if draft is None or callback.message is None:
+    if callback.message is None:
         await callback.answer("Черновик не найден", show_alert=True)
         return
-    await database.append_draft_message(draft.id, callback.message.message_id)
-    draft = await database.get_draft(draft.id)
+    draft = await database.claim_verified_preview(draft_id, callback.message.message_id)
     if draft is None:
         await callback.answer("Черновик не найден", show_alert=True)
         return
+    if draft.status == DraftStatus.VERIFIED:
+        await callback.answer("Уже проверено.")
+        return
+    selected_id = draft.verified_message_id
+    assert selected_id is not None
+    await database.append_draft_message(draft.id, selected_id)
     cleanup_ids = _message_ids_to_delete(
         draft.workflow_message_ids,
-        keep_message_id=callback.message.message_id,
+        keep_message_id=selected_id,
     )
+    chat_id = callback.message.chat.id
     try:
         for batch in _message_id_batches(cleanup_ids):
-            await bot.delete_messages(chat_id=callback.message.chat.id, message_ids=batch)
-        await callback.message.edit_reply_markup(reply_markup=None)
+            await bot.delete_messages(chat_id=chat_id, message_ids=batch)
+        try:
+            await bot.edit_message_reply_markup(chat_id=chat_id, message_id=selected_id, reply_markup=None)
+        except TelegramBadRequest as error:
+            if "message is not modified" not in error.message.lower():
+                raise
     except TelegramAPIError:
         logger.exception("Could not finalize draft %s chat cleanup", draft.id)
         await callback.answer("Не всё удалилось — нажми «Проверено» ещё раз", show_alert=True)

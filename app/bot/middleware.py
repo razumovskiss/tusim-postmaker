@@ -19,7 +19,7 @@ class AllowedUserMiddleware(BaseMiddleware):
     def __init__(self, owner_id: int, database: Database) -> None:
         self.owner_id = owner_id
         self.database = database
-        self._locks: weakref.WeakValueDictionary[tuple[int, int], asyncio.Lock] = weakref.WeakValueDictionary()
+        self._locks: weakref.WeakValueDictionary[tuple[int, int | str], asyncio.Lock] = weakref.WeakValueDictionary()
 
     async def __call__(
         self,
@@ -40,6 +40,11 @@ class AllowedUserMiddleware(BaseMiddleware):
         state: FSMContext = data["state"]
         job_id = None
         if isinstance(event, CallbackQuery):
+            action, _, draft_id = (event.data or "").partition(":")
+            if action in {"regen", "edit", "verify", "delete"} and draft_id:
+                lock = self._locks.setdefault((user.id, draft_id), asyncio.Lock())
+                async with lock:
+                    return await handler(event, data)
             if (event.data or "").startswith(("source:", "venue:")):
                 job_id = await self.database.request_for_prompt(user.id, message.message_id)
                 if job_id is None:
@@ -48,7 +53,18 @@ class AllowedUserMiddleware(BaseMiddleware):
         elif message.photo and data.get("raw_state") != "EventStates:waiting_template":
             job_id = message.message_id
         elif message.reply_to_message and not (message.text or "").startswith("/"):
-            job_id = await self.database.request_for_prompt(user.id, message.reply_to_message.message_id)
+            prompt_id = message.reply_to_message.message_id
+            if message.text:
+                draft_id = await self.database.draft_for_edit_prompt(user.id, prompt_id)
+                if draft_id:
+                    lock = self._locks.setdefault((user.id, draft_id), asyncio.Lock())
+                    async with lock:
+                        if await self.database.draft_for_edit_prompt(user.id, prompt_id) != draft_id:
+                            await message.answer("Это приглашение уже закрыто.")
+                            return None
+                        data.update(edit_draft_id=draft_id, raw_state=EventStates.waiting_full_edit.state)
+                        return await handler(event, data)
+            job_id = await self.database.request_for_prompt(user.id, prompt_id)
 
         if job_id is None:
             return await handler(event, data)

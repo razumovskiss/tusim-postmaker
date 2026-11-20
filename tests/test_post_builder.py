@@ -87,6 +87,23 @@ def test_whole_header_bold_style_adapts_to_artist_length():
     assert bold.length == utf16_length("SALUKI В РОСТОВЕ-НА-ДОНУ!")
 
 
+def test_irkutsk_header_rebases_bold_and_ticket_link_in_utf16():
+    source_header = "X В РОСТОВЕ-НА-ДОНУ!"
+    template = _template().model_copy(update={
+        "source_text": source_header,
+        "header": HeaderTemplate(
+            style_entities=[StoredEntity(type="bold", offset=0, length=utf16_length(source_header))],
+        ),
+    })
+    draft = _draft("Описание.").model_copy(update={"artist": "🎸 Артист", "city": "Иркутск"})
+    built = PostBuilder().build(draft, template)
+    bold = next(entity for entity in built.entities if entity.type == "bold")
+    header_link = next(entity for entity in built.entities if entity.type == "text_link")
+    assert _entity_text(built.text, bold) == "🎸 АРТИСТ В ИРКУТСКЕ!"
+    assert _entity_text(built.text, header_link) == "🎸 АРТИСТ В ИРКУТСКЕ!"
+    assert header_link.url == draft.event_url
+
+
 def _entity_text(text, entity):
     raw = text.encode("utf-16-le")
     return raw[entity.offset * 2 : (entity.offset + entity.length) * 2].decode("utf-16-le")

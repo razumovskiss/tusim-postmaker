@@ -5,7 +5,7 @@ import re
 
 from aiogram.types import MessageEntity
 
-from app.models import EventDraft, RichFragment, StoredEntity, TemplateData
+from app.models import DEFAULT_CITY, EventDraft, RichFragment, StoredEntity, TemplateData
 from app.services.entities import rebase_entities, telegram_entities, utf16_length
 
 
@@ -56,9 +56,17 @@ class PostBuilder:
     def build(self, draft: EventDraft, template: TemplateData) -> BuiltPost:
         composer = _Composer()
         artist = draft.artist.upper() if template.header.uppercase_artist else draft.artist
+        city = draft.city.casefold()
+        if city == DEFAULT_CITY.casefold():
+            suffix = template.header.suffix
+        elif city == "иркутск":
+            suffix = " В ИРКУТСКЕ!"
+        else:
+            # Editor assignments can contain arbitrary place names.
+            suffix = f" — {draft.city.upper()}!"
         composer.append_fragment(template.header.prefix)
-        header_start = composer.append(f"{artist}{template.header.suffix}")
-        header_text = f"{artist}{template.header.suffix}"
+        header_text = f"{artist}{suffix}"
+        header_start = composer.append(header_text)
         composer.entities.append(
             StoredEntity(type="text_link", offset=header_start, length=utf16_length(header_text), url=draft.event_url)
         )
@@ -66,7 +74,7 @@ class PostBuilder:
         source_header_length = utf16_length(source_header)
         for entity in template.header.style_entities:
             # Only whole-header formatting can be safely transferred to a title
-            # with a different artist length. The dynamic link is applied above.
+            # with a different artist or city. The dynamic link is applied above.
             if entity.type != "text_link" and entity.offset == 0 and entity.length == source_header_length:
                 composer.entities.append(
                     entity.model_copy(update={"offset": header_start, "length": utf16_length(header_text)})

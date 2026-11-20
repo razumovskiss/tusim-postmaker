@@ -93,10 +93,15 @@ class EventDraft(BaseModel):
     image_file_id: str
     local_image_path: str
     status: DraftStatus = DraftStatus.CREATING
+    verified_message_id: int | None = None
     caption_text: str | None = None
     workflow_message_ids: list[int] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
+
+    @property
+    def verification_started(self) -> bool:
+        return self.verified_message_id is not None or self.status == DraftStatus.VERIFIED
 
 
 class StoredEntity(BaseModel):

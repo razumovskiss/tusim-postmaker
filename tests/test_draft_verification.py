@@ -4,8 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 import aiosqlite
-from aiogram.exceptions import TelegramNetworkError
-from aiogram.methods import DeleteMessages
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
+from aiogram.methods import DeleteMessages, EditMessageReplyMarkup
 
 from app.bot.handlers import _finalize_draft, _message_id_batches, _message_ids_to_delete
 from app.bot.keyboards import draft_keyboard
@@ -102,10 +102,6 @@ class FakeMessage:
     def __init__(self, message_id: int, chat_id: int) -> None:
         self.message_id = message_id
         self.chat = SimpleNamespace(id=chat_id)
-        self.reply_markup_edits: list[object] = []
-
-    async def edit_reply_markup(self, *, reply_markup=None) -> None:
-        self.reply_markup_edits.append(reply_markup)
 
 
 class FakeCallback:
@@ -120,9 +116,14 @@ class FakeCallback:
 class FakeBot:
     def __init__(self) -> None:
         self.deletions: list[tuple[int, list[int]]] = []
+        self.edits: list[tuple[int, int, object]] = []
 
     async def delete_messages(self, *, chat_id: int, message_ids: list[int]) -> bool:
         self.deletions.append((chat_id, message_ids))
+        return True
+
+    async def edit_message_reply_markup(self, *, chat_id: int, message_id: int, reply_markup=None) -> bool:
+        self.edits.append((chat_id, message_id, reply_markup))
         return True
 
 
@@ -149,18 +150,19 @@ async def test_finalize_keeps_clicked_preview_and_removes_the_workflow(database)
     await _finalize_draft(callback, bot, database, draft.id)  # type: ignore[arg-type]
 
     assert bot.deletions == [(42, [10, 11, 90])]
-    assert callback.message.reply_markup_edits == [None]
+    assert bot.edits == [(42, 99, None)]
     assert callback.answers == [("Готово", False)]
     stored = await database.get_draft(draft.id)
     assert stored is not None
     assert stored.status is DraftStatus.VERIFIED
+    assert stored.verified_message_id == 99
     assert stored.workflow_message_ids == [10, 11, 90, 99]
 
 
 @pytest.mark.asyncio
-async def test_finalize_failure_leaves_retry_button_and_status(database) -> None:
+async def test_finalize_retries_with_the_original_preview_even_after_restart(database) -> None:
     draft = await database.create_draft(
-        ready_event(workflow_message_ids=[10, 11]),
+        ready_event(workflow_message_ids=[10, 11, 99, 100]),
         description="Описание!",
         age_restriction=None,
         extra_info=None,
@@ -169,10 +171,31 @@ async def test_finalize_failure_leaves_retry_button_and_status(database) -> None
     await database.update_draft_status(draft.id, DraftStatus.READY)
     callback = FakeCallback(FakeMessage(message_id=99, chat_id=42))
 
-    await _finalize_draft(callback, FailingBot(), database, draft.id)  # type: ignore[arg-type]
+    failing_bot = FailingBot()
+    await _finalize_draft(callback, failing_bot, database, draft.id)  # type: ignore[arg-type]
 
-    assert callback.message.reply_markup_edits == []
+    assert failing_bot.edits == []
     assert callback.answers == [("Не всё удалилось — нажми «Проверено» ещё раз", True)]
     stored = await database.get_draft(draft.id)
     assert stored is not None
     assert stored.status is DraftStatus.READY
+    assert stored.verified_message_id == 99
+
+    await database.close()
+    await database.connect()
+    await database.initialize()
+
+    class MarkupAlreadyRemoved(FakeBot):
+        async def edit_message_reply_markup(self, *, chat_id, message_id, reply_markup=None):
+            await super().edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=reply_markup)
+            raise TelegramBadRequest(
+                EditMessageReplyMarkup(chat_id=chat_id, message_id=message_id), "message is not modified",
+            )
+
+    stale_callback = FakeCallback(FakeMessage(message_id=100, chat_id=42))
+    bot = MarkupAlreadyRemoved()
+    await _finalize_draft(stale_callback, bot, database, draft.id)  # type: ignore[arg-type]
+    assert bot.deletions == [(42, [10, 11, 100])]
+    assert bot.edits == [(42, 99, None)]
+    assert (await database.get_draft(draft.id)).verified_message_id == 99
+    assert (await database.get_draft(draft.id)).status is DraftStatus.VERIFIED
