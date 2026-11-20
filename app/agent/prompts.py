@@ -59,7 +59,10 @@ def _word_clock_matches(text: str, hour: int, minute: int) -> bool:
     clock = hour % 12 or 12
     short_hours = rf"(?:0?{clock}|{_number_words(clock)})"
     next_clock = clock % 12 + 1
-    period = "вечера" if hour >= 18 else "дня" if hour >= 12 else "утра" if hour >= 5 else "ночи"
+    if hour == 17:
+        period = r"(?:дня|вечера)"
+    else:
+        period = "вечера" if hour >= 18 else "дня" if hour >= 12 else "утра" if hour >= 5 else "ночи"
     hour_unit = r"час(?:а|ов)?"
     period_word = r"(?:утра|дня|вечера|ночи)"
     optional_period = rf"(?:\s+{period}\b|(?!\s+{period_word}\b))"
@@ -79,12 +82,18 @@ def _word_clock_matches(text: str, hour: int, minute: int) -> bool:
         return True
     if minute == 45 and re.search(rf"\bбез\s+четверти\s+{_number_words(next_clock)}\b{optional_period}", text):
         return True
-    minutes = rf"(?:{minute:02d}|{minute}|{_number_words(minute)})"
+    minute_words = _number_words(minute)
+    minute_words = re.sub(r"\bодин$", r"(?:один|одна|одну)", minute_words)
+    minute_words = re.sub(r"\bдва$", r"(?:два|две)", minute_words)
+    minutes = rf"(?:{minute:02d}|{minute}|{minute_words})"
     if re.search(rf"\bв\s+{hours}\s+{hour_unit}\s+{minutes}\s+минут\w*\b{optional_period}", text):
         return True
     if re.search(rf"\bв\s+{hours}\s+{minutes}(?!\w|\s+{period_word}\b)", text):
         return True
-    return bool(re.search(rf"\b{short_hours}\s+{minutes}\s+{period}\b", text))
+    short_clock = rf"{short_hours}(?:\s+{hour_unit})?"
+    if clock == 1:
+        short_clock = rf"(?:{short_clock}|час)"
+    return bool(re.search(rf"\b{short_clock}\s+{minutes}(?:\s+минут(?:а|у|ы)?)?\s+{period}\b", text))
 
 
 def description_repeats_schedule(description: str, date: str | None, time: str | None) -> bool:

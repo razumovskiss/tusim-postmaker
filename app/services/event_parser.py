@@ -6,6 +6,7 @@ from aiogram.types import MessageEntity
 
 from app.models import ParsedCaption
 from app.services.entities import utf16_offset_to_python_index
+from app.services.source_events import is_supported_source_url
 from app.services.venue_service import VenueService
 
 
@@ -19,7 +20,8 @@ DATE_RE = re.compile(
 )
 
 
-def caption_url(text: str, entities: list[MessageEntity] | None = None) -> tuple[str, tuple[int, int]] | None:
+def caption_links(text: str, entities: list[MessageEntity] | None = None) -> list[tuple[str, tuple[int, int]]]:
+    links = []
     for entity in entities or ():
         if entity.type not in {"url", "text_link"}:
             continue
@@ -27,17 +29,23 @@ def caption_url(text: str, entities: list[MessageEntity] | None = None) -> tuple
         end = utf16_offset_to_python_index(text, entity.offset + entity.length)
         url = entity.url if entity.type == "text_link" else text[start:end]
         if url and URL_RE.fullmatch(url):
-            return url, (start, end)
-    match = URL_RE.search(text)
-    if match:
+            links.append((url, (start, end)))
+    for match in URL_RE.finditer(text):
+        if any(start < match.end() and match.start() < end for _, (start, end) in links):
+            continue
         line_start = text.rfind("\n", 0, match.start()) + 1
         line_end = text.find("\n", match.end())
         if line_end == -1:
             line_end = len(text)
-        if text[line_start:line_end].strip() == match[0]:
-            return match[0], match.span()
-        return match[0].rstrip(".,!?)"), match.span()
-    return None
+        url = match[0] if text[line_start:line_end].strip() == match[0] else match[0].rstrip(".,!?)")
+        links.append((url, match.span()))
+    return links
+
+
+def choose_event_url(links: list[tuple[str, tuple[int, int]]]) -> str | None:
+    urls = list(dict.fromkeys(url for url, _ in links))
+    candidates = [url for url in urls if is_supported_source_url(url)] or urls
+    return candidates[0] if len(candidates) == 1 else None
 
 
 class EventParser:
@@ -49,20 +57,20 @@ class EventParser:
         self, caption: str | None, *, city: str | None = None, entities: list[MessageEntity] | None = None,
     ) -> ParsedCaption:
         raw = caption or ""
-        spans: list[tuple[int, int]] = []
-        link = caption_url(raw, entities)
-        if link:
-            start, end = link[1]
+        links = caption_links(raw, entities)
+        spans = [span for _, span in links]
+        # Links and their labels cannot supply explicit dates, artists or venues.
+        caption_text = self._remove_spans(raw, spans)
+        empty_link_lines = []
+        for start, end in spans:
             line_start = raw.rfind("\n", 0, start) + 1
             line_end = raw.find("\n", end)
             if line_end == -1:
                 line_end = len(raw)
-            outside_link = raw[line_start:start] + raw[end:line_end]
-            if not any(char.isalnum() for char in outside_link):
-                start, end = line_start, line_end
-            spans.append((start, end))
-        # A ticket link can itself contain dates, times and venue aliases.
-        caption_text = self._remove_spans(raw, spans)
+            if not any(char.isalnum() for char in caption_text[line_start:line_end]):
+                empty_link_lines.append((line_start, line_end))
+        spans.extend(empty_link_lines)
+        caption_text = self._remove_spans(caption_text, empty_link_lines)
         date_match = DATE_RE.search(caption_text)
         time_match = TIME_RE.search(caption_text)
         for match in (date_match, time_match):
@@ -94,7 +102,7 @@ class EventParser:
             date=date_match.group(0).strip() if date_match else None,
             time=time_match.group(0) if time_match else self._default_time,
             time_explicit=time_match is not None,
-            event_url=link[0] if link else None,
+            event_url=choose_event_url(links),
             venue=venue,
             unknown_venue_name=unknown_venue_name,
         )

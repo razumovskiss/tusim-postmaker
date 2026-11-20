@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 
 from app.models import PendingEvent
-from app.services.source_events import MONTHS, SourceEvent, address_city_prefix, bare_city
+from app.services.source_events import SourceEvent, address_city, bare_city, same_event_date
 from app.services.venue_service import VenueService, normalize_venue_key
 
 
@@ -100,34 +100,13 @@ class EventEnrichmentService:
         return pending.model_copy(update=updates)
 
 
-def _calendar_parts(date: str) -> tuple[int, int, int | None] | None:
-    word_date = re.fullmatch(r"(\d{1,2})\s*([а-я]+)(?:\s+(\d{4}))?", date.casefold())
-    if word_date and word_date[2] in MONTHS[1:]:
-        return int(word_date[1]), MONTHS.index(word_date[2]), int(word_date[3]) if word_date[3] else None
-    numeric = re.fullmatch(r"(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2,4}))?", date)
-    if numeric:
-        year = int(numeric[3]) if numeric[3] else None
-        if numeric[3] and len(numeric[3]) == 2:
-            year += 2000
-        return int(numeric[1]), int(numeric[2]), year
-    return None
-
-
-def same_event_date(first: str, second: str, *, known_year: int | None = None) -> bool:
-    left, right = _calendar_parts(first), _calendar_parts(second)
-    if not left or not right:
-        return first == second
-    expected_year = known_year or left[2]
-    return left[:2] == right[:2] and (not expected_year or not right[2] or expected_year == right[2])
-
-
 def same_venue_address(first: str, second: str, city: str) -> bool:
     normalized = []
     city_key = normalize_venue_key(bare_city(city))
     for address in (first, second):
-        locality = address_city_prefix(address)
-        if locality and normalize_venue_key(bare_city(locality)) == city_key:
-            address = address.split(",", 1)[1]
+        locality, street = address_city(address)
+        if locality and street and normalize_venue_key(bare_city(locality)) == city_key:
+            address = street
         key = normalize_venue_key(address)
         normalized.append(re.sub(r"^ул(?:ица)?-", "", key))
     return normalized[0] == normalized[1]

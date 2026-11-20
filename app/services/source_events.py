@@ -17,6 +17,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import aiohttp
 from pydantic import BaseModel, Field
 
+from app.services.venue_service import normalize_venue_key
+
 
 AFISHA_HOSTS = {"afisha.ru", "www.afisha.ru"}
 ALLOWED_SOURCE_HOSTS = frozenset({"qtickets.ru", "www.qtickets.ru", "afisha.yandex.ru", "ticketscloud.com", *AFISHA_HOSTS})
@@ -126,6 +128,14 @@ def _validate_source_url(url: str) -> str:
     return host
 
 
+def is_supported_source_url(url: str) -> bool:
+    try:
+        _validate_source_url(url)
+    except UnsupportedSourceError:
+        return False
+    return True
+
+
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
         _validate_source_url(newurl)
@@ -224,7 +234,10 @@ def _ticketscloud_event(payload: Any, event_id: str, url: str) -> list[SourceEve
     date = time = year = None
     parsed_start = _parse_start(start)
     has_time = parsed_start is not None and parsed_start[1]
-    if parsed_start and has_time and isinstance(payload.get("tz"), str):
+    if parsed_start and not has_time:
+        day = parsed_start[0].date()
+        date, year = f"{day.day} {MONTHS[day.month]}", day.year
+    elif parsed_start and isinstance(payload.get("tz"), str):
         try:
             instant = parsed_start[0]
             if instant.tzinfo is None:
@@ -265,21 +278,42 @@ def parse_event_page(url: str, html: str, *, requested_url: str | None = None) -
     events = [event for event in _events_from_json_ld(parser.json_ld, "qtickets", url) if event.useful_fields()]
     event = _qtickets_from_meta(parser.meta, url)
     if len(events) == 1 and event:
-        structured = events[0]
-        fallback = {
-            field: getattr(event, field)
-            for field in ("title", "artist", "date", "date_year", "time", "venue_name", "description",
-                          "age_restriction", "image_url")
-            if getattr(structured, field) is None and getattr(event, field) is not None
-        }
-        if structured.date and "date" not in fallback:
-            fallback.pop("date_year", None)
-        if structured.time_needs_confirmation:
-            fallback.pop("time", None)
-        events = [structured.model_copy(update=fallback)]
+        events = [_merge_qtickets_metadata(events[0], event)]
     if events:
         return _deduplicate(events)
     return [event] if event else []
+
+
+def _merge_qtickets_metadata(structured: SourceEvent, metadata: SourceEvent) -> SourceEvent:
+    date_conflict = bool(
+        structured.date and metadata.date
+        and not same_event_date(structured.date, metadata.date,
+                                known_year=structured.date_year, other_year=metadata.date_year)
+    )
+    venue_conflict = bool(
+        structured.venue_name and metadata.venue_name
+        and normalize_venue_key(structured.venue_name) != normalize_venue_key(metadata.venue_name)
+    )
+    if date_conflict or venue_conflict:
+        # These can be distinct sessions. Preserve the structured record and
+        # request the clock if the only published time belongs to the other one.
+        if not structured.time and metadata.time:
+            return structured.model_copy(update={"time_needs_confirmation": True})
+        return structured
+
+    fallback = {
+        field: getattr(metadata, field)
+        for field in ("title", "artist", "venue_name", "description", "age_restriction", "image_url")
+        if getattr(structured, field) is None and getattr(metadata, field) is not None
+    }
+    if not structured.date and metadata.date:
+        fallback.update(date=metadata.date, date_year=metadata.date_year)
+    if not structured.time and not structured.time_needs_confirmation and metadata.time:
+        if metadata.date:
+            fallback["time"] = metadata.time
+        else:
+            fallback["time_needs_confirmation"] = True
+    return structured.model_copy(update=fallback)
 
 
 def _events_from_json_ld(scripts: list[str], provider: str, url: str) -> list[SourceEvent]:
@@ -473,6 +507,7 @@ def _qtickets_from_meta(meta: dict[str, str], url: str) -> SourceEvent | None:
             flags=re.IGNORECASE,
         )
         artist = before or None
+        after = re.sub(rf"(?:\bв\s+)?{TIME_RE.pattern}", "", after, count=1, flags=re.IGNORECASE)
         venue = re.split(r"\s*\([^)]*\)\s*$", after, maxsplit=1)[0].strip(" ,.-") or None
     time_match = TIME_RE.search(title)
     image = meta.get("og:image")
@@ -515,6 +550,29 @@ def _parse_start(value: Any) -> tuple[datetime, bool] | None:
         return datetime.fromisoformat(raw), "T" in raw or " " in raw
     except ValueError:
         return None
+
+
+def _calendar_parts(date: str) -> tuple[int, int, int | None] | None:
+    word_date = re.fullmatch(r"(\d{1,2})\s*([а-я]+)(?:\s+(\d{4}))?", date.casefold())
+    if word_date and word_date[2] in MONTHS[1:]:
+        return int(word_date[1]), MONTHS.index(word_date[2]), int(word_date[3]) if word_date[3] else None
+    numeric = re.fullmatch(r"(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2,4}))?", date)
+    if numeric:
+        year = int(numeric[3]) if numeric[3] else None
+        if numeric[3] and len(numeric[3]) == 2:
+            year += 2000
+        return int(numeric[1]), int(numeric[2]), year
+    return None
+
+
+def same_event_date(
+    first: str, second: str, *, known_year: int | None = None, other_year: int | None = None,
+) -> bool:
+    left, right = _calendar_parts(first), _calendar_parts(second)
+    if not left or not right:
+        return first == second
+    first_year, second_year = known_year or left[2], other_year or right[2]
+    return left[:2] == right[:2] and (not first_year or not second_year or first_year == second_year)
 
 
 def _format_start(
@@ -669,34 +727,52 @@ _STREET_MARKER = re.compile(
     r"(?:^|\s)(?:(?:ул|пер|пр|наб)\.|(?:ул|улица|пер|переулок|проспект|пр-т|проезд|бульвар"
     r"|площадь|наб|набережная|шоссе)(?=\s|$))", re.IGNORECASE,
 )
+_ADDRESS_AREA = re.compile(
+    r"\b(?:район\w*|р[-‐‑–]н|микрорайон\w*|мкр|квартал\w*|округ\w*|область|край|республика"
+    r"|жилмассив|жилой\s+массив|жилой\s+комплекс|этаж\w*|офис\w*|корпус\w*|подъезд\w*)\b",
+    re.IGNORECASE,
+)
+_HOUSE_NUMBER = re.compile(r"(?:(?:д\.?|дом)\s*)?\d+[а-я]?(?:\s*[/\-]\s*\d+[а-я]?)?", re.IGNORECASE)
+_COUNTRY_OR_POSTCODE = re.compile(r"(?:россия|рф|российская федерация|\d{6})", re.IGNORECASE)
 
 
 def bare_city(value: str) -> str:
     return _CITY_PREFIX.sub("", value.strip(), count=1)
 
 
-def address_city_prefix(address: str) -> str | None:
-    first, separator, rest = address.partition(",")
-    first = first.strip()
-    if not separator or not first or not rest.strip():
-        return None
-    if _CITY_PREFIX.match(first):
-        return first
-    if re.fullmatch(r"[А-ЯЁа-яё]+(?:[ -][А-ЯЁа-яё]+)*", first) and not _STREET_MARKER.search(first):
-        if _STREET_MARKER.search(rest.partition(",")[0]):
-            return first
-    return None
+def _looks_like_city(value: str) -> bool:
+    return bool(
+        re.fullmatch(r"[А-ЯЁа-яё]+(?:[ -][А-ЯЁа-яё]+)*", value)
+        and not (_STREET_MARKER.search(value) or _ADDRESS_AREA.search(value) or _COUNTRY_OR_POSTCODE.fullmatch(value))
+    )
+
+
+def address_city(address: str) -> tuple[str | None, str]:
+    parts = [part.strip() for part in address.split(",") if part.strip()]
+    for index, part in enumerate(parts):
+        if _CITY_PREFIX.match(part) and _looks_like_city(bare_city(part)):
+            return part, ", ".join(parts[:index] + parts[index + 1:])
+    if len(parts) >= 2 and _looks_like_city(parts[0]) and _STREET_MARKER.search(parts[1]):
+        return parts[0], ", ".join(parts[1:])
+    end = len(parts)
+    while end and _COUNTRY_OR_POSTCODE.fullmatch(parts[end - 1]):
+        end -= 1
+    if (
+        end >= 3 and _looks_like_city(parts[end - 1]) and _HOUSE_NUMBER.fullmatch(parts[end - 2])
+        and any(_STREET_MARKER.search(part) for part in parts[:end - 2])
+    ):
+        return parts[end - 1], ", ".join(parts[:end - 1])
+    return None, address
 
 
 def _address_city(value: Any) -> str | None:
     if isinstance(value, dict):
         locality = _string(value.get("addressLocality"))
-        if locality:
+        if locality and not _ADDRESS_AREA.search(locality):
             return locality
         value = value.get("streetAddress")
     if isinstance(value, str):
-        explicit = next((part.strip() for part in value.split(",") if _CITY_PREFIX.match(part.strip())), None)
-        return explicit or address_city_prefix(value)
+        return address_city(value)[0]
     return None
 
 

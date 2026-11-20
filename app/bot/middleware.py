@@ -42,6 +42,8 @@ class AllowedUserMiddleware(BaseMiddleware):
 
         state: FSMContext = data["state"]
         job_id = None
+        prompt_id = None
+        retry_request = False
         if isinstance(event, CallbackQuery):
             action, _, draft_id = (event.data or "").partition(":")
             if action in {"regen", "edit", "verify", "verify_retry", "delete", "deliver"} and draft_id:
@@ -78,13 +80,16 @@ class AllowedUserMiddleware(BaseMiddleware):
         lock = self._locks.setdefault(key, asyncio.Lock())
         async with lock:
             raw_state = await state.get_state()
+            current = (await state.get_data()).get("prompt_message_id")
             if isinstance(event, CallbackQuery):
-                current = (await state.get_data()).get("prompt_message_id")
                 if current != message.message_id or raw_state is None:
                     await event.answer("Эта карточка уже обработана.", show_alert=True)
                     return None
                 if raw_state == EventStates.cancelling.state and event.data != "source:cancel":
                     await event.answer("Заявка отменена.", show_alert=True)
                     return None
+            elif prompt_id is not None and not retry_request and (prompt_id != current or raw_state is None):
+                await message.answer("Этот запрос уже устарел. Ответь на последнее уточнение по афише.")
+                return None
             data.update(state=state, raw_state=raw_state)
             return await handler(event, data)

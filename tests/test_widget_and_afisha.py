@@ -171,6 +171,15 @@ async def test_widget_asks_for_published_time_without_timezone(widget, venue_ser
 
 
 @pytest.mark.asyncio
+async def test_widget_keeps_date_only_without_timezone_conversion(widget):
+    payload, _ = widget
+    payload["event"]["lifetime"]["start"] = "2026-12-12"
+    del payload["tz"]
+    event, = await SourceEventClient().fetch(WIDGET_URL)
+    assert (event.date, event.date_year, event.time, event.time_needs_confirmation) == ("12 декабря", 2026, None, False)
+
+
+@pytest.mark.asyncio
 async def test_widget_unknown_zone_and_mismatched_event(widget):
     payload, _ = widget
     payload["tz"] = "Wrong/Zone"

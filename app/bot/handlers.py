@@ -37,15 +37,19 @@ from app.container import AppServices
 from app.db.database import Database
 from app.models import DraftStatus, EventDraft, PendingEvent, PreparedPreview, TemplateData, VerificationCleanup
 from app.services.entities import stored_entities, telegram_entities, utf16_length
-from app.services.event_enrichment import require_local_time, same_event_date, same_venue_address, source_confirmation_text
-from app.services.event_parser import DATE_RE, TIME_RE, caption_url
+from app.services.event_enrichment import require_local_time, same_venue_address, source_confirmation_text
+from app.services.event_parser import DATE_RE, TIME_RE, caption_links, choose_event_url
 from app.services.post_builder import CaptionTooLongError, TicketLineError
-from app.services.source_events import SourceEvent, SourcePageError, SourceSessionUnavailable, bare_city, matches_afisha_session
+from app.services.source_events import (
+    SourceEvent, SourcePageError, SourceSessionUnavailable, bare_city, matches_afisha_session, same_event_date,
+)
 from app.services.template_service import TemplateCaptureError, TemplateService
 from app.services.venue_service import normalize_venue_key
 
 
 logger = logging.getLogger(__name__)
+
+URL_REQUEST_TEXT = "🔗 Пришли одну ссылку на билеты отдельным сообщением."
 
 DELIVERY_RETRY_TEXT = "Превью готово, но Telegram не подтвердил отправку. Нажми «Повторить отправку»."
 
@@ -259,16 +263,16 @@ def build_router(services: AppServices) -> Router:
     async def receive_url(message: Message, state: FSMContext) -> None:
         pending = await _pending(state)
         _remember_message(pending, message.message_id)
-        link = caption_url(message.text or "", message.entities)
-        if not link:
+        url = choose_event_url(caption_links(message.text or "", message.entities))
+        if not url:
             await _answer_for_pending(
                 message,
                 services.database, state,
                 pending,
-                "🔗 Не вижу ссылку для поста. Пришли её следующим сообщением.",
+                URL_REQUEST_TEXT,
             )
             return
-        pending.event_url = link[0]
+        pending.event_url = url
         pending.source_url = pending.event_url
         await _enrich_or_advance(message, state, pending, services)
 
@@ -356,6 +360,7 @@ def build_router(services: AppServices) -> Router:
             return
         pending.venue_name = pending.unknown_venue_name
         pending.venue_address = address
+        pending.venue_save_decided = False
         await _store_pending(state, pending)
         await _answer_for_pending(
             message,
@@ -369,7 +374,10 @@ def build_router(services: AppServices) -> Router:
     @router.callback_query(EventStates.waiting_venue_save, F.data.in_({"venue:save", "venue:once"}))
     async def choose_venue_save(callback: CallbackQuery, state: FSMContext) -> None:
         pending = await _pending(state)
-        if callback.data == "venue:save" and pending.venue_name and pending.venue_address:
+        if (
+            not pending.venue_save_decided and callback.data == "venue:save"
+            and pending.venue_name and pending.venue_address
+        ):
             venue = await services.venues.for_city(pending.city).add_custom_venue(pending.venue_name, pending.venue_address)
             pending.venue_key = venue.key
             pending.venue_name = venue.name
@@ -377,9 +385,12 @@ def build_router(services: AppServices) -> Router:
             pending.unknown_venue_name = None
         pending.venue_save_decided = True
         await _store_pending(state, pending)
-        await callback.answer("Площадка сохранена" if callback.data == "venue:save" else "Использую только в этом посте")
+        with suppress(TelegramAPIError):
+            await callback.answer("Площадка сохранена" if pending.venue_key else "Использую только в этом посте")
         if callback.message:
             await _advance_or_generate(callback.message, state, services)
+            if (await state.get_data()).get("prompt_message_id") != callback.message.message_id:
+                await _remove_card_buttons(callback.message)
 
     @router.callback_query(EventStates.waiting_source_choice, F.data.startswith("source:pick:"))
     async def choose_source_event(callback: CallbackQuery, state: FSMContext) -> None:
@@ -827,7 +838,7 @@ async def _advance_or_generate(
             message,
             services.database, state,
             pending,
-            "🔗 Не вижу ссылку для поста. Пришли её следующим сообщением.",
+            URL_REQUEST_TEXT,
             next_state=EventStates.waiting_url,
         )
         return
@@ -893,20 +904,26 @@ async def _advance_or_generate(
             reply_markup=venue_save_keyboard(),
         )
         return
-    await state.clear()
-    await _generate_preview(message, pending, services)
+    await _generate_preview(message, state, pending, services)
 
 
-async def _generate_preview(message: Message, pending: PendingEvent, services: AppServices) -> None:
+async def _generate_preview(message: Message, state: FSMContext, pending: PendingEvent, services: AppServices) -> None:
     template = await services.templates.load()
     if template is None:
         await message.answer("Сначала настрой шаблон: /setup_template")
         return
     ahead = await services.queue.position()
-    if ahead:
-        await _answer_for_event(message, pending, f"Добавил в очередь. Перед тобой: {ahead}")
-    else:
-        await _answer_for_event(message, pending, "⚙️ Делаю пост…")
+    status = f"Добавил в очередь. Перед тобой: {ahead}" if ahead else "⚙️ Делаю пост…"
+    try:
+        await _answer_for_event(message, pending, status)
+    except TelegramAPIError as error:
+        logger.warning("Could not send generation status for message %s: %s", pending.telegram_message_id, type(error).__name__)
+        if await state.get_state() is not None:
+            with suppress(TelegramAPIError):
+                await _answer_for_event(message, pending, "Telegram прервал запуск. Повтори последнее действие по заявке.")
+            await _store_pending(state, pending)
+            return
+    await state.clear()
     await services.queue.run(lambda: _generate_preview_in_queue(message, pending, services, template))
 
 

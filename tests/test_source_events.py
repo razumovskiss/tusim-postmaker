@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import pytest
 
 from app.models import PendingEvent
-from app.services.event_enrichment import EventEnrichmentService, source_confirmation_text
+from app.services.event_enrichment import EventEnrichmentService, same_venue_address, source_confirmation_text
 from app.services.source_events import SourceEvent, UnsupportedSourceError, parse_event_page
 
 
@@ -227,6 +227,52 @@ def test_parses_qtickets_open_graph_fallback():
     assert event.time is None
     assert event.venue_name == "МЁД"
     assert event.age_restriction == "18+"
+
+
+@pytest.mark.parametrize(("metadata_date", "metadata_venue", "expected_time"), [
+    ("12 декабря 2026", "Клуб", "21:00"),
+    ("12 декабря 2027", "Клуб", None),
+    ("12 декабря 2026", "Другой зал", None),
+])
+def test_qtickets_combines_metadata_only_when_calendar_date_and_venue_are_compatible(
+    metadata_date, metadata_venue, expected_time,
+):
+    html = f"""
+    <meta property="og:title" content="Артист {metadata_date}, {metadata_venue} в 21:00">
+    <script type="application/ld+json">
+      {{"@type":"Event","name":"Артист","startDate":"2026-12-12","location":{{"name":"Клуб"}}}}
+    </script>"""
+    event, = parse_event_page("https://qtickets.ru/event/test", html)
+    assert (event.date, event.date_year, event.venue_name) == ("12 декабря", 2026, "Клуб")
+    assert (event.time, event.time_needs_confirmation) == (expected_time, expected_time is None)
+
+
+@pytest.mark.parametrize(("address", "city"), [
+    ("ул. Арбат, д. 12А, Москва, Россия", "Москва"),
+    ("Ленинский р-н, ул. Ленина, 1", None),
+    ("мкр. Солнечный, ул. Байкальская, 5", None),
+    ("ул. Байкальская, 5, микрорайон Солнечный", None),
+])
+def test_source_distinguishes_city_from_district_in_string_address(address, city):
+    structured = {"@type": "Event", "name": "Концерт", "location": {"name": "Клуб", "address": address}}
+    html = f'<script type="application/ld+json">{json.dumps(structured)}</script>'
+    event, = parse_event_page("https://qtickets.ru/event/test", html)
+    assert event.venue_city == city
+
+
+def test_venue_address_matching_ignores_own_city_suffix():
+    assert same_venue_address("ул. Ленина, 1, Иркутск", "Ленина, 1", "Иркутск")
+    assert not same_venue_address("ул. Ленина, 1, Москва", "Ленина, 1", "Иркутск")
+
+
+def test_district_locality_does_not_override_explicit_city_in_street_address():
+    html = """
+    <script type="application/ld+json">
+      {"@type":"Event","name":"Концерт","location":{"name":"Клуб","address":{
+        "addressLocality":"Ленинский район","streetAddress":"ул. Ленина, 1, Иркутск"}}}
+    </script>"""
+    event, = parse_event_page("https://qtickets.ru/event/test", html)
+    assert event.venue_city == "Иркутск"
 
 
 def test_rejects_non_allowlisted_source():
