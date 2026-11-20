@@ -35,12 +35,14 @@ def _draft(description: str) -> EventDraft:
 
 
 def test_user_url_is_linked_in_header_and_tickets():
-    built = PostBuilder().build(_draft("Короткое описание концерта."), _template())
+    url = "https://ticketscloud.com/v1/widgets/common?event=example&token=test-widget&lang=ru"
+    draft = _draft("Короткое описание концерта.").model_copy(update={"event_url": url})
+    built = PostBuilder().build(draft, _template())
     links = [entity for entity in built.entities if entity.type == "text_link"]
 
     assert len(links) == 2
-    assert {link.url for link in links} == {"https://example.com/saluki"}
-    assert "https://example.com/saluki" not in built.text
+    assert {link.url for link in links} == {url}
+    assert url not in built.text
     assert "Билеты здесь" in built.text
 
 

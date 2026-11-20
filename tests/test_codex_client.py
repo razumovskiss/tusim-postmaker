@@ -149,6 +149,22 @@ def test_prompt_treats_source_description_as_untrusted_data(tmp_path: Path):
     assert "не повторяй их в описании" in prompt
 
 
+@pytest.mark.parametrize("prefix", ["https://", "//", ""])
+def test_prompt_removes_widget_link_from_all_source_text(tmp_path: Path, prefix):
+    link = prefix + "ticketscloud.com/v1/widgets/common?token=test-widget&event=example"
+    event = PendingEvent(
+        telegram_user_id=1, telegram_message_id=1, photo_file_id="poster", local_image_path="poster.jpg",
+        event_url="https://ticketscloud.com/v1/widgets/common?token=test-widget&event=example",
+        source_caption=f"Текст редактора {link}",
+        source_description=f"Описание концерта. Билеты {link}",
+    )
+    request = AgentRequest(event=event, image_path=tmp_path / "poster.jpg", previous_description=f"Прошлый текст {link}")
+    prompt = build_prompt(request, regenerate=True)
+    assert "Текст редактора" in prompt and "Описание концерта." in prompt and "Прошлый текст" in prompt
+    assert "test-widget" not in prompt and "ticketscloud.com" not in prompt
+    assert "test-widget" in event.event_url
+
+
 @pytest.mark.parametrize("description", [
     "Ждём вас 15 октября на большом концерте!",
     "Начало в 19:00, приходите заранее!",

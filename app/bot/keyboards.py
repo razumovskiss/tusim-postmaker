@@ -31,12 +31,21 @@ def venue_save_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def source_choice_keyboard(events: list[SourceEvent]) -> InlineKeyboardMarkup:
+def source_choice_keyboard(events: list[SourceEvent], *, unavailable: bool = False) -> InlineKeyboardMarkup:
     rows = []
     for index, event in enumerate(events):
         label = " · ".join(value for value in (event.date, event.time, event.venue_name) if value)
         rows.append([InlineKeyboardButton(text=label[:60] or f"Вариант {index + 1}", callback_data=f"source:pick:{index}")])
+    if unavailable:
+        rows.append([InlineKeyboardButton(text="🔗 Уточнить ссылку", callback_data="source:change_url")])
+        rows.append([InlineKeyboardButton(text="❌ Отмена", callback_data="source:cancel")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def cancellation_retry_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Повторить очистку", callback_data="source:cancel")],
+    ])
 
 
 def source_confirmation_keyboard() -> InlineKeyboardMarkup:

@@ -19,3 +19,9 @@ class ImageService:
         target = self._images_dir / f"{uuid.uuid4()}{extension}"
         await bot.download(remote_file, destination=target)
         return target
+
+    def delete_photo(self, photo_path: str) -> None:
+        target = Path(photo_path)
+        if target.parent.resolve() != self._images_dir.resolve():
+            raise ValueError("Poster is outside the configured image directory")
+        target.unlink(missing_ok=True)

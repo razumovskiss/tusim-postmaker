@@ -5,6 +5,7 @@ import json
 import re
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from html import unescape
 from html.parser import HTMLParser
@@ -42,6 +43,12 @@ class SourcePageError(RuntimeError):
 
 class UnsupportedSourceError(SourcePageError):
     pass
+
+
+class SourceSessionUnavailable(SourcePageError):
+    def __init__(self, alternatives: list[SourceEvent]) -> None:
+        super().__init__("Сеанс из ссылки не найден в расписании Афиши.ру.")
+        self.alternatives = alternatives
 
 
 class SourceEvent(BaseModel):
@@ -125,7 +132,7 @@ class SourceEventClient:
             events = await self._fetch_widget(url)
         else:
             html, final_url = await asyncio.to_thread(self._fetch_html, url)
-            events = parse_event_page(final_url, html)
+            events = parse_event_page(final_url, html, requested_url=url)
             for event in events:
                 event.source_url = url
         useful = [event for event in events if event.useful_fields()]
@@ -220,12 +227,18 @@ def _ticketscloud_event(payload: Any, event_id: str, url: str) -> list[SourceEve
     )]
 
 
-def parse_event_page(url: str, html: str) -> list[SourceEvent]:
+def parse_event_page(url: str, html: str, *, requested_url: str | None = None) -> list[SourceEvent]:
     host = _validate_source_url(url)
+    original = urlparse(requested_url or url)
+    selector = None
+    if original.hostname in AFISHA_HOSTS:
+        selector = parse_qs(original.query, keep_blank_values=True).get("priorityDates")
+    if selector is not None and host not in AFISHA_HOSTS:
+        raise SourceSessionUnavailable([])
     parser = _PageParser()
     parser.feed(html)
     if host in AFISHA_HOSTS:
-        return _afisha_sessions(url, html, _events_from_json_ld(parser.json_ld, "afisha", url))
+        return _afisha_sessions(url, html, list(_json_ld_events(parser.json_ld)), selector=selector)
     if host == "ticketscloud.com":
         # Its HTML is a launcher; event facts are returned by the widget API.
         return []
@@ -251,7 +264,10 @@ def parse_event_page(url: str, html: str) -> list[SourceEvent]:
 
 
 def _events_from_json_ld(scripts: list[str], provider: str, url: str) -> list[SourceEvent]:
-    result: list[SourceEvent] = []
+    return [_json_ld_event(item, provider, url) for item in _json_ld_events(scripts)]
+
+
+def _json_ld_events(scripts: list[str]) -> Iterator[dict[str, Any]]:
     for raw in scripts:
         try:
             payload = json.loads(raw)
@@ -263,27 +279,30 @@ def _events_from_json_ld(scripts: list[str], provider: str, url: str) -> list[So
                 kinds = [kinds]
             elif not isinstance(kinds, list):
                 kinds = []
-            if not any(str(kind).casefold().endswith("event") for kind in kinds):
-                continue
-            start_date, start_time = _format_start(item.get("startDate"), local_clock=provider == "afisha")
-            location = item.get("location") if isinstance(item.get("location"), dict) else {}
-            address = location.get("address") if isinstance(location, dict) else None
-            description = _plain_text(item.get("description"))
-            result.append(SourceEvent(
-                provider=provider,
-                source_url=url,
-                title=_string(item.get("name")),
-                artist=_performer_name(item.get("performer")) or _string(item.get("name")),
-                date=start_date,
-                time=start_time,
-                venue_name=_string(location.get("name")) if isinstance(location, dict) else None,
-                venue_address=(_string(address.get("streetAddress")) if provider == "afisha" and isinstance(address, dict)
-                               else _address_text(address)),
-                description=description,
-                age_restriction=_string(item.get("typicalAgeRange")) or _find_age(description),
-                image_url=_image_url(item.get("image")),
-            ))
-    return result
+            if any(str(kind).casefold().endswith("event") for kind in kinds):
+                yield item
+
+
+def _json_ld_event(item: dict[str, Any], provider: str, url: str) -> SourceEvent:
+    start_date, start_time = _format_start(item.get("startDate"), local_clock=provider == "afisha")
+    location = item.get("location")
+    location = location if isinstance(location, dict) else {}
+    address = location.get("address")
+    description = _plain_text(item.get("description"))
+    return SourceEvent(
+        provider=provider,
+        source_url=url,
+        title=_string(item.get("name")),
+        artist=_performer_name(item.get("performer")) or _string(item.get("name")),
+        date=start_date,
+        time=start_time,
+        venue_name=_string(location.get("name")),
+        venue_address=(_string(address.get("streetAddress")) if provider == "afisha" and isinstance(address, dict)
+                       else _address_text(address)),
+        description=description,
+        age_restriction=_string(item.get("typicalAgeRange")) or _find_age(description),
+        image_url=_image_url(item.get("image")),
+    )
 
 
 def _json_ld_objects(payload: Any) -> list[dict[str, Any]]:
@@ -297,57 +316,90 @@ def _json_ld_objects(payload: Any) -> list[dict[str, Any]]:
     return [payload]
 
 
-def _afisha_sessions(url: str, html: str, metadata: list[SourceEvent]) -> list[SourceEvent]:
-    # priorityDates is an opaque provider selection key. The calendar day and
-    # local clock come from each session, even when the URL looks like a date.
+def _afisha_schedule(html: str) -> list[Any]:
     marker = re.search(r"""\(window\.__nrp\s*=\s*window\.__nrp\s*\|\|\s*\{\}\)\[['"]root['"]\]\s*=\s*""", html)
     if not marker:
-        return _deduplicate(metadata)
+        return []
     try:
         root, _ = json.JSONDecoder().raw_decode(html, marker.end())
     except (ValueError, RecursionError):
-        return _deduplicate(metadata)
+        return []
     model = root.get("model") if isinstance(root, dict) else None
     schedule = model.get("Schedule") if isinstance(model, dict) else None
-    if not isinstance(schedule, list):
-        return _deduplicate(metadata)
+    return schedule if isinstance(schedule, list) else []
+
+
+def _afisha_sessions(
+    url: str, html: str, items: list[dict[str, Any]], *, selector: list[str] | None,
+) -> list[SourceEvent]:
+    # priorityDates is a provider selection key. The real local date and
+    # time, including the year for matching, come from the session itself.
+    metadata = [(_json_ld_event(item, "afisha", url), _local_slot(item.get("startDate"))) for item in items]
     target = urlparse(url)
-    selector = parse_qs(target.query).get("priorityDates")
     sessions: list[SourceEvent] = []
     selected: list[SourceEvent] = []
-    for row in schedule:
+    for row in _afisha_schedule(html):
         if not isinstance(row, dict) or not isinstance(row.get("Sessions"), list):
             continue
         name = _plain_text(row.get("Name"))
         place = row.get("Place")
         if not name or not isinstance(place, dict):
             continue
-        details = next((event for event in metadata if event.title == name), None)
+        namesakes = [(event, slot) for event, slot in metadata if event.title == name]
+        venue = _plain_text(place.get("Name"))
+        address = _plain_text(place.get("Address"))
         for session in row["Sessions"]:
             if not isinstance(session, dict):
                 continue
-            link = urlparse(_string(session.get("Url") or row.get("Url")) or "")
+            try:
+                link = urlparse(_string(session.get("Url") or row.get("Url")) or "")
+            except ValueError:
+                continue
             if link.path.rstrip("/") != target.path.rstrip("/"):
                 continue
             date, time = _format_start(session.get("DateTime"), local_clock=True)
             if not date:
                 continue
-            venue = _plain_text(place.get("Name"))
-            # JSON-LD usually has the street address without a redundant city.
-            address = _plain_text(place.get("Address"))
-            if details and details.venue_name == venue and details.venue_address:
-                if not address or address.endswith(details.venue_address):
-                    address = details.venue_address
+            slot = _local_slot(session.get("DateTime"))
+            matches = [
+                event for event, other_slot in namesakes
+                if slot is not None and slot == other_slot and venue and venue == event.venue_name
+                and _compatible_addresses(address, event.venue_address)
+            ]
+            details = matches[0] if len(matches) == 1 else None
+            artist = name if not namesakes else None
+            if details:
+                artist = details.artist
             event = SourceEvent(
-                provider="afisha", source_url=url, title=name, artist=details.artist if details else name,
-                date=date, time=time, venue_name=venue, venue_address=address,
+                provider="afisha", source_url=url, title=name, artist=artist,
+                date=date, time=time, venue_name=venue,
+                venue_address=(details.venue_address if details and details.venue_address else address),
                 description=details.description if details else None,
                 age_restriction=details.age_restriction if details else None,
             )
             sessions.append(event)
-            if selector and parse_qs(link.query).get("priorityDates") == selector:
+            if selector and all(selector) and parse_qs(link.query).get("priorityDates") == selector:
                 selected.append(event)
-    return _deduplicate(selected or sessions or metadata)
+    if selector is not None and not selected:
+        raise SourceSessionUnavailable(_deduplicate(sessions))
+    return _deduplicate(selected or sessions or [event for event, _ in metadata])
+
+
+def _local_slot(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not re.search(r"[T ]\d{2}:\d{2}", value):
+        return None
+    try:
+        return datetime.fromisoformat(value.strip()).replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
+def _compatible_addresses(schedule: str | None, metadata: str | None) -> bool:
+    if not schedule or not metadata:
+        return True
+    # The structured address can omit the city prefix.
+    left, right = schedule.casefold(), metadata.casefold()
+    return left == right or left.endswith(", " + right)
 
 
 def _qtickets_from_meta(meta: dict[str, str], url: str) -> SourceEvent | None:

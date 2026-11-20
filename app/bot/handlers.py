@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardMarkup, Message, ReplyKeyboardRemove
@@ -15,6 +15,7 @@ from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardMarkup, Messa
 from app.agent.client import AgentResponseError, AgentUnavailableError, agent_error_message
 from app.agent.schemas import AgentRequest
 from app.bot.keyboards import (
+    cancellation_retry_keyboard,
     draft_keyboard,
     poster_input,
     source_choice_keyboard,
@@ -30,7 +31,7 @@ from app.services.entities import utf16_length
 from app.services.event_enrichment import source_confirmation_text
 from app.services.event_parser import DATE_RE, TIME_RE, URL_RE
 from app.services.post_builder import CaptionTooLongError
-from app.services.source_events import SourceEvent, SourcePageError
+from app.services.source_events import SourceEvent, SourcePageError, SourceSessionUnavailable
 from app.services.template_service import TemplateCaptureError
 
 
@@ -327,6 +328,16 @@ def build_router(services: AppServices) -> Router:
         await callback.message.edit_reply_markup(reply_markup=None)
         await _advance_or_generate(callback.message, state, services)
 
+    @router.callback_query(EventStates.waiting_source_choice, F.data == "source:change_url")
+    async def change_source_url(callback: CallbackQuery, state: FSMContext) -> None:
+        if callback.message is None:
+            return
+        pending = await _pending(state)
+        await callback.answer()
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await state.set_state(EventStates.waiting_url)
+        await _answer_for_pending(callback.message, services.database, state, pending, "Пришли ссылку на нужный сеанс.")
+
     @router.callback_query(EventStates.waiting_source_confirmation, F.data == "source:confirm")
     async def confirm_source_event(callback: CallbackQuery, state: FSMContext) -> None:
         if callback.message is None:
@@ -339,35 +350,54 @@ def build_router(services: AppServices) -> Router:
         await callback.message.edit_reply_markup(reply_markup=None)
         await _advance_or_generate(callback.message, state, services)
 
-    @router.callback_query(EventStates.waiting_source_confirmation, F.data == "source:cancel")
+    @router.callback_query(
+        StateFilter(EventStates.waiting_source_confirmation, EventStates.waiting_source_choice, EventStates.cancelling),
+        F.data == "source:cancel",
+    )
     async def cancel_source_event(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
         card = callback.message
         if card is None:
             await callback.answer("Сообщение недоступно", show_alert=True)
             return
         pending = await _pending(state)
-        await card.edit_text("отменена реализация поста", reply_markup=None)
-        await state.clear()
-        await services.database.forget_request_prompts(pending.telegram_user_id, pending.telegram_message_id)
-        # An expired callback acknowledgement must not interrupt chat cleanup.
+        # Lock out generation before accessing the filesystem or Telegram.
+        await state.set_state(EventStates.cancelling)
+        data = await state.get_data()
+        ids = data.get("cancel_remaining_messages")
+        if ids is None:
+            ids = _message_ids_to_delete(pending.workflow_message_ids, keep_message_id=card.message_id)
+
+        image_failed = False
+        try:
+            services.images.delete_photo(pending.local_image_path)
+        except (OSError, ValueError):
+            logger.warning("Could not delete image for cancelled request %s", pending.telegram_message_id)
+            image_failed = True
+        remaining, undeletable, retry_after = await _delete_cancelled_messages(bot, card.chat.id, ids)
+        undeletable = undeletable or data.get("cancel_undeletable", False)
+        await state.update_data(cancel_remaining_messages=remaining, cancel_undeletable=undeletable)
+
+        retry = bool(remaining) or image_failed
+        text = "отменена реализация поста"
+        if retry_after:
+            text += f"\n\nTelegram ограничил запросы. Повтори очистку через {retry_after} сек."
+        elif retry:
+            text += "\n\nОчистка прервалась. Нажми «Повторить очистку»."
+        elif undeletable:
+            text += "\n\nTelegram не дал удалить часть сообщений этой заявки."
+        try:
+            await card.edit_text(text, reply_markup=cancellation_retry_keyboard() if retry else None)
+        except TelegramAPIError as error:
+            # A timeout may have occurred after Telegram saved the edit.
+            if not isinstance(error, TelegramBadRequest) or "message is not modified" not in error.message.lower():
+                with suppress(TelegramAPIError):
+                    await callback.answer("Заявка отменена. Повтори очистку чуть позже.", show_alert=True)
+                return
+        if not retry:
+            await services.database.forget_request_prompts(pending.telegram_user_id, pending.telegram_message_id)
+            await state.clear()
         with suppress(TelegramAPIError):
             await callback.answer()
-        ids = _message_ids_to_delete(pending.workflow_message_ids, keep_message_id=card.message_id)
-        incomplete = False
-        for batch in _message_id_batches(ids):
-            try:
-                await bot.delete_messages(chat_id=card.chat.id, message_ids=batch)
-            except TelegramBadRequest:
-                # One expired Telegram message must not keep newer replies visible.
-                for message_id in batch:
-                    try:
-                        await bot.delete_messages(chat_id=card.chat.id, message_ids=[message_id])
-                    except TelegramAPIError:
-                        incomplete = True
-            except TelegramAPIError:
-                incomplete = True
-        if incomplete:
-            await card.answer("Telegram не дал удалить часть сообщений этой заявки.", reply_markup=ReplyKeyboardRemove())
 
     @router.callback_query(EventStates.waiting_source_confirmation, F.data.startswith("source:edit:"))
     async def edit_source_event(callback: CallbackQuery, state: FSMContext) -> None:
@@ -543,8 +573,12 @@ async def _enrich_or_advance(
         message, services.database, state, pending, "🔎 Читаю страницу события…",
         reply_markup=ReplyKeyboardRemove(),
     )
+    unavailable = False
     try:
         events = await services.sources.fetch(pending.event_url)
+    except SourceSessionUnavailable as error:
+        events = error.alternatives
+        unavailable = True
     except SourcePageError as error:
         logger.info("Source enrichment unavailable for message id=%s: %s", pending.telegram_message_id, type(error).__name__)
         await _answer_for_pending(
@@ -556,15 +590,20 @@ async def _enrich_or_advance(
         )
         await _advance_or_generate(message, state, services)
         return
-    if len(events) > 1:
+    if unavailable or len(events) > 1:
+        text = "На странице несколько сеансов. Выбери нужный:"
+        if unavailable:
+            text = "Сеанс из ссылки не удалось подтвердить. Уточни ссылку на нужный сеанс."
+            if events:
+                text = "Сеанс из ссылки больше не найден. Уточни ссылку или явно выбери другой сеанс."
         await state.update_data(source_candidates=[event.model_dump(mode="json") for event in events])
         await state.set_state(EventStates.waiting_source_choice)
         await _answer_for_pending(
             message,
             services.database, state,
             pending,
-            "На странице несколько сеансов. Выбери нужный:",
-            reply_markup=source_choice_keyboard(events),
+            text,
+            reply_markup=source_choice_keyboard(events, unavailable=unavailable),
         )
         return
     pending = await services.enrichment.apply(pending, events[0])
@@ -778,6 +817,33 @@ def _message_id_batches(message_ids: list[int], *, size: int = 100) -> list[list
     if size < 1:
         raise ValueError("Batch size must be positive")
     return [message_ids[index:index + size] for index in range(0, len(message_ids), size)]
+
+
+async def _delete_cancelled_messages(
+    bot: Bot, chat_id: int, ids: list[int],
+) -> tuple[list[int], bool, int | None]:
+    offset = 0
+    batch_size = 100
+    undeletable = False
+    while offset < len(ids):
+        batch = ids[offset:offset + batch_size]
+        try:
+            await bot.delete_messages(chat_id=chat_id, message_ids=batch)
+        except TelegramBadRequest as error:
+            if len(batch) > 1:
+                batch_size = 1
+                continue
+            reason = error.message.lower()
+            if "message can't be deleted" in reason:
+                undeletable = True
+            elif "message to delete not found" not in reason:
+                return ids[offset:], undeletable, None
+        except TelegramRetryAfter as error:
+            return ids[offset:], undeletable, error.retry_after
+        except TelegramAPIError:
+            return ids[offset:], undeletable, None
+        offset += len(batch)
+    return [], undeletable, None
 
 
 async def _finalize_draft(

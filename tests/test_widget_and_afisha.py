@@ -3,12 +3,20 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.services.source_events import SourceEventClient, SourcePageError, parse_event_page
+from app.services.source_events import SourceEventClient, SourcePageError, SourceSessionUnavailable, parse_event_page
 
 
 AFISHA_URL = "https://www.afisha.ru/concert/test/"
 EVENT_ID = "0" * 24
 WIDGET_URL = f"https://ticketscloud.com/v1/widgets/common?token=test-widget&event={EVENT_ID}&lang=ru"
+
+
+def afisha_page(rows, items):
+    return (
+        '<script type="application/ld+json">' + json.dumps(items) + '</script>'
+        + "<script>(window.__nrp = window.__nrp || {})['root'] = "
+        + json.dumps({"model": {"Schedule": rows}}) + ";</script>"
+    )
 
 
 def test_afisha_uses_selected_session_and_local_clock():
@@ -20,16 +28,55 @@ def test_afisha_uses_selected_session_and_local_clock():
             {"DateTime": "2027-01-18T19:00:00+08:00", "Url": "/concert/test/?priorityDates=other"},
         ],
     }]
-    html = """<script type="application/ld+json">{"@graph":[
-        {"@type":"Organization","name":"Афиша"},
-        {"@type":"MusicEvent","name":"Тест","description":"Описание со страницы"}
-    ]}</script>"""
-    html += "<script>(window.__nrp = window.__nrp || {})['root'] = "
-    html += json.dumps({"model": {"Schedule": rows}}) + ";</script>"
+    html = afisha_page(rows, [
+        {"@type": "Organization", "name": "Афиша"},
+        {"@type": "MusicEvent", "name": "Тест", "description": "Описание со страницы",
+         "startDate": "2027-01-17T00:30:00", "location": {"name": "Клуб"}},
+    ])
     event, = parse_event_page(AFISHA_URL + selection, html)
     assert (event.provider, event.artist, event.date, event.time) == ("afisha", "Тест", "17 января", "00:30")
     assert (event.venue_name, event.venue_address, event.description) == ("Клуб", "Улица, 1", "Описание со страницы")
     assert len(parse_event_page(AFISHA_URL, html)) == 2
+
+
+@pytest.mark.parametrize("selector", ["stale", ""])
+@pytest.mark.parametrize("has_schedule", [False, True])
+def test_afisha_does_not_select_a_different_session_even_after_redirect(selector, has_schedule):
+    start = "2027-01-17T00:30:00"
+    items = [{"@type": "MusicEvent", "name": "Другое", "startDate": start, "location": {"name": "Клуб"}}]
+    rows = [{
+        "Name": "Другое", "Place": {"Name": "Клуб", "Address": "Улица, 1"},
+        "Sessions": [{"DateTime": start, "Url": "/concert/test/?priorityDates=available"}],
+    }] if has_schedule else []
+    with pytest.raises(SourceSessionUnavailable) as error:
+        parse_event_page(AFISHA_URL, afisha_page(rows, items), requested_url=AFISHA_URL + "?priorityDates=" + selector)
+    assert [event.date for event in error.value.alternatives] == (["17 января"] if has_schedule else [])
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_afisha_links_same_named_events_by_local_slot_and_venue(ambiguous):
+    start = "2027-01-17T00:30:00"
+    rows = [{
+        "Name": "Тест", "Place": {"Name": "Вторая площадка", "Address": "Город, Улица, 2"},
+        "Sessions": [{"DateTime": start, "Url": "/concert/test/"}],
+    }]
+    items = [
+        {"@type": "MusicEvent", "name": "Тест", "startDate": day, "location": {
+            "name": place, "address": {"streetAddress": address},
+        }, "performer": {"name": artist}, "description": f"Описание: {artist}", "typicalAgeRange": age}
+        for day, place, address, artist, age in [
+            ("2027-01-16T00:30:00", "Первая площадка", "Улица, 1", "Первый", "18+"),
+            ("2026-01-17T00:30:00", "Вторая площадка", "Улица, 2", "Прошлогодний", "18+"),
+            (start, "Первая площадка", "Улица, 1", "Соседний", "18+"),
+            (start, "Вторая площадка", "Улица, 2", "Второй", "12+"),
+        ]
+    ]
+    if ambiguous:
+        items.append({**items[-1], "performer": {"name": "Третий"}})
+    event, = parse_event_page(AFISHA_URL, afisha_page(rows, items))
+    fields = (event.artist, event.description, event.age_restriction)
+    assert fields == ((None, None, None) if ambiguous else ("Второй", "Описание: Второй", "12+"))
+    assert event.venue_address == ("Город, Улица, 2" if ambiguous else "Улица, 2")
 
 
 def test_afisha_structured_event_without_schedule_and_blocked_page():

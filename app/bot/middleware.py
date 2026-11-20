@@ -10,6 +10,7 @@ from aiogram import BaseMiddleware
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message, TelegramObject
 
+from app.bot.states import EventStates
 from app.db.database import Database
 from app.models import DEFAULT_CITY
 
@@ -60,6 +61,9 @@ class AllowedUserMiddleware(BaseMiddleware):
                 current = (await state.get_data()).get("prompt_message_id")
                 if current != message.message_id or raw_state is None:
                     await event.answer("Эта карточка уже обработана.", show_alert=True)
+                    return None
+                if raw_state == EventStates.cancelling.state and event.data != "source:cancel":
+                    await event.answer("Заявка отменена.", show_alert=True)
                     return None
             data.update(state=state, raw_state=raw_state)
             return await handler(event, data)

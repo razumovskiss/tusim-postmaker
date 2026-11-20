@@ -12,6 +12,8 @@ DESCRIPTION_STYLE = (
     "не выдавай этих артистов за участников."
 )
 
+MODEL_LINK_RE = re.compile(r"(?:https?://|(?<![\w.])(?://)?(?:www\.)?ticketscloud\.com/)\S+", re.IGNORECASE)
+
 
 RUSSIAN_MONTH_NUMBERS = {
     "января": 1, "февраля": 2, "марта": 3, "апреля": 4,
@@ -58,6 +60,10 @@ def build_prompt(request: AgentRequest, *, regenerate: bool) -> str:
     return DESCRIPTION_STYLE + "\n\n" + build_user_prompt(request, regenerate=regenerate)
 
 
+def _without_links(text: str | None) -> str:
+    return MODEL_LINK_RE.sub("", text or "").strip()
+
+
 def build_user_prompt(request: AgentRequest, *, regenerate: bool) -> str:
     event = request.event
     mode = "Создай другой вариант описания; не повторяй прошлый текст." if regenerate else "Подготовь описание события."
@@ -69,9 +75,9 @@ def build_user_prompt(request: AgentRequest, *, regenerate: bool) -> str:
         else "Данных достаточно: не открывай URL, не ищи в интернете и не используй внешние источники или инструменты."
     )
     examples = request.style_examples or ""
-    previous = request.previous_description or ""
-    # The exact widget URL belongs in the post, its token is not copy material.
-    caption = re.sub(r"https?://\S+", "", event.source_caption or "", flags=re.IGNORECASE).strip()
+    previous = _without_links(request.previous_description)
+    caption = _without_links(event.source_caption)
+    source_description = _without_links(event.source_description)
     return f"""Ты — редактор Telegram-канала ТУСИМ. Город события: {event.city}.
 
 {mode}
@@ -90,7 +96,7 @@ def build_user_prompt(request: AgentRequest, *, regenerate: bool) -> str:
 - адрес: {event.venue_address or "не указан"}
 - возрастное ограничение: {event.age_restriction or "не указано"}
 - исходная подпись: {caption or "нет"}
-- подтверждённое описание со страницы события: {event.source_description or "нет"}
+- подтверждённое описание со страницы события: {source_description or "нет"}
 
 Предыдущий вариант: {previous}
 
