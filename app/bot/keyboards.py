@@ -1,3 +1,5 @@
+from collections import Counter
+
 from aiogram.types import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup
 
 from app.services.source_events import SourceEvent
@@ -20,15 +22,22 @@ def draft_keyboard(draft_id: str, *, allow_regeneration: bool = True) -> InlineK
     )
 
 
-def delivery_retry_keyboard(draft_id: str) -> InlineKeyboardMarkup:
+def delivery_retry_keyboard(draft_id: str, *, generation: bool = False) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Повторить отправку", callback_data=f"deliver:{draft_id}")],
+        [InlineKeyboardButton(text="Повторить генерацию" if generation else "Повторить отправку",
+                              callback_data=f"deliver:{draft_id}")],
     ])
 
 
 def verification_retry_keyboard(draft_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Завершить проверку", callback_data=f"verify_retry:{draft_id}")],
+    ])
+
+
+def draft_delete_retry_keyboard(draft_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Завершить удаление", callback_data=f"delete:{draft_id}")],
     ])
 
 
@@ -43,15 +52,28 @@ def venue_save_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def source_choice_keyboard(events: list[SourceEvent], *, unavailable: bool = False) -> InlineKeyboardMarkup:
-    rows = []
-    for index, event in enumerate(events):
-        label = " · ".join(value for value in (event.date, event.time, event.venue_name) if value)
-        rows.append([InlineKeyboardButton(text=label[:60] or f"Вариант {index + 1}", callback_data=f"source:pick:{index}")])
+def source_choice(events: list[SourceEvent], *, unavailable: bool = False) -> tuple[InlineKeyboardMarkup, str]:
+    labels = [
+        " · ".join(value for value in (event.date, event.time, event.venue_name) if value)[:60]
+        for event in events
+    ]
+    counts = Counter(labels)
+    rows, details = [], []
+    for index, (event, label) in enumerate(zip(events, labels)):
+        if counts[label] > 1:
+            label = f"{index + 1}. {label[:53]}" if label else f"Вариант {index + 1}"
+            parts = [event.artist or event.title, event.venue_address, str(event.date_year) if event.date_year else None]
+            info = " · ".join(part for part in parts if part)
+            details.append(f"{index + 1}. {info[:220] or 'Страница не указала дополнительных данных'}")
+        rows.append([InlineKeyboardButton(text=label or f"Вариант {index + 1}", callback_data=f"source:pick:{index}")])
     if unavailable:
         rows.append([InlineKeyboardButton(text="🔗 Уточнить ссылку", callback_data="source:change_url")])
         rows.append([InlineKeyboardButton(text="❌ Отмена", callback_data="source:cancel")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return InlineKeyboardMarkup(inline_keyboard=rows), "\n".join(details)
+
+
+def source_choice_keyboard(events: list[SourceEvent], *, unavailable: bool = False) -> InlineKeyboardMarkup:
+    return source_choice(events, unavailable=unavailable)[0]
 
 
 def cancellation_retry_keyboard() -> InlineKeyboardMarkup:
@@ -76,7 +98,10 @@ def source_confirmation_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="✏️ Артист", callback_data="source:edit:artist"),
                 InlineKeyboardButton(text="📅 Дата/время", callback_data="source:edit:date"),
             ],
-            [InlineKeyboardButton(text="📍 Место/адрес", callback_data="source:edit:venue")],
+            [
+                InlineKeyboardButton(text="📍 Место", callback_data="source:edit:venue"),
+                InlineKeyboardButton(text="Адрес", callback_data="source:edit:address"),
+            ],
             [InlineKeyboardButton(text="❌ Отмена", callback_data="source:cancel")],
         ]
     )

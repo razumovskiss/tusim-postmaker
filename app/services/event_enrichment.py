@@ -131,5 +131,6 @@ def source_confirmation_text(pending: PendingEvent) -> str:
         f"Время: {time_display}\n"
         f"Место: {pending.venue_name or pending.unknown_venue_name or '—'}\n"
         f"Адрес: {pending.venue_address or '—'}\n\n"
-        "Проверь перед генерацией."
+        + (f"{pending.source_notice}\n\n" if pending.source_notice else "")
+        + "Проверь перед генерацией."
     )

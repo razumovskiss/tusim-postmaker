@@ -10,6 +10,11 @@ from app.models import PendingEvent
 
 
 DESCRIPTION_WORD_RE = re.compile(r"[^\W_]+(?:[-‑'’][^\W_]+)*")
+DESCRIPTION_URL_RE = re.compile(
+    r"https?://|www\.|\b[\w-]+\.(?:рф|com|org|net|info|events|[a-z]{2})(?=[/\s.,;!?)]|$)",
+    re.IGNORECASE,
+)
+RUSSIAN_WORD_RE = re.compile(r"[а-яё]", re.IGNORECASE)
 
 
 class AgentRequest(BaseModel):
@@ -36,6 +41,11 @@ class AgentResult(BaseModel):
     @field_validator("description")
     @classmethod
     def check_word_count(cls, value: str) -> str:
-        if not 30 <= len(DESCRIPTION_WORD_RE.findall(value)) <= 60:
+        words = DESCRIPTION_WORD_RE.findall(value)
+        if not 30 <= len(words) <= 60:
             raise ValueError("Description must contain 30–60 words")
+        if DESCRIPTION_URL_RE.search(value):
+            raise ValueError("Description must not contain URLs")
+        if sum(bool(RUSSIAN_WORD_RE.search(word)) for word in words) * 2 <= len(words):
+            raise ValueError("Description must contain Russian prose")
         return value

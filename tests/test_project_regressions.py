@@ -1,0 +1,140 @@
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from aiogram.types import MessageEntity
+from pydantic import SecretStr, ValidationError
+
+from app import main
+from app.agent.prompts import description_repeats_schedule
+from app.agent.schemas import AgentResult
+from app.bot.keyboards import source_choice
+from app.models import DraftStatus, PendingEvent
+from app.services.entities import utf16_length
+from app.services.event_address import is_complete_address, parse_address
+from app.services.event_parser import caption_links, choose_event_url
+from app.services.post_builder import _description_with_exclamation
+from app.services.source_events import SourceEvent, parse_event_page
+from app.services.template_service import TemplateCaptureError, TemplateService
+
+
+@pytest.mark.parametrize("title", [
+    "Группа, 21 ноября, 18:00 (открытие дверей), Клуб",
+    "Группа, 21 ноября, 18:00 — открытие дверей, Клуб",
+    "Группа, 21 и 22 ноября в 19:00, Клуб",
+    "Группа, 21, 22, 23 ноября в 19:00, Клуб",
+])
+def test_qtickets_title_does_not_guess_the_showtime(title):
+    event, = parse_event_page("https://qtickets.ru/event/test", f'<meta property="og:title" content="{title}">')
+    assert event.venue_name == "Клуб" and event.artist == "Группа"
+    assert event.time is None and event.time_needs_confirmation
+    if " и " in title or " 23 " in title:
+        assert event.date is None
+
+
+@pytest.mark.parametrize("address", ["Ангарск, Ленина 7", "Ленина 7, Ангарск"])
+def test_compact_street_and_building_exposes_city_for_confirmation(address):
+    parts = parse_address(address)
+    assert parts.possible_city == "Ангарск" and parts.street == "Ленина 7"
+
+
+def test_an_explicit_landmark_can_identify_a_venue_without_house_number():
+    assert is_complete_address(parse_address("Ориентир: главный вход в городской парк"))
+    assert not is_complete_address(parse_address("Ориентир: не знаю"))
+
+
+@pytest.mark.parametrize("ticket", ["https://qtickets.ru/event/123", "https://example.org/event"])
+def test_navigation_url_cannot_displace_a_supplied_ticket(ticket):
+    navigation = "https://afisha.yandex.ru/irkutsk"
+    assert choose_event_url(caption_links(navigation)) is None
+    assert choose_event_url(caption_links(f"{navigation}\n{ticket}")) == ticket
+
+
+def test_template_selects_structural_ticket_line_and_clips_splittable_footer_entities():
+    before_footer = "КОНЦЕРТ!\n\nПервые билеты здесь появились заранее.\n\nБилеты здесь\n\n"
+    footer = "🎸 Нижний блок"
+    sample = before_footer + footer
+    bold_offset = utf16_length(sample[:sample.index("Билеты здесь")])
+    length = utf16_length(sample) - bold_offset
+    template = TemplateService.parse(sample, [MessageEntity(type="bold", offset=bold_offset, length=length)])
+    assert template.footer.text == footer
+    bold, = template.footer.entities
+    assert (bold.type, bold.offset, bold.length) == ("bold", 0, utf16_length(footer))
+    with pytest.raises(TemplateCaptureError):
+        TemplateService.parse(
+            sample, [MessageEntity(type="text_link", offset=bold_offset, length=length, url="https://example.org/old")],
+        )
+    with pytest.raises(TemplateCaptureError):
+        TemplateService.parse("КОНЦЕРТ!\n\nБилеты здесь\n\nБилеты здесь\n\nФутер", [])
+
+
+def test_source_choices_explain_collisions_by_address_and_artist():
+    events = [SourceEvent(
+        provider="qtickets", source_url="https://qtickets.ru/event/test", date="21 ноября",
+        time="19:00", venue_name="Клуб", artist=name, venue_address=address,
+    ) for name, address in [("Группа А", "Первая, 1"), ("Группа Б", "Вторая, 2")]]
+    keyboard, details = source_choice(events)
+    assert [row[0].text for row in keyboard.inline_keyboard] == [
+        "1. 21 ноября · 19:00 · Клуб", "2. 21 ноября · 19:00 · Клуб",
+    ]
+    assert details == "1. Группа А · Первая, 1\n2. Группа Б · Вторая, 2"
+
+
+@pytest.mark.parametrize(("description", "date", "time"), [
+    ("Встречаемся 21/11 на концерте", "21 ноября", None),
+    ("Встречаемся в полдень", None, "12:00"),
+    ("Начинаем в полночь", None, "00:00"),
+])
+def test_equivalent_schedule_is_rejected_in_description(description, date, time):
+    assert description_repeats_schedule(description, date, time)
+
+
+def test_model_contract_rejects_english_prose_and_links(valid_description):
+    english = "The musicians will play a lively set with familiar songs and new arrangements. " * 3
+    for description in (english, valid_description + " https://example.org/tickets"):
+        with pytest.raises(ValidationError):
+            AgentResult(artist=None, description=description, age_restriction=None, extra_info=None, warnings=[])
+
+
+def test_description_indents_each_nonempty_line_once():
+    assert _description_with_exclamation("Первая строка\n\t  Вторая строка") == " Первая строка\n Вторая строка!"
+
+
+@pytest.mark.asyncio
+async def test_legacy_finalizing_and_messages_are_migrated(database):
+    pending = PendingEvent(
+        telegram_user_id=42, telegram_message_id=10, artist="Артист", date="21 ноября",
+        venue_name="Клуб", venue_address="Улица, 1", event_url="https://example.org/event",
+        photo_file_id="file", local_image_path="poster.jpg",
+    )
+    draft = await database.create_draft(pending, description="Текст", age_restriction=None, extra_info=None, warnings=[])
+    await database.connection.executescript("""
+        CREATE TABLE draft_messages (draft_id TEXT NOT NULL, message_id INTEGER NOT NULL,
+            PRIMARY KEY (draft_id, message_id));
+        ALTER TABLE drafts ADD COLUMN preview_message_id INTEGER;
+        ALTER TABLE drafts ADD COLUMN final_message_id INTEGER;
+    """)
+    await database.connection.executemany("INSERT INTO draft_messages VALUES (?,?)", [(draft.id, 20), (draft.id, 21)])
+    await database.connection.execute(
+        "UPDATE drafts SET status='FINALIZING', preview_message_id=21, final_message_id=21 WHERE id=?", (draft.id,),
+    )
+    await database.connection.commit()
+    await database.initialize()
+    await database.initialize()
+    migrated = await database.get_draft(draft.id)
+    assert migrated.status == DraftStatus.READY and migrated.verified_message_id == 21
+    assert migrated.workflow_message_ids == [10, 20, 21]
+    assert await database.pending_verifications(42) == [(draft.id, draft.artist)]
+
+
+@pytest.mark.asyncio
+async def test_invalid_startup_token_does_not_open_sqlite(monkeypatch, tmp_path):
+    fake_database = SimpleNamespace(connect=AsyncMock())
+    settings = SimpleNamespace(telegram_bot_token=SecretStr("invalid-token"), database_path=tmp_path / "drafts.db")
+    monkeypatch.setattr(main, "Settings", lambda: settings)
+    monkeypatch.setattr(main, "configure_logging", lambda _: None)
+    monkeypatch.setattr(main, "Database", lambda _: fake_database)
+    with pytest.raises(SystemExit) as error:
+        await main.run()
+    assert error.value.code == 2
+    fake_database.connect.assert_not_awaited()

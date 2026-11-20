@@ -55,6 +55,10 @@ def _ordinal_words(day: int) -> str:
 
 
 def _word_clock_matches(text: str, hour: int, minute: int) -> bool:
+    if minute == 0:
+        named_clock = {0: r"полноч(?:ь|и)", 12: r"полден(?:ь|я)|полудн(?:я|ю)"}.get(hour)
+        if named_clock and re.search(rf"\b(?:{named_clock})\b", text):
+            return True
     hours = rf"(?:0?{hour}|{_number_words(hour)})"
     clock = hour % 12 or 12
     short_hours = rf"(?:0?{clock}|{_number_words(clock)})"
@@ -132,6 +136,8 @@ def description_repeats_schedule(description: str, date: str | None, time: str |
         month_name = next(name for name, number in RUSSIAN_MONTH_NUMBERS.items() if number == month)
         variants.update({f"{day} {month_name}", f"{day:02d}.{month:02d}", f"{day}.{month}"})
     if day is not None and month is not None:
+        if re.search(rf"(?<!\d)0?{day}\s*[./-]\s*0?{month}(?!\d)", text):
+            return True
         month_name = next(name for name, number in RUSSIAN_MONTH_NUMBERS.items() if number == month)
         ordinal = _ordinal_words(day)
         nominative = ordinal[:-3] + ("ое" if ordinal.endswith("ого") else "е")

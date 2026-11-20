@@ -9,11 +9,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 class DraftStatus(str, Enum):
     CREATING = "CREATING"
+    PENDING_GENERATION = "PENDING_GENERATION"
     PENDING_DELIVERY = "PENDING_DELIVERY"
     READY = "READY"
     EDITING = "EDITING"
     ERROR = "ERROR"
     VERIFIED = "VERIFIED"
+    DELETING = "DELETING"
 
 
 class Venue(BaseModel):
@@ -27,6 +29,7 @@ class ParsedCaption(BaseModel):
     raw_caption: str
     artist: str | None = None
     date: str | None = None
+    invalid_date: bool = False
     time: str = "19:00"
     time_explicit: bool = False
     event_url: str | None = None
@@ -48,6 +51,8 @@ class PendingEvent(BaseModel):
     source_caption: str = ""
     artist: str | None = None
     date: str | None = None
+    invalid_date: bool = False
+    source_notice: str | None = None
     time: str = "19:00"
     venue_key: str | None = None
     venue_name: str | None = None
@@ -104,6 +109,7 @@ class EventDraft(BaseModel):
     local_image_path: str
     status: DraftStatus = DraftStatus.CREATING
     pending_preview: PreparedPreview | None = None
+    generation_request: PendingEvent | None = None
     template: TemplateData | None = None
     verified_message_id: int | None = None
     verification_caption_text: str | None = None
@@ -136,6 +142,8 @@ class PreparedPreview(BaseModel):
     text: str
     entities: list[StoredEntity]
     message_id: int | None = None
+    manual: bool = False
+    allow_regeneration: bool = True
 
 
 class RichFragment(BaseModel):

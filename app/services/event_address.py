@@ -16,6 +16,7 @@ _ADMIN_AREA = re.compile(
 )
 _VENUE_COMPONENT = re.compile(r"\b(?:дк|клуб|театр|дворец|сцена|зал|этаж\w*|офис\w*|корпус\w*|подъезд\w*)\b", re.IGNORECASE)
 _HOUSE_NUMBER = re.compile(r"(?:(?:д\.?|дом)\s*)?\d+[а-я]?(?:\s*[/\-]\s*\d+[а-я]?)?", re.IGNORECASE)
+_HOUSE_AT_END = re.compile(rf"(?:^|\s){_HOUSE_NUMBER.pattern}$", re.IGNORECASE)
 _COUNTRY_OR_POSTCODE = re.compile(r"(?:россия|рф|российская федерация|\d{6})", re.IGNORECASE)
 
 
@@ -65,6 +66,10 @@ def parse_address(address: str, *, locality: str | None = None, venue_name: str 
         _STREET_MARKER.search(remaining[1]) or (len(remaining) >= 3 and _HOUSE_NUMBER.fullmatch(remaining[-1]))
     ):
         possible_city = remaining.pop(0)
+    elif len(remaining) >= 2 and looks_like_city(remaining[-1]) and _HOUSE_AT_END.search(remaining[-2]):
+        possible_city = remaining.pop()
+    elif len(remaining) >= 2 and looks_like_city(remaining[0]) and _HOUSE_AT_END.search(remaining[1]):
+        possible_city = remaining.pop(0)
     elif len(remaining) == 1 and len(raw_parts) > len(parts) and looks_like_city(remaining[0]):
         possible_city = remaining.pop()
 
@@ -76,6 +81,17 @@ def parse_address(address: str, *, locality: str | None = None, venue_name: str 
     ):
         street = ", ".join(remaining)
     return AddressParts(tuple(cities.values()), possible_city, street)
+
+
+def is_complete_address(parts: AddressParts) -> bool:
+    if not parts.street:
+        return False
+    if any(_HOUSE_AT_END.search(part.strip()) for part in parts.street.split(",")):
+        return True
+    if parts.street.casefold().startswith("ориентир:"):
+        words = re.findall(r"[^\W\d_]+", parts.street.partition(":")[2].casefold())
+        return len(words) >= 2 and "не знаю" not in " ".join(words)
+    return False
 
 
 def same_venue_address(first: str, second: str, city: str) -> bool:

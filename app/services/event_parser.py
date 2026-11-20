@@ -6,7 +6,7 @@ from aiogram.types import MessageEntity
 
 from app.models import ParsedCaption
 from app.services.entities import utf16_offset_to_python_index
-from app.services.source_events import is_supported_source_url
+from app.services.source_events import is_calendar_date, is_event_source_url, is_supported_source_url
 from app.services.venue_service import VenueService
 
 
@@ -60,7 +60,9 @@ def caption_links(
 
 def choose_event_url(links: list[tuple[str, tuple[int, int] | None]]) -> str | None:
     urls = list(dict.fromkeys(url for url, _ in links))
-    candidates = [url for url in urls if is_supported_source_url(url)] or urls
+    candidates = [url for url in urls if is_event_source_url(url)] or [
+        url for url in urls if not is_supported_source_url(url)
+    ]
     return candidates[0] if len(candidates) == 1 else None
 
 
@@ -88,6 +90,8 @@ class EventParser:
         spans.extend(empty_link_lines)
         caption_text = self._remove_spans(caption_text, empty_link_lines)
         date_match = DATE_RE.search(caption_text)
+        date = date_match.group(0).strip() if date_match else None
+        invalid_date = date is not None and not is_calendar_date(date)
         time_match = TIME_RE.search(caption_text)
         for match in (date_match, time_match):
             if match:
@@ -117,7 +121,8 @@ class EventParser:
         return ParsedCaption(
             raw_caption=raw.strip(),
             artist=artist,
-            date=date_match.group(0).strip() if date_match else None,
+            date=date if not invalid_date else None,
+            invalid_date=invalid_date,
             time=time_match.group(0) if time_match else self._default_time,
             time_explicit=time_match is not None,
             event_url=choose_event_url(links),

@@ -38,6 +38,15 @@ QTICKETS_DOORS = (
     r"сбор(?:\s+гостей)?|вход(?:\s+(?:открывается|откроется))?)"
 )
 QTICKETS_DOORS_BEFORE_TIME = re.compile(rf"\b{QTICKETS_DOORS}\s*[:—–-]?\s*(?:(?:в|с)\s+)?$", re.IGNORECASE)
+QTICKETS_DOORS_SUFFIX = (
+    rf"(?:[ \t]*\([ \t]*{QTICKETS_DOORS}[ \t]*\)|"
+    rf"(?:[ \t]*[—–,:-][ \t]*|[ \t]+){QTICKETS_DOORS}(?=[ \t]*(?:$|[,;)])))"
+)
+QTICKETS_DOORS_AFTER_TIME = re.compile(rf"^{QTICKETS_DOORS_SUFFIX}", re.IGNORECASE)
+QTICKETS_JOINT_DATES = re.compile(
+    rf"(?<!\d)(?:(?:0?[1-9]|[12]\d|3[01])\s*(?:[,–—-]|\b(?:и|или)\b)\s*)+{RUSSIAN_DATE_RE.pattern}",
+    re.IGNORECASE,
+)
 QTICKETS_TITLE_CLOCK = re.compile(
     rf"(?:\b(?:{QTICKETS_DOORS}|начало(?:\s+концерта)?|старт)\s*[:—–-]?\s*)?"
     rf"(?:\b(?:в|с)\s+)?{TIME_RE.pattern}", re.IGNORECASE,
@@ -76,6 +85,7 @@ class SourceEvent(BaseModel):
     date_year: int | None = None
     time: str | None = None
     time_needs_confirmation: bool = False
+    event_status: str | None = None
     session_key: tuple[str, ...] | None = None
     venue_city: str | None = None
     venue_city_candidate: str | None = None
@@ -89,7 +99,7 @@ class SourceEvent(BaseModel):
 
     def useful_fields(self) -> list[str]:
         names = ("artist", "date", "time", "time_needs_confirmation", "venue_name", "venue_city", "venue_city_candidate",
-                 "venue_city_conflicts",
+                 "venue_city_conflicts", "event_status",
                  "venue_address", "description", "age_restriction")
         return [name for name in names if getattr(self, name)]
 
@@ -146,6 +156,23 @@ def is_supported_source_url(url: str) -> bool:
     except UnsupportedSourceError:
         return False
     return True
+
+
+def is_event_source_url(url: str) -> bool:
+    try:
+        host = _validate_source_url(url)
+    except UnsupportedSourceError:
+        return False
+    path = [part for part in urlparse(url).path.split("/") if part]
+    if host == "ticketscloud.com":
+        params = parse_qs(urlparse(url).query)
+        return bool((params.get("event") or params.get("e")) and params.get("token"))
+    if host == "afisha.yandex.ru" or host in AFISHA_HOSTS:
+        return len(path) >= 2 and (path[0] in {"event", "concert", "music", "performance", "show", "festival"}
+                                  or len(path) >= 3 and path[1] in {"concert", "music", "performance", "show", "festival", "event"})
+    if not path or path[0] in {"profile", "login", "help"}:
+        return False
+    return path[0] != "events" or len(path) >= 2
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -377,12 +404,25 @@ def _json_ld_event(item: dict[str, Any], provider: str, url: str) -> SourceEvent
         date_year=year,
         time=start_time,
         time_needs_confirmation=needs_time,
+        event_status=_event_status(item.get("eventStatus")),
         venue_name=venue_name,
         description=description,
         age_restriction=_string(item.get("typicalAgeRange")) or _find_age(description),
         image_url=_image_url(item.get("image")),
         **_address_fields(address, venue_name),
     )
+
+
+def _event_status(value: Any) -> str | None:
+    values = value if isinstance(value, list) else [value]
+    statuses = {
+        item.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1].casefold()
+        for item in values if isinstance(item, str)
+    }
+    for status in ("eventcancelled", "eventpostponed", "eventrescheduled"):
+        if status in statuses:
+            return status
+    return None
 
 
 def _json_ld_objects(payload: Any) -> list[dict[str, Any]]:
@@ -464,6 +504,7 @@ def _afisha_sessions(
                 venue_city_candidate=None if len(cities) == 1 and city_key(cities[0]) == city_key(candidate) else candidate,
                 venue_city_conflicts=tuple(cities) if len(cities) > 1 else (),
                 date=date, date_year=year, time=time, venue_name=venue,
+                event_status=details.event_status if details else None,
                 venue_address=(details.venue_address if details and details.venue_address else address_fields["venue_address"]),
                 description=details.description if details else None,
                 age_restriction=details.age_restriction if details else None,
@@ -512,7 +553,14 @@ def _qtickets_from_meta(meta: dict[str, str], url: str) -> SourceEvent | None:
     if not title:
         return None
     description = _plain_text(meta.get("og:description") or meta.get("description"))
-    match = RUSSIAN_DATE_RE.search(title)
+    dates = list(RUSSIAN_DATE_RE.finditer(title))
+    joint_dates = QTICKETS_JOINT_DATES.search(title)
+    ambiguous_date = (
+        bool(joint_dates)
+        or any(not is_calendar_date(item["date"]) for item in dates)
+        or any(not same_event_date(dates[0]["date"], item["date"]) for item in dates[1:])
+    )
+    match = joint_dates or (dates[0] if dates else None)
     artist: str | None = None
     venue: str | None = None
     date: str | None = None
@@ -520,9 +568,12 @@ def _qtickets_from_meta(meta: dict[str, str], url: str) -> SourceEvent | None:
     if match:
         if year_match := re.search(r"\b\d{4}$", match.group("date")):
             year = int(year_match[0])
-        date = re.sub(r"\s+\d{4}\b", "", match.group("date")).strip()
-        before = QTICKETS_TITLE_CLOCK.sub("", title[:match.start()]).strip(" ,.-—–:;")
-        after = QTICKETS_TITLE_CLOCK.sub("", title[match.end():]).strip(" ,./-—–:;")
+        if not ambiguous_date:
+            date = re.sub(r"\s+\d{4}\b", "", match.group("date")).strip()
+        else:
+            year = None
+        before = _remove_title_clocks(title[:match.start()]).strip(" ,.-—–:;")
+        after = _remove_title_clocks(title[dates[-1].end():]).strip(" ,./-—–:;")
         after = re.sub(r"\s+(?:и|или)$", "", after, flags=re.IGNORECASE)
         before = re.sub(r"^Билеты\s+на\s+", "", before, flags=re.IGNORECASE)
         before = re.sub(
@@ -537,6 +588,7 @@ def _qtickets_from_meta(meta: dict[str, str], url: str) -> SourceEvent | None:
     showtimes = {
         clock[0].zfill(5) for clock in clocks
         if not QTICKETS_DOORS_BEFORE_TIME.search(title[:clock.start()])
+        and not QTICKETS_DOORS_AFTER_TIME.match(title[clock.end():])
     }
     image = meta.get("og:image")
     return SourceEvent(
@@ -546,12 +598,18 @@ def _qtickets_from_meta(meta: dict[str, str], url: str) -> SourceEvent | None:
         artist=artist,
         date=date,
         date_year=year,
-        time=next(iter(showtimes)) if len(showtimes) == 1 else None,
-        time_needs_confirmation=bool(clocks) and len(showtimes) != 1,
+        time=next(iter(showtimes)) if not ambiguous_date and len(showtimes) == 1 else None,
+        time_needs_confirmation=ambiguous_date or (bool(clocks) and len(showtimes) != 1),
         venue_name=venue,
         description=description,
         age_restriction=_find_age(f"{title} {description or ''}"),
         image_url=image,
+    )
+
+
+def _remove_title_clocks(text: str) -> str:
+    return re.sub(
+        rf"{QTICKETS_TITLE_CLOCK.pattern}(?:{QTICKETS_DOORS_SUFFIX})?", "", text, flags=re.IGNORECASE,
     )
 
 
@@ -604,6 +662,18 @@ def same_event_date(
     return left[:2] == right[:2] and (not first_year or not second_year or first_year == second_year)
 
 
+def is_calendar_date(text: str) -> bool:
+    parts = _calendar_parts(text)
+    if parts is None:
+        return False
+    day, month, year = parts
+    try:
+        datetime(year if year is not None else 2000, month, day)
+    except ValueError:
+        return False
+    return True
+
+
 def _format_start(
     value: Any, *, utc_zone: str | None = None, require_local_time: bool = False,
 ) -> tuple[str | None, str | None, int | None]:
@@ -635,7 +705,7 @@ def _yandex_events(parser: _PageParser, html: str, url: str) -> list[SourceEvent
         slot, scoped = _yandex_linked_slot(item, matching_slots)
         identity = (
             event.title, event.venue_name, event.venue_address, event.venue_city,
-            event.venue_city_candidate, event.venue_city_conflicts,
+            event.venue_city_candidate, event.venue_city_conflicts, event.event_status,
         )
         versions = by_event.setdefault(identity, {})
         key = (slot, scoped if slot is None else False)
@@ -797,7 +867,7 @@ def _deduplicate(events: list[SourceEvent]) -> list[SourceEvent]:
     for event in events:
         key = (event.title, event.date, event.date_year, event.time, event.venue_name, event.venue_address,
                event.venue_city, event.venue_city_candidate, event.venue_city_conflicts,
-               event.session_key, event.time_needs_confirmation)
+               event.session_key, event.time_needs_confirmation, event.event_status)
         if key not in seen:
             seen.add(key)
             result.append(event)

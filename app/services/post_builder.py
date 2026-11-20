@@ -21,7 +21,7 @@ def _info_prefix(label: str) -> RichFragment:
 def _description_with_exclamation(description: str) -> str:
     text = description.strip()
     text = re.sub(r"[.!?…]+$", "", text).rstrip() + "!"
-    return "\n".join(f" {line}" if line else line for line in text.splitlines())
+    return "\n".join(f" {line.lstrip()}" if line.strip() else "" for line in text.splitlines())
 
 
 def _header_suffix(draft: EventDraft, template: TemplateData) -> str:

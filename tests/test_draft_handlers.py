@@ -12,8 +12,12 @@ from aiogram.methods import (
     AnswerCallbackQuery, DeleteMessages, EditMessageCaption, EditMessageReplyMarkup, EditMessageText, SendMessage, SendPhoto,
 )
 from aiogram.types import FSInputFile, ForceReply, Message, Update
+from aiohttp import ClientResponseError, RequestInfo
+from multidict import CIMultiDict, CIMultiDictProxy
+from yarl import URL
 
 from app.agent.schemas import AgentResult
+from app.agent.client import AgentResponseError
 from app.bot.handlers import DELIVERY_RETRY_TEXT, build_router
 from app.models import DraftStatus, ParsedCaption, PendingEvent, RichFragment, StoredEntity, TemplateData, Venue
 from app.services.entities import utf16_length
@@ -1229,9 +1233,10 @@ async def test_freeform_caption_disables_regeneration_even_from_old_preview(chat
     await chat.send(22, text=caption, reply_to_message={
         **chat.message_fields, "message_id": chat.outgoing[-1][0],
     })
-    _, preview = chat.outgoing[-2]
+    preview_id, preview = chat.outgoing[-2]
     _, notice = chat.outgoing[-1]
-    actions = [button.callback_data for row in preview.reply_markup.inline_keyboard for button in row]
+    assert preview.reply_markup is None
+    actions = [button.callback_data for row in chat.preview_keyboard(preview_id).inline_keyboard for button in row]
     assert f"regen:{draft.id}" not in actions
     assert "не удалось надёжно выделить описание" in notice.text
 
@@ -1241,6 +1246,209 @@ async def test_freeform_caption_disables_regeneration_even_from_old_preview(chat
     chat.agent.regenerate_description.assert_not_awaited()
     assert not any(isinstance(method, EditMessageCaption) for method in chat.requests)
     assert (await database.get_draft(draft.id)).caption_text == caption
+
+
+@pytest.mark.asyncio
+async def test_generation_failure_keeps_facts_across_database_reopen_and_clears_routes(chat, database):
+    result = chat.agent.generate_event_post.return_value
+    chat.agent.generate_event_post.side_effect = [AgentResponseError("temporary"), result]
+    await chat.send_poster()
+    await chat.click(chat.outgoing[-1][0], "source:edit:date")
+    await chat.reply(11, "24 ноября 20:45")
+    card_id = chat.outgoing[-1][0]
+    await chat.click(card_id, "source:confirm")
+    (draft_id, _), = await database.pending_deliveries(42)
+    draft = await database.get_draft(draft_id)
+    assert draft.status == DraftStatus.PENDING_GENERATION
+    assert (draft.generation_request.date, draft.generation_request.time) == ("24 ноября", "20:45")
+    assert await database.request_for_prompt(42, card_id) is None
+    await database.close()
+    await database.connect()
+    await database.initialize()
+    await chat.send(12, text="/retry_preview")
+    notice_id, notice = chat.outgoing[-1]
+    await chat.click(notice_id, notice.reply_markup.inline_keyboard[0][0].callback_data)
+    assert "Время: 20:45" in chat.outgoing[-1][1].caption
+    assert (await database.get_draft(draft_id)).generation_request is None
+
+
+@pytest.mark.asyncio
+async def test_long_caption_opens_actionable_manual_reply(chat):
+    chat.services.builder = PostBuilder(caption_limit=126)
+    chat.agent.regenerate_description.return_value = chat.agent.generate_event_post.return_value
+    await chat.send_poster()
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
+    _, prompt = chat.outgoing[-1]
+    assert "Пост слишком длинный" in prompt.text and isinstance(prompt.reply_markup, ForceReply)
+    await chat.reply(11, "Артист в Иркутске\n\nКороткое описание.\n\nБилеты здесь")
+    assert any(isinstance(method, SendPhoto) for _, method in chat.outgoing)
+
+
+@pytest.mark.asyncio
+async def test_manual_photo_has_no_actions_until_recorded_and_can_be_retried(chat, database):
+    draft = await chat.create_draft([10, 20])
+    await chat.click(20, f"edit:{draft.id}")
+    attempts = []
+
+    async def lose_first_reply(method):
+        if isinstance(method, SendPhoto):
+            attempts.append(method)
+            if len(attempts) == 1:
+                raise TelegramNetworkError(method, "Telegram accepted the photo but the response was lost")
+
+    chat.before_request.side_effect = lose_first_reply
+    caption = "Артист в Иркутске\n\nКороткое описание.\n\nБилеты здесь"
+    await chat.reply(11, caption)
+    saved = await database.get_draft(draft.id)
+    assert saved.status == DraftStatus.PENDING_DELIVERY and saved.pending_preview.text == caption
+    assert saved.pending_preview.message_id is None
+    notice_id = chat.outgoing[-1][0]
+    await chat.click(notice_id, f"deliver:{draft.id}")
+    assert len(attempts) == 2 and all(method.reply_markup is None for method in attempts)
+    assert attempts[0].caption_entities == attempts[1].caption_entities
+    assert (await database.get_draft(draft.id)).caption_text == caption
+
+
+@pytest.mark.asyncio
+async def test_verification_uses_saved_caption_when_simultaneous_callback_carries_old_text(chat, database):
+    draft = await chat.create_draft([10, 20])
+    model_started, release_model = asyncio.Event(), asyncio.Event()
+    result = chat.agent.regenerate_description.return_value
+
+    async def wait_for_model(request):
+        model_started.set()
+        await release_model.wait()
+        return result
+
+    chat.agent.regenerate_description.side_effect = wait_for_model
+    regen = asyncio.create_task(chat.click(20, f"regen:{draft.id}"))
+    await asyncio.wait_for(model_started.wait(), 2)
+    verify = asyncio.create_task(chat.click(20, f"verify:{draft.id}", caption="Устаревшая подпись"))
+    await asyncio.sleep(0)
+    release_model.set()
+    await asyncio.gather(regen, verify)
+    updated, = [method for method in chat.requests if isinstance(method, EditMessageCaption)]
+    stored = await database.get_draft(draft.id)
+    assert stored.status == DraftStatus.VERIFIED and stored.caption_text == updated.caption
+
+
+@pytest.mark.asyncio
+async def test_retry_preview_notice_is_tracked_before_concurrent_delivery_and_verification(chat):
+    async def reject_first_delivery(method):
+        if isinstance(method, SendPhoto):
+            raise TelegramNetworkError(method, "offline")
+
+    chat.before_request.side_effect = reject_first_delivery
+    await chat.send_poster()
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
+    (draft_id, _), = await chat.database.pending_deliveries(42)
+    initial_notice_id = chat.outgoing[-1][0]
+    sending_notice, finish_notice = asyncio.Event(), asyncio.Event()
+
+    async def pause_notice(method):
+        if isinstance(method, SendMessage) and method.text.startswith("Готовое превью"):
+            sending_notice.set()
+            await finish_notice.wait()
+
+    chat.before_request.side_effect = pause_notice
+    listing = asyncio.create_task(chat.send(11, text="/retry_preview"))
+    await asyncio.wait_for(sending_notice.wait(), 2)
+    delivering = asyncio.create_task(chat.click(initial_notice_id, f"deliver:{draft_id}"))
+    await asyncio.sleep(0)
+    assert not delivering.done()
+    finish_notice.set()
+    await asyncio.gather(listing, delivering)
+    new_notice_id, _ = chat.outgoing[-2]
+    preview_id, preview = chat.outgoing[-1]
+    assert isinstance(preview, SendPhoto)
+    await chat.click(preview_id, f"verify:{draft_id}", caption=preview.caption)
+    assert any(isinstance(method, DeleteMessages) and new_notice_id in method.message_ids for method in chat.requests)
+
+
+@pytest.mark.asyncio
+async def test_draft_deletion_can_resume_and_tracks_all_versions(chat, database):
+    draft = await chat.create_draft([10, 20, 21])
+
+    async def reject_first_delete(method):
+        if isinstance(method, DeleteMessages):
+            chat.before_request.side_effect = None
+            raise TelegramNetworkError(method, "offline")
+
+    chat.before_request.side_effect = reject_first_delete
+    await chat.click(21, f"delete:{draft.id}")
+    assert (await database.get_draft(draft.id)).status == DraftStatus.DELETING
+    await chat.send(11, text="/retry_delete")
+    notice_id, notice = chat.outgoing[-1]
+    await chat.click(notice_id, notice.reply_markup.inline_keyboard[0][0].callback_data)
+    assert await database.get_draft(draft.id) is None
+    assert [method.message_ids for method in chat.requests if isinstance(method, DeleteMessages)] == [
+        [10, 20, 21], [10, 20, 21, notice_id],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_poster_download_log_omits_url_and_token(chat, caplog):
+    secret = "123:test-secret"
+    url = URL(f"https://api.telegram.org/file/bot{secret}/poster")
+    headers = CIMultiDictProxy(CIMultiDict())
+    chat.services.images.save_photo.side_effect = ClientResponseError(
+        RequestInfo(url, "GET", headers, url), (), status=404, message="Not Found",
+    )
+    await chat.send_poster()
+    assert "ClientResponseError (HTTP 404)" in caplog.text
+    assert secret not in caplog.text and "api.telegram.org" not in caplog.text
+    assert "Не получилось скачать" in chat.outgoing[-1][1].text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["EventCancelled", "EventPostponed"])
+async def test_unavailable_event_requires_another_ticket_link(chat, venue_service, status):
+    url = "https://qtickets.ru/event/test"
+    item = {"@type": "Event", "name": "Артист", "eventStatus": "https://schema.org/" + status,
+            "startDate": "2026-11-21T19:00:00+08:00"}
+    chat.services.parser.parse.return_value.event_url = url
+    chat.services.sources.fetch.return_value = parse_event_page(
+        url, f'<script type="application/ld+json">{json.dumps(item)}</script>',
+    )
+    chat.services.enrichment = EventEnrichmentService(venue_service)
+    await chat.send_poster()
+    card_id, card = chat.outgoing[-1]
+    assert "Пришли ссылку на действующий сеанс" in card.text
+    assert [row[0].callback_data for row in chat.preview_keyboard(card_id).inline_keyboard] == [
+        "source:change_url", "source:cancel",
+    ]
+    chat.agent.generate_event_post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_known_venue_address_can_be_corrected_without_changing_name_or_directory(chat, venue_service):
+    directory = venue_service.for_city("Иркутск")
+    await directory.add_custom_venue("Клуб", "Улица, 1")
+    chat.services.venues = venue_service
+    await chat.send_poster()
+    await chat.click(chat.outgoing[-1][0], "source:edit:address")
+    for message_id, incomplete in ((11, "Не знаю"), (12, "Ленина"), (13, "улица Ленина")):
+        await chat.reply(message_id, incomplete)
+        assert "с номером дома" in chat.outgoing[-1][1].text
+    await chat.reply(14, "ул. Новая, 12")
+    await chat.click(chat.outgoing[-1][0], "venue:once")
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
+    preview = chat.outgoing[-1][1]
+    assert "Место: Клуб" in preview.caption and "Адрес площадки: ул. Новая, 12" in preview.caption
+    assert [venue.address for venue in await directory.list_venues()] == ["Улица, 1"]
+
+
+@pytest.mark.asyncio
+async def test_impossible_date_is_rejected_at_intake_and_in_reply(chat, venue_service):
+    chat.services.parser = EventParser(venue_service)
+    await chat.database.insert_city_venue("Иркутск", Venue(key="club", name="Клуб", address="Улица, 1"))
+    await chat.send_poster(caption="Артист\n31.02.2026\nКлуб\nhttps://qtickets.ru/event/test")
+    assert "Такой даты в календаре нет" in chat.outgoing[-1][1].text
+    await chat.reply(11, "30 февраля 2026")
+    assert "Такой даты в календаре нет" in chat.outgoing[-1][1].text
+    await chat.reply(12, "28.02.2026")
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
+    assert "Дата: 28.02.2026" in chat.outgoing[-1][1].caption
 
 
 @pytest.mark.asyncio

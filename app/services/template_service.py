@@ -56,10 +56,16 @@ class TemplateService:
             raise TemplateCaptureError("В шаблоне должно быть хотя бы заголовок и строка с билетами.")
 
         header_start, header_end, header_text = nonempty[0]
-        ticket = next((line for line in nonempty if "билет" in line[2].casefold() and "здесь" in line[2].casefold()), None)
-        if ticket is None:
-            raise TemplateCaptureError("Не нашёл строку с билетами и словом «здесь».")
-        ticket_start, ticket_end, ticket_text = ticket
+        tickets = [
+            line for line in nonempty[1:]
+            if re.fullmatch(
+                r"[^\w]*билеты\s*(?:[:—–-]\s*|\s+)(?:(?:можно\s+)?купить\s+)?здесь[^\w]*",
+                line[2], re.IGNORECASE,
+            )
+        ]
+        if len(tickets) != 1:
+            raise TemplateCaptureError("В шаблоне нужна одна отдельная строка «Билеты здесь».")
+        ticket_start, ticket_end, ticket_text = tickets[0]
         link_match = re.search(r"здесь", ticket_text, re.IGNORECASE)
         if link_match is None:  # Kept for type narrowing; the condition above guarantees it.
             raise TemplateCaptureError("Не нашёл слово «здесь» в строке билетов.")
@@ -67,7 +73,10 @@ class TemplateService:
         footer_start = ticket_end
         while footer_start < len(text) and text[footer_start] in "\r\n":
             footer_start += 1
-        footer = fragment_from_range(text, source_entities, footer_start, len(text))
+        try:
+            footer = fragment_from_range(text, source_entities, footer_start, len(text), preserve_boundary=True)
+        except ValueError:
+            raise TemplateCaptureError("Граница нижнего блока пересекает неделимую Telegram-сущность.") from None
 
         city_match = re.search(r"\s+В\s+РОСТОВЕ-НА-ДОНУ!?\s*$", header_text, re.IGNORECASE)
         suffix = header_text[city_match.start() :].rstrip() if city_match else " В РОСТОВЕ-НА-ДОНУ!"
