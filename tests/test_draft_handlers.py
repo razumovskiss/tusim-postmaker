@@ -7,7 +7,9 @@ import pytest
 import pytest_asyncio
 from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
-from aiogram.methods import AnswerCallbackQuery, DeleteMessages, EditMessageCaption, EditMessageReplyMarkup, SendMessage, SendPhoto
+from aiogram.methods import (
+    AnswerCallbackQuery, DeleteMessages, EditMessageCaption, EditMessageReplyMarkup, EditMessageText, SendMessage, SendPhoto,
+)
 from aiogram.types import FSInputFile, ForceReply, Message, Update
 
 from app.agent.schemas import AgentResult
@@ -17,7 +19,7 @@ from app.services.entities import utf16_length
 from app.services.generation_queue import GenerationQueue
 from app.services.event_enrichment import EventEnrichmentService
 from app.services.post_builder import PostBuilder
-from app.services.source_events import SourceEvent, SourcePageError, SourceSessionUnavailable, parse_event_page
+from app.services.source_events import SourceEvent, SourceEventClient, SourcePageError, SourceSessionUnavailable, parse_event_page
 
 
 class DraftChat:
@@ -85,9 +87,16 @@ class DraftChat:
     async def send_poster(self, message_id=10):
         await self.send(message_id, photo=[{"file_id": "file", "file_unique_id": "unique", "width": 1, "height": 1}])
 
-    async def reply(self, message_id, text):
+    async def reply(self, message_id, text, *, prompt_id=None, **fields):
         await self.send(
-            message_id, text=text, reply_to_message={**self.message_fields, "message_id": self.outgoing[-1][0]},
+            message_id, text=text, reply_to_message={**self.message_fields, "message_id": prompt_id or self.outgoing[-1][0]},
+            **fields,
+        )
+
+    def preview_keyboard(self, preview_id):
+        return next(
+            method.reply_markup for method in self.requests
+            if isinstance(method, EditMessageReplyMarkup) and method.message_id == preview_id and method.reply_markup
         )
 
     async def create_draft(self, message_ids, *, date="21 ноября"):
@@ -187,6 +196,37 @@ async def test_first_preview_buttons_can_be_retried_without_resending_photo(chat
 
 
 @pytest.mark.asyncio
+async def test_deleted_undelivered_preview_resends_prepared_photo_without_model(chat, database):
+    async def fail_attachment(method):
+        if isinstance(method, EditMessageReplyMarkup) and method.reply_markup and any(
+            row[0].callback_data.startswith("verify:") for row in method.reply_markup.inline_keyboard
+        ):
+            raise TelegramNetworkError(method, "offline")
+
+    chat.before_request.side_effect = fail_attachment
+    await chat.send_poster()
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
+    (draft_id, _), = await database.pending_deliveries(42)
+    old = (await database.get_draft(draft_id)).pending_preview
+    _, retry_notice = chat.outgoing[-1]
+
+    async def refuse_deleted_photo(method):
+        if isinstance(method, EditMessageReplyMarkup) and method.message_id == old.message_id:
+            raise TelegramBadRequest(method, "message to edit not found")
+
+    chat.before_request.side_effect = refuse_deleted_photo
+    await chat.click(chat.outgoing[-1][0], retry_notice.reply_markup.inline_keyboard[0][0].callback_data)
+    photos = [(message_id, method) for message_id, method in chat.outgoing if isinstance(method, SendPhoto)]
+    assert len(photos) == 2 and photos[0][0] == old.message_id
+    assert photos[0][1].caption == photos[1][1].caption
+    assert photos[0][1].caption_entities == photos[1][1].caption_entities
+    stored = await database.get_draft(draft_id)
+    assert stored.status == DraftStatus.READY and stored.pending_preview is None
+    assert photos[1][0] in stored.workflow_message_ids
+    chat.agent.generate_event_post.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("local_poster", [True, False])
 async def test_refused_file_id_uploads_saved_poster_or_ends_delivery(chat, database, local_poster):
     if local_poster:
@@ -238,6 +278,37 @@ async def test_stale_afisha_alternative_requires_a_matching_direct_url(chat, ven
 
 
 @pytest.mark.asyncio
+async def test_unavailable_afisha_replacement_reopens_choice_and_accepts_hidden_url(chat, venue_service):
+    base = "https://afisha.ru/concert/test/"
+    first = SourceEvent(
+        provider="afisha", source_url=base, date="21 ноября", time="18:00",
+        venue_name="Клуб", session_key=("/concert/test", "first"),
+    )
+    second = first.model_copy(update={"session_key": ("/concert/test", "second!"), "time": "21:00"})
+    chat.services.enrichment = EventEnrichmentService(venue_service)
+    chat.services.sources.fetch.side_effect = [
+        SourceSessionUnavailable([first]), SourceSessionUnavailable([second]), [second],
+    ]
+    await chat.send_poster()
+    await chat.click(chat.outgoing[-1][0], "source:pick:0")
+    await chat.reply(11, base + "?priorityDates=first")
+    card_id, card = chat.outgoing[-1]
+    assert "Сеанс из ссылки больше не найден" in card.text
+    actions = [row[0].callback_data for row in chat.preview_keyboard(card_id).inline_keyboard]
+    assert actions == ["source:pick:0", "source:change_url", "source:cancel"]
+    chat.agent.generate_event_post.assert_not_awaited()
+    await chat.click(card_id, "source:pick:0")
+    url = base + "?priorityDates=second!"
+    await chat.reply(12, "🎟 Билеты", entities=[
+        {"type": "text_link", "offset": utf16_length("🎟 "), "length": utf16_length("Билеты"), "url": url},
+    ])
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
+    preview = chat.outgoing[-1][1]
+    assert "Время: 21:00" in preview.caption
+    assert [entity.url for entity in preview.caption_entities if entity.type == "text_link"] == [url, url]
+
+
+@pytest.mark.asyncio
 async def test_city_mismatch_requires_a_corrected_source_before_generation(chat, venue_service):
     url = "https://qtickets.ru/event/test"
     source, = parse_event_page(url, """
@@ -245,9 +316,16 @@ async def test_city_mismatch_requires_a_corrected_source_before_generation(chat,
           {"@type":"MusicEvent","name":"Артист","location":{"name":"Клуб","address":
            {"streetAddress":"Улица, 1","addressLocality":"Москва"}}}
         </script>""")
+    def string_address(address):
+        return parse_event_page(url, f"""
+            <script type="application/ld+json">
+              {{"@type":"MusicEvent","name":"Артист","location":{{"name":"Клуб","address":"{address}"}},
+                "description":"Описание события"}}
+            </script>""")
+
     chat.services.sources.fetch.side_effect = [
-        [source], SourcePageError("offline"),
-        [source.model_copy(update={"venue_city": "Иркутск", "description": "Описание события"})],
+        [source], SourcePageError("offline"), string_address("Москва, Улица, 1"), string_address("Улица, 1"),
+        [source.model_copy(update={"venue_city": "г. Иркутск", "description": "Описание события"})],
     ]
     chat.services.enrichment = EventEnrichmentService(venue_service)
     await chat.send_poster()
@@ -258,8 +336,36 @@ async def test_city_mismatch_requires_a_corrected_source_before_generation(chat,
     assert "Не удалось проверить" in chat.outgoing[-1][1].text
     chat.agent.generate_event_post.assert_not_awaited()
     await chat.reply(12, url + "/another")
+    assert "Москва" in chat.outgoing[-1][1].text
+    await chat.click(chat.outgoing[-1][0], "source:change_url")
+    await chat.reply(13, url + "/unknown-city")
+    assert "не удалось подтвердить город «Иркутск»" in chat.outgoing[-1][1].text
+    chat.agent.generate_event_post.assert_not_awaited()
+    await chat.click(chat.outgoing[-1][0], "source:change_url")
+    await chat.reply(14, url + "/correct-city")
     await chat.click(chat.outgoing[-1][0], "source:confirm")
     assert chat.outgoing[-1][1].caption.startswith("АРТИСТ В ИРКУТСКЕ!")
+
+
+@pytest.mark.asyncio
+async def test_qtickets_utc_fact_survives_fetch_with_sparse_json_ld(chat, venue_service, monkeypatch):
+    url = "https://qtickets.ru/event/test"
+    client = SourceEventClient()
+    html = """
+    <meta property="og:title" content="Билеты на концерт Артист, 21 ноября 2026, Клуб">
+    <meta property="og:description" content="Описание программы.">
+    <script type="application/ld+json">{"@type":"Event","startDate":"2026-11-21T13:00:00Z"}</script>
+    """
+    monkeypatch.setattr(client, "_fetch_html", lambda requested_url: (html, requested_url))
+    event, = await client.fetch(url)
+    assert event.time_needs_confirmation and event.time is None
+    assert (event.artist, event.venue_name, event.description) == ("Артист", "Клуб", "Описание программы.")
+    chat.services.parser.parse.return_value.event_url = url
+    chat.services.sources = client
+    chat.services.enrichment = EventEnrichmentService(venue_service)
+    await chat.send_poster()
+    assert "Пришли точное время" in chat.outgoing[-1][1].text
+    chat.agent.generate_event_post.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -274,6 +380,53 @@ async def test_source_card_buttons_fall_back_to_a_routed_inline_card(chat):
     card_id, card = chat.outgoing[-1]
     assert card.reply_markup.inline_keyboard[0][0].callback_data == "source:confirm"
     assert await chat.database.request_for_prompt(42, card_id) == 10
+    await chat.click(card_id, "source:confirm")
+    assert isinstance(chat.outgoing[-1][1], SendPhoto)
+
+
+@pytest.mark.asyncio
+async def test_failed_confirmation_send_keeps_original_session_choice_active(chat, venue_service):
+    source = SourceEvent(
+        provider="yandex_afisha", source_url="https://afisha.yandex.ru/event/test",
+        date="21 ноября", time="18:00", venue_name="Клуб",
+    )
+    chat.services.enrichment = EventEnrichmentService(venue_service)
+    chat.services.sources.fetch.return_value = [source, source.model_copy(update={"time": "21:00"})]
+    await chat.send_poster()
+    choice_id = chat.outgoing[-1][0]
+
+    async def fail_confirmation_once(method):
+        if isinstance(method, SendMessage) and method.text.startswith("Нашёл данные"):
+            chat.before_request.side_effect = None
+            raise TelegramNetworkError(method, "offline")
+
+    chat.before_request.side_effect = fail_confirmation_once
+    await chat.click(choice_id, "source:pick:0")
+    assert isinstance(chat.requests[-1], AnswerCallbackQuery) and chat.requests[-1].show_alert
+    assert not any(isinstance(method, EditMessageReplyMarkup) and method.message_id == choice_id
+                   and method.reply_markup is None for method in chat.requests)
+    await chat.click(choice_id, "source:pick:1")
+    assert "Время: 21:00" in chat.outgoing[-1][1].text
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
+    assert "Время: 21:00" in chat.outgoing[-1][1].caption
+
+
+@pytest.mark.asyncio
+async def test_reply_retry_restores_card_when_both_button_attachment_and_replacement_failed(chat):
+    async def fail_both(method):
+        if isinstance(method, EditMessageReplyMarkup) or (
+            isinstance(method, SendMessage) and hasattr(method.reply_markup, "inline_keyboard")
+        ):
+            raise TelegramNetworkError(method, "offline")
+
+    chat.before_request.side_effect = fail_both
+    await chat.send_poster()
+    failed_card_id = chat.outgoing[-1][0]
+    assert isinstance(chat.requests[-1], EditMessageText) and "/retry_request" in chat.requests[-1].text
+    chat.before_request.side_effect = None
+    await chat.reply(11, "/retry_request", prompt_id=failed_card_id)
+    card_id, card = chat.outgoing[-1]
+    assert card.reply_markup.inline_keyboard[0][0].callback_data == "source:confirm"
     await chat.click(card_id, "source:confirm")
     assert isinstance(chat.outgoing[-1][1], SendPhoto)
 
@@ -376,6 +529,35 @@ async def test_yandex_time_is_reconfirmed_after_venue_conflict(chat, venue_servi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("source_address", "editor_date", "editor_venue"), [
+    ("Улица, 1", "1 декабря 2026", False),
+    ("Улица, 1", "1 декабря 2026", True),
+    ("Улица, 7", "1 декабря 2027", True),
+])
+async def test_yandex_source_time_requires_matching_address_and_year(
+    chat, venue_service, source_address, editor_date, editor_venue,
+):
+    url = "https://afisha.yandex.ru/event/test"
+    html = f"""
+    <meta property="og:title" content="Концерт 1 декабря 2026">
+    <script type="application/ld+json">
+      {{"@type":"Event","name":"Концерт","location":{{"name":"Клуб","address":"{source_address}"}},
+        "regularity":{{"singleShowtime":"2026-12-01T18:00:00"}}}}
+    </script>"""
+    venue = Venue(key="club", name="Клуб", address="Улица, 7")
+    await chat.database.insert_city_venue("Иркутск", venue)
+    parsed = chat.services.parser.parse.return_value
+    chat.services.parser.parse.return_value = parsed.model_copy(update={
+        "date": editor_date, "venue": venue if editor_venue else None, "event_url": url,
+    })
+    chat.services.sources.fetch.return_value = parse_event_page(url, html)
+    chat.services.enrichment = EventEnrichmentService(venue_service)
+    await chat.send_poster()
+    assert "Пришли точное время" in chat.outgoing[-1][1].text
+    chat.agent.generate_event_post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_old_footer_and_selected_caption_survive_template_change_and_lost_verification_reply(chat, database):
     old_template = TemplateData(
         captured_at=datetime.now(timezone.utc),
@@ -387,7 +569,7 @@ async def test_old_footer_and_selected_caption_survive_template_change_and_lost_
     await chat.send_poster()
     await chat.click(chat.outgoing[-1][0], "source:confirm")
     preview_id, preview = chat.outgoing[-1]
-    draft_id = chat.requests[-1].reply_markup.inline_keyboard[0][0].callback_data.split(":", 1)[1]
+    draft_id = chat.preview_keyboard(preview_id).inline_keyboard[0][0].callback_data.split(":", 1)[1]
     await chat.click(preview_id, f"edit:{draft_id}")
     chat.services.templates.load.return_value = old_template.model_copy(update={"footer": RichFragment(text="Новый футер")})
     await chat.reply(11, preview.caption.replace("21 ноября", "23 ноября"))
@@ -405,7 +587,7 @@ async def test_old_footer_and_selected_caption_survive_template_change_and_lost_
     chat.before_request.side_effect = lose_remove_buttons_reply
     await chat.click(preview_id, f"verify:{draft_id}", caption=preview.caption)
     stored = await database.get_draft(draft_id)
-    assert stored.status != DraftStatus.VERIFIED and stored.caption_text == preview.caption
+    assert stored.status != DraftStatus.VERIFIED and stored.verification_caption_text == preview.caption
     assert "/retry_verification" in chat.requests[-1].text
     await database.close()
     await database.connect()
@@ -416,6 +598,49 @@ async def test_old_footer_and_selected_caption_survive_template_change_and_lost_
     stored = await database.get_draft(draft_id)
     assert stored.verified_message_id == preview_id
     assert stored.status == DraftStatus.VERIFIED and stored.caption_text == preview.caption
+
+
+@pytest.mark.asyncio
+async def test_missing_selected_preview_releases_claim_before_any_deletion(chat, database):
+    draft = await chat.create_draft([10, 20, 21])
+    await database.update_draft_caption(draft.id, "Резервная версия")
+
+    async def refuse_deleted_selection(method):
+        if isinstance(method, EditMessageReplyMarkup) and method.message_id == 20:
+            raise TelegramBadRequest(method, "message to edit not found")
+
+    chat.before_request.side_effect = refuse_deleted_selection
+    await chat.click(20, f"verify:{draft.id}", caption="Пропавшая версия")
+    assert "Выбери другое превью" in chat.requests[-1].text
+    assert not any(isinstance(method, DeleteMessages) for method in chat.requests)
+    stored = await database.get_draft(draft.id)
+    assert stored.verified_message_id is None and stored.caption_text == "Резервная версия"
+    assert await database.pending_verifications(42) == []
+    await chat.click(21, f"verify:{draft.id}", caption="Резервная версия")
+    stored = await database.get_draft(draft.id)
+    assert (stored.status, stored.verified_message_id, stored.caption_text) == (DraftStatus.VERIFIED, 21, "Резервная версия")
+
+
+@pytest.mark.asyncio
+async def test_verification_removes_all_retry_cards_added_after_cleanup_started(chat, database):
+    draft = await chat.create_draft([10, 20, 21])
+
+    async def interrupt_cleanup(method):
+        if isinstance(method, DeleteMessages):
+            chat.before_request.side_effect = None
+            raise TelegramNetworkError(method, "offline")
+
+    chat.before_request.side_effect = interrupt_cleanup
+    await chat.click(20, f"verify:{draft.id}", caption="Выбранная версия")
+    assert (await database.get_draft(draft.id)).verification_cleanup.remaining_message_ids == [10, 21]
+    await chat.send(11, text="/retry_verification")
+    first_retry_id, _ = chat.outgoing[-1]
+    await chat.send(12, text="/retry_verification")
+    second_retry_id, second = chat.outgoing[-1]
+    await chat.click(second_retry_id, second.reply_markup.inline_keyboard[0][0].callback_data)
+    deleted = [method.message_ids for method in chat.requests if isinstance(method, DeleteMessages)]
+    assert deleted[-1] == [10, 21, first_retry_id, second_retry_id]
+    assert (await database.get_draft(draft.id)).status == DraftStatus.VERIFIED
 
 
 @pytest.mark.asyncio
@@ -430,9 +655,7 @@ async def test_initial_and_regenerated_headers_use_city_at_intake(chat, database
     assert isinstance(preview, SendPhoto)
     assert preview.caption.splitlines()[0] == "АРТИСТ В ИРКУТСКЕ!"
     assert preview.reply_markup is None
-    markup = chat.requests[-1]
-    assert isinstance(markup, EditMessageReplyMarkup) and markup.message_id == preview_id
-    button = markup.reply_markup.inline_keyboard[1][0]
+    button = chat.preview_keyboard(preview_id).inline_keyboard[1][0]
     _, draft_id = button.callback_data.split(":", 1)
     assert (await database.get_draft(draft_id)).city == "Иркутск"
     assert chat.agent.generate_event_post.call_args.args[0].event.city == "Иркутск"

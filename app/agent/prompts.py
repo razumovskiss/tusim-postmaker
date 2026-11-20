@@ -26,6 +26,11 @@ CARDINALS = (
     "одиннадцать", "двенадцать", "тринадцать", "четырнадцать", "пятнадцать", "шестнадцать",
     "семнадцать", "восемнадцать", "девятнадцать",
 )
+GENITIVE_CLOCK = (
+    "нуля", "одного", "двух", "трех", "четырех", "пяти", "шести", "семи", "восьми", "девяти",
+    "десяти", "одиннадцати", "двенадцати",
+)
+DATIVE_CLOCK = ("нулю", "одному", "двум", "трем", "четырем", *GENITIVE_CLOCK[5:])
 ORDINALS = (
     "", "первого", "второго", "третьего", "четвертого", "пятого", "шестого", "седьмого",
     "восьмого", "девятого", "десятого", "одиннадцатого", "двенадцатого", "тринадцатого",
@@ -59,12 +64,15 @@ def _word_clock_matches(text: str, hour: int, minute: int) -> bool:
     period_word = r"(?:утра|дня|вечера|ночи)"
     optional_period = rf"(?:\s+{period}\b|(?!\s+{period_word}\b))"
     if minute == 0:
-        if re.search(rf"\b{short_hours}(?:\s+{hour_unit})?\s+{period}\b", text):
+        forms = rf"(?:{short_hours}(?:\s+{hour_unit})?|{DATIVE_CLOCK[clock]}(?:\s+часам)?|{GENITIVE_CLOCK[clock]}(?:\s+часов?)?)"
+        if clock == 1:
+            forms = rf"(?:{forms}|час(?:а|у)?)"
+        if re.search(rf"\b{forms}\s+{period}\b", text):
             return True
+        hour_marker = r"час" if hour == 1 else rf"{hours}\s+{hour_unit}"
+        clock_context = r"(?=\s*(?:[,.;!?…]|$|(?:начн|старт|откро|собер|выступ)\w*\b))"
         return bool(re.search(
-            rf"\b(?:в\s+{hours}(?:\s+{hour_unit})?|{hours}\s+{hour_unit})"
-            rf"(?!\s+(?:{hour_unit}|{period_word}|\d+|минут\w*|секунд\w*|раз\w*|{'|'.join(CARDINALS)}"
-            rf"|двадцать|тридцать|сорок|пятьдесят)\b)(?!\w)",
+            rf"\bв\s+(?:{hour_marker}|{hours})\b{clock_context}",
             text,
         ))
     if minute == 30 and re.search(rf"\b(?:пол|половине\s+){ORDINALS[next_clock]}\b{optional_period}", text):
@@ -72,7 +80,7 @@ def _word_clock_matches(text: str, hour: int, minute: int) -> bool:
     if minute == 45 and re.search(rf"\bбез\s+четверти\s+{_number_words(next_clock)}\b{optional_period}", text):
         return True
     minutes = rf"(?:{minute:02d}|{minute}|{_number_words(minute)})"
-    if re.search(rf"\b{hours}\s+{hour_unit}\s+{minutes}\s+минут\w*\b", text):
+    if re.search(rf"\bв\s+{hours}\s+{hour_unit}\s+{minutes}\s+минут\w*\b{optional_period}", text):
         return True
     if re.search(rf"\bв\s+{hours}\s+{minutes}(?!\w|\s+{period_word}\b)", text):
         return True

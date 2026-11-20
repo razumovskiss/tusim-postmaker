@@ -62,6 +62,7 @@ class SourceEvent(BaseModel):
     title: str | None = None
     artist: str | None = None
     date: str | None = None
+    date_year: int | None = None
     time: str | None = None
     time_needs_confirmation: bool = False
     session_key: tuple[str, ...] | None = None
@@ -74,7 +75,8 @@ class SourceEvent(BaseModel):
     fetched_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
     def useful_fields(self) -> list[str]:
-        names = ("artist", "date", "time", "venue_name", "venue_address", "description", "age_restriction")
+        names = ("artist", "date", "time", "time_needs_confirmation", "venue_name", "venue_city",
+                 "venue_address", "description", "age_restriction")
         return [name for name in names if getattr(self, name)]
 
 
@@ -214,9 +216,12 @@ def _ticketscloud_event(payload: Any, event_id: str, url: str) -> list[SourceEve
         return []
     venue = payload.get("venue")
     venue = venue if isinstance(venue, dict) else {}
+    address = venue.get("address")
+    if isinstance(address, str):
+        address = _plain_text(address)
     lifetime = event.get("lifetime")
     start = lifetime.get("start") if isinstance(lifetime, dict) else None
-    date = time = None
+    date = time = year = None
     parsed_start = _parse_start(start)
     has_time = parsed_start is not None and parsed_start[1]
     if parsed_start and has_time and isinstance(payload.get("tz"), str):
@@ -226,14 +231,16 @@ def _ticketscloud_event(payload: Any, event_id: str, url: str) -> list[SourceEve
                 instant = instant.replace(tzinfo=timezone.utc)
             local = instant.astimezone(ZoneInfo(payload["tz"]))
             date, time = f"{local.day} {MONTHS[local.month]}", local.strftime("%H:%M")
+            year = local.year
         except (ValueError, ZoneInfoNotFoundError, OverflowError):
             pass
     name = _plain_text(title["text"])
     age = _string(event.get("age_rating"))
     return [SourceEvent(
-        provider="ticketscloud", source_url=url, title=name, artist=name, date=date, time=time,
+        provider="ticketscloud", source_url=url, title=name, artist=name, date=date, date_year=year, time=time,
         time_needs_confirmation=has_time and time is None,
-        venue_name=_plain_text(venue.get("name")), venue_address=_plain_text(venue.get("address")),
+        venue_name=_plain_text(venue.get("name")), venue_address=_address_text(address),
+        venue_city=_address_city(address),
         description=_plain_text(title.get("desc")), age_restriction=_find_age(f"{age}+") if age else None,
     )]
 
@@ -255,10 +262,23 @@ def parse_event_page(url: str, html: str, *, requested_url: str | None = None) -
         return []
     if host == "afisha.yandex.ru":
         return _yandex_events(parser, html, url)
-    events = _events_from_json_ld(parser.json_ld, "qtickets", url)
+    events = [event for event in _events_from_json_ld(parser.json_ld, "qtickets", url) if event.useful_fields()]
+    event = _qtickets_from_meta(parser.meta, url)
+    if len(events) == 1 and event:
+        structured = events[0]
+        fallback = {
+            field: getattr(event, field)
+            for field in ("title", "artist", "date", "date_year", "time", "venue_name", "description",
+                          "age_restriction", "image_url")
+            if getattr(structured, field) is None and getattr(event, field) is not None
+        }
+        if structured.date and "date" not in fallback:
+            fallback.pop("date_year", None)
+        if structured.time_needs_confirmation:
+            fallback.pop("time", None)
+        events = [structured.model_copy(update=fallback)]
     if events:
         return _deduplicate(events)
-    event = _qtickets_from_meta(parser.meta, url)
     return [event] if event else []
 
 
@@ -285,15 +305,15 @@ def _json_ld_events(scripts: list[str]) -> Iterator[dict[str, Any]]:
 def _json_ld_event(item: dict[str, Any], provider: str, url: str) -> SourceEvent:
     location = item.get("location")
     location = location if isinstance(location, dict) else {}
-    start_date = start_time = None
+    start_date = start_time = year = None
     needs_time = False
     if provider == "qtickets":
         zone = _string(location.get("timeZone") or location.get("timezone") or item.get("timeZone") or item.get("timezone"))
-        start_date, start_time = _format_start(item.get("startDate"), utc_zone=zone, require_local_time=True)
+        start_date, start_time, year = _format_start(item.get("startDate"), utc_zone=zone, require_local_time=True)
         parsed_start = _parse_start(item.get("startDate"))
         needs_time = bool(parsed_start and parsed_start[1] and start_time is None)
     elif provider != "yandex_afisha":
-        start_date, start_time = _format_start(item.get("startDate"))
+        start_date, start_time, year = _format_start(item.get("startDate"))
     address = location.get("address")
     description = _plain_text(item.get("description"))
     return SourceEvent(
@@ -302,9 +322,10 @@ def _json_ld_event(item: dict[str, Any], provider: str, url: str) -> SourceEvent
         title=_string(item.get("name")),
         artist=_performer_name(item.get("performer")) or _string(item.get("name")),
         date=start_date,
+        date_year=year,
         time=start_time,
         time_needs_confirmation=needs_time,
-        venue_city=_string(address.get("addressLocality")) if isinstance(address, dict) else None,
+        venue_city=_address_city(address),
         venue_name=_string(location.get("name")),
         venue_address=(_string(address.get("streetAddress")) if provider == "afisha" and isinstance(address, dict)
                        else _address_text(address)),
@@ -366,7 +387,7 @@ def _afisha_sessions(
                 continue
             if link.path.rstrip("/") != target.path.rstrip("/"):
                 continue
-            date, time = _format_start(session.get("DateTime"))
+            date, time, year = _format_start(session.get("DateTime"))
             if not date:
                 continue
             slot = _local_slot(session.get("DateTime"))
@@ -383,8 +404,8 @@ def _afisha_sessions(
             event = SourceEvent(
                 provider="afisha", source_url=url, title=name, artist=artist,
                 session_key=(target.path.rstrip("/"), *session_selector) if session_selector else None,
-                venue_city=details.venue_city if details else None,
-                date=date, time=time, venue_name=venue,
+                venue_city=(details.venue_city if details else None) or _address_city(address),
+                date=date, date_year=year, time=time, venue_name=venue,
                 venue_address=(details.venue_address if details and details.venue_address else address),
                 description=details.description if details else None,
                 age_restriction=details.age_restriction if details else None,
@@ -437,7 +458,10 @@ def _qtickets_from_meta(meta: dict[str, str], url: str) -> SourceEvent | None:
     artist: str | None = None
     venue: str | None = None
     date: str | None = None
+    year: int | None = None
     if match:
+        if year_match := re.search(r"\b\d{4}$", match.group("date")):
+            year = int(year_match[0])
         date = re.sub(r"\s+\d{4}\b", "", match.group("date")).strip()
         before = title[:match.start()].strip(" ,.-")
         after = title[match.end():].strip(" ,.-")
@@ -458,6 +482,7 @@ def _qtickets_from_meta(meta: dict[str, str], url: str) -> SourceEvent | None:
         title=title,
         artist=artist,
         date=date,
+        date_year=year,
         time=time_match.group(0) if time_match else None,
         venue_name=venue,
         description=description,
@@ -494,21 +519,21 @@ def _parse_start(value: Any) -> tuple[datetime, bool] | None:
 
 def _format_start(
     value: Any, *, utc_zone: str | None = None, require_local_time: bool = False,
-) -> tuple[str | None, str | None]:
+) -> tuple[str | None, str | None, int | None]:
     start = _parse_start(value)
     if start is None:
-        return None, None
+        return None, None, None
     parsed, has_time = start
     if require_local_time and parsed.utcoffset() == timedelta(0):
         if not utc_zone:
-            return None, None
+            return None, None, None
         try:
             parsed = parsed.astimezone(ZoneInfo(utc_zone))
         except (ZoneInfoNotFoundError, ValueError, OverflowError):
-            return None, None
+            return None, None, None
     date = f"{parsed.day} {MONTHS[parsed.month]}"
     time = parsed.strftime("%H:%M") if has_time else None
-    return date, time
+    return date, time, parsed.year
 
 
 def _yandex_events(parser: _PageParser, html: str, url: str) -> list[SourceEvent]:
@@ -516,34 +541,46 @@ def _yandex_events(parser: _PageParser, html: str, url: str) -> list[SourceEvent
     published_slots = {
         slot for match in SINGLE_SHOWTIME_RE.finditer(html) if (slot := _local_slot(match["value"])) is not None
     }
-    date, matching_slots, title_time = _yandex_schedule(title, published_slots)
-    candidates = {}
+    date, year, matching_slots, title_time = _yandex_schedule(title, published_slots)
+    by_event = {}
     for item in _json_ld_events(parser.json_ld):
         event = _json_ld_event(item, "yandex_afisha", url)
-        association = _yandex_linked_slot(item, matching_slots)
-        key = (event.title, event.venue_name, event.venue_address, event.venue_city, association[0])
-        if key not in candidates or association[1]:
-            candidates[key] = (event, association)
+        slot, scoped = _yandex_linked_slot(item, matching_slots)
+        identity = (event.title, event.venue_name, event.venue_address, event.venue_city)
+        versions = by_event.setdefault(identity, {})
+        key = (slot, scoped if slot is None else False)
+        if key not in versions or scoped:
+            versions[key] = (event, (slot, scoped))
+    candidates = []
+    for versions in by_event.values():
+        if any(slot is not None for slot, _ in versions):
+            versions.pop((None, False), None)
+        candidates.extend(versions.values())
     if not candidates:
         event = _yandex_from_meta(parser.meta, url)
         if event is None:
             return []
-        candidates[None] = (event, (None, False))
+        candidates.append((event, (None, False)))
 
-    claims = Counter(slot for _, (slot, _) in candidates.values() if slot is not None)
+    claims = Counter(slot for _, (slot, _) in candidates if slot is not None)
     resolved = []
-    for event, (linked, scoped) in candidates.values():
+    for event, (linked, scoped) in candidates:
         if len(candidates) == 1 and linked is None and not scoped:
             slots = matching_slots
         else:
             # A page-level showtime is insufficient to assign a specific venue.
             slots = {linked} if linked is not None and (scoped or claims[linked] == 1) else set()
         times = sorted({slot.strftime("%H:%M") for slot in slots})
-        if not times and len(candidates) == 1 and not scoped and not published_slots and title_time:
-            times = [title_time]
+        if len(candidates) == 1 and title_time:
+            if scoped:
+                times = [title_time] if title_time in times else []
+            elif not published_slots or any(slot.strftime("%H:%M") == title_time for slot in matching_slots):
+                times = [title_time]
+            else:
+                times = []
         needs_time = not times and (scoped or len(candidates) > 1 or bool(published_slots) or bool(TIME_RE.search(title)))
         resolved.extend(event.model_copy(update={
-            "date": date, "time": time, "time_needs_confirmation": needs_time,
+            "date": date, "date_year": year, "time": time, "time_needs_confirmation": needs_time,
         }) for time in (times or [None]))
     return _deduplicate(resolved)
 
@@ -566,7 +603,7 @@ def _yandex_linked_slot(item: dict[str, Any], matching_slots: set[datetime]) -> 
     return (slot if slot in matching_slots else None), False
 
 
-def _yandex_schedule(title: str, published_slots: set[datetime]) -> tuple[str | None, set[datetime], str | None]:
+def _yandex_schedule(title: str, published_slots: set[datetime]) -> tuple[str | None, int | None, set[datetime], str | None]:
     dates: set[tuple[int, int]] = set()
     years: set[int] = set()
     date_ends: list[int] = []
@@ -580,19 +617,19 @@ def _yandex_schedule(title: str, published_slots: set[datetime]) -> tuple[str | 
             if match["year"]:
                 years.add(int(match["year"]))
     if len(dates) != 1 or len(years) > 1:
-        return None, set(), None
+        return None, None, set(), None
     month, day = dates.pop()
     year = next(iter(years), None)
     try:
         datetime(year if year is not None else 2000, month, day)
     except ValueError:
-        return None, set(), None
+        return None, None, set(), None
     slots = {
         slot for slot in published_slots
         if (slot.month, slot.day) == (month, day) and (year is None or slot.year == year)
     }
     if len({slot.year for slot in slots}) > 1:
-        return None, set(), None
+        return None, None, set(), None
     clock = None
     times = list(TIME_RE.finditer(title))
     if len(times) == 1:
@@ -602,7 +639,7 @@ def _yandex_schedule(title: str, published_slots: set[datetime]) -> tuple[str | 
         ) for end in date_ends):
             hour, minute = match[0].split(":")
             clock = f"{int(hour):02d}:{minute}"
-    return f"{day} {MONTHS[month]}", slots, clock
+    return f"{day} {MONTHS[month]}", year or next((slot.year for slot in slots), None), slots, clock
 
 
 def _performer_name(value: Any) -> str | None:
@@ -625,6 +662,42 @@ def _address_text(value: Any) -> str | None:
         return street
     parts = [_string(value.get(key)) for key in ("addressLocality", "addressRegion", "addressCountry")]
     return ", ".join(part for part in parts if part) or None
+
+
+_CITY_PREFIX = re.compile(r"^(?:г(?:ор)?\s*\.\s*|г\s+|город\s+)", re.IGNORECASE)
+_STREET_MARKER = re.compile(
+    r"(?:^|\s)(?:(?:ул|пер|пр|наб)\.|(?:ул|улица|пер|переулок|проспект|пр-т|проезд|бульвар"
+    r"|площадь|наб|набережная|шоссе)(?=\s|$))", re.IGNORECASE,
+)
+
+
+def bare_city(value: str) -> str:
+    return _CITY_PREFIX.sub("", value.strip(), count=1)
+
+
+def address_city_prefix(address: str) -> str | None:
+    first, separator, rest = address.partition(",")
+    first = first.strip()
+    if not separator or not first or not rest.strip():
+        return None
+    if _CITY_PREFIX.match(first):
+        return first
+    if re.fullmatch(r"[А-ЯЁа-яё]+(?:[ -][А-ЯЁа-яё]+)*", first) and not _STREET_MARKER.search(first):
+        if _STREET_MARKER.search(rest.partition(",")[0]):
+            return first
+    return None
+
+
+def _address_city(value: Any) -> str | None:
+    if isinstance(value, dict):
+        locality = _string(value.get("addressLocality"))
+        if locality:
+            return locality
+        value = value.get("streetAddress")
+    if isinstance(value, str):
+        explicit = next((part.strip() for part in value.split(",") if _CITY_PREFIX.match(part.strip())), None)
+        return explicit or address_city_prefix(value)
+    return None
 
 
 def _image_url(value: Any) -> str | None:
@@ -661,9 +734,9 @@ def _string(value: Any) -> str | None:
 
 def _deduplicate(events: list[SourceEvent]) -> list[SourceEvent]:
     result: list[SourceEvent] = []
-    seen: set[tuple[str | None, ...]] = set()
+    seen: set[tuple[object, ...]] = set()
     for event in events:
-        key = (event.title, event.date, event.time, event.venue_name, event.venue_address,
+        key = (event.title, event.date, event.date_year, event.time, event.venue_name, event.venue_address,
                event.venue_city, event.session_key, event.time_needs_confirmation)
         if key not in seen:
             seen.add(key)

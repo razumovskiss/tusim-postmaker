@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 
 from app.models import PendingEvent
-from app.services.source_events import MONTHS, SourceEvent
+from app.services.source_events import MONTHS, SourceEvent, address_city_prefix, bare_city
 from app.services.venue_service import VenueService, normalize_venue_key
 
 
@@ -72,14 +72,22 @@ class EventEnrichmentService:
                     not isinstance(venue_name, str)
                     or normalize_venue_key(source_name) != normalize_venue_key(venue_name)
                 )
+            conflicting_address = bool(
+                source.venue_address and isinstance(venue_address, str)
+                and not same_venue_address(source.venue_address, venue_address, pending.city)
+            )
             conflicting_date = bool(
                 source.date and pending.date and "date" in pending.user_fields
-                and calendar_day(pending.date) != calendar_day(source.date)
+                and not same_event_date(source.date, pending.date, known_year=source.date_year)
             )
-            if conflicting_date or conflicting_venue:
+            if conflicting_date or conflicting_venue or conflicting_address:
                 updates["source_time_needs_confirmation"] = True
             else:
-                updates.update(time=source.time, source_time_venue_name=venue_name, source_time_venue_address=venue_address)
+                updates.update(
+                    time=source.time, source_time_venue_name=venue_name,
+                    source_time_venue_address=source.venue_address or venue_address,
+                    source_time_year=source.date_year,
+                )
                 applied.append("time")
 
         if source.description:
@@ -92,15 +100,37 @@ class EventEnrichmentService:
         return pending.model_copy(update=updates)
 
 
-def calendar_day(date: str) -> tuple[int, int] | str:
-    word_date = re.fullmatch(r"(\d{1,2})\s*([а-я]+)(?:\s+\d{4})?", date.casefold())
+def _calendar_parts(date: str) -> tuple[int, int, int | None] | None:
+    word_date = re.fullmatch(r"(\d{1,2})\s*([а-я]+)(?:\s+(\d{4}))?", date.casefold())
     if word_date and word_date[2] in MONTHS[1:]:
-        return int(word_date[1]), MONTHS.index(word_date[2])
-    for separator in (".", "/", "-"):
-        parts = date.split(separator)
-        if len(parts) in (2, 3) and all(part.isdecimal() for part in parts):
-            return int(parts[0]), int(parts[1])
-    return date
+        return int(word_date[1]), MONTHS.index(word_date[2]), int(word_date[3]) if word_date[3] else None
+    numeric = re.fullmatch(r"(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2,4}))?", date)
+    if numeric:
+        year = int(numeric[3]) if numeric[3] else None
+        if numeric[3] and len(numeric[3]) == 2:
+            year += 2000
+        return int(numeric[1]), int(numeric[2]), year
+    return None
+
+
+def same_event_date(first: str, second: str, *, known_year: int | None = None) -> bool:
+    left, right = _calendar_parts(first), _calendar_parts(second)
+    if not left or not right:
+        return first == second
+    expected_year = known_year or left[2]
+    return left[:2] == right[:2] and (not expected_year or not right[2] or expected_year == right[2])
+
+
+def same_venue_address(first: str, second: str, city: str) -> bool:
+    normalized = []
+    city_key = normalize_venue_key(bare_city(city))
+    for address in (first, second):
+        locality = address_city_prefix(address)
+        if locality and normalize_venue_key(bare_city(locality)) == city_key:
+            address = address.split(",", 1)[1]
+        key = normalize_venue_key(address)
+        normalized.append(re.sub(r"^ул(?:ица)?-", "", key))
+    return normalized[0] == normalized[1]
 
 
 def require_local_time(pending: PendingEvent) -> None:

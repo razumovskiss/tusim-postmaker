@@ -51,7 +51,8 @@ class Database:
                 agent_warnings_json TEXT NOT NULL DEFAULT '[]',
                 image_file_id TEXT NOT NULL, local_image_path TEXT NOT NULL,
                 status TEXT NOT NULL, caption_text TEXT,
-                verified_message_id INTEGER, edit_prompt_message_id INTEGER, verification_cleanup_json TEXT,
+                verified_message_id INTEGER, verification_caption_text TEXT,
+                edit_prompt_message_id INTEGER, verification_cleanup_json TEXT,
                 pending_preview_json TEXT, template_json TEXT,
                 workflow_message_ids_json TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL
@@ -90,6 +91,7 @@ class Database:
             "source_fields_json": "ALTER TABLE drafts ADD COLUMN source_fields_json TEXT NOT NULL DEFAULT '[]'",
             "workflow_message_ids_json": "ALTER TABLE drafts ADD COLUMN workflow_message_ids_json TEXT NOT NULL DEFAULT '[]'",
             "verified_message_id": "ALTER TABLE drafts ADD COLUMN verified_message_id INTEGER",
+            "verification_caption_text": "ALTER TABLE drafts ADD COLUMN verification_caption_text TEXT",
             "edit_prompt_message_id": "ALTER TABLE drafts ADD COLUMN edit_prompt_message_id INTEGER",
             "verification_cleanup_json": "ALTER TABLE drafts ADD COLUMN verification_cleanup_json TEXT",
             "pending_preview_json": "ALTER TABLE drafts ADD COLUMN pending_preview_json TEXT",
@@ -262,6 +264,7 @@ class Database:
         template = row["template_json"]
         return EventDraft(
             verified_message_id=row["verified_message_id"],
+            verification_caption_text=row["verification_caption_text"],
             verification_cleanup=VerificationCleanup.model_validate_json(cleanup) if cleanup else None,
             pending_preview=PreparedPreview.model_validate_json(preview) if preview else None,
             template=TemplateData.model_validate_json(template) if template else None,
@@ -286,7 +289,7 @@ class Database:
     async def claim_verified_preview(self, draft_id: str, message_id: int, caption: str | None = None) -> EventDraft | None:
         # The first recorded selection survives cleanup failures and restarts.
         await self.connection.execute(
-            """UPDATE drafts SET verified_message_id=?, caption_text=COALESCE(?,caption_text),
+            """UPDATE drafts SET verified_message_id=?, verification_caption_text=?,
             edit_prompt_message_id=NULL, updated_at=?
             WHERE id=? AND verified_message_id IS NULL AND status NOT IN (?,?)""",
             (message_id, caption, _now().isoformat(), draft_id,
@@ -298,10 +301,14 @@ class Database:
     async def append_draft_message(self, draft_id: str, message_id: int) -> None:
         await self.connection.execute(
             """UPDATE drafts SET workflow_message_ids_json=json_insert(workflow_message_ids_json, '$[#]', ?),
+            verification_cleanup_json=CASE
+                WHEN verification_cleanup_json IS NOT NULL AND status<>? AND verified_message_id<>?
+                THEN json_insert(verification_cleanup_json, '$.remaining_message_ids[#]', ?)
+                ELSE verification_cleanup_json END,
             updated_at=? WHERE id=? AND NOT EXISTS(
                 SELECT 1 FROM json_each(drafts.workflow_message_ids_json) WHERE value=?
             )""",
-            (message_id, _now().isoformat(), draft_id, message_id),
+            (message_id, DraftStatus.VERIFIED.value, message_id, message_id, _now().isoformat(), draft_id, message_id),
         )
         await self.connection.commit()
 
@@ -309,6 +316,23 @@ class Database:
         await self.connection.execute(
             "UPDATE drafts SET verification_cleanup_json=? WHERE id=?",
             (progress.model_dump_json(), draft_id),
+        )
+        await self.connection.commit()
+
+    async def release_verified_preview(self, draft_id: str, message_id: int) -> None:
+        await self.connection.execute(
+            """UPDATE drafts SET verified_message_id=NULL, verification_caption_text=NULL,
+            verification_cleanup_json=NULL, updated_at=?
+            WHERE id=? AND verified_message_id=? AND status<>?""",
+            (_now().isoformat(), draft_id, message_id, DraftStatus.VERIFIED.value),
+        )
+        await self.connection.commit()
+
+    async def finish_draft_verification(self, draft_id: str) -> None:
+        await self.connection.execute(
+            """UPDATE drafts SET status=?,caption_text=COALESCE(verification_caption_text, caption_text),
+            verification_caption_text=NULL, updated_at=? WHERE id=? AND verified_message_id IS NOT NULL""",
+            (DraftStatus.VERIFIED.value, _now().isoformat(), draft_id),
         )
         await self.connection.commit()
 
@@ -335,6 +359,14 @@ class Database:
             pending_preview_json=?, image_file_id=?, updated_at=? WHERE id=? AND status=?""",
             (preview.message_id, preview.model_dump_json(), file_id, _now().isoformat(),
              draft_id, DraftStatus.PENDING_DELIVERY.value),
+        )
+        await self.connection.commit()
+
+    async def forget_missing_preview(self, draft_id: str, message_id: int) -> None:
+        await self.connection.execute(
+            """UPDATE drafts SET pending_preview_json=json_set(pending_preview_json, '$.message_id', NULL),
+            updated_at=? WHERE id=? AND status=? AND json_extract(pending_preview_json, '$.message_id')=?""",
+            (_now().isoformat(), draft_id, DraftStatus.PENDING_DELIVERY.value, message_id),
         )
         await self.connection.commit()
 

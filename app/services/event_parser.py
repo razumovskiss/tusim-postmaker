@@ -21,12 +21,13 @@ DATE_RE = re.compile(
 
 def caption_url(text: str, entities: list[MessageEntity] | None = None) -> tuple[str, tuple[int, int]] | None:
     for entity in entities or ():
-        if entity.type != "url":
+        if entity.type not in {"url", "text_link"}:
             continue
         start = utf16_offset_to_python_index(text, entity.offset)
         end = utf16_offset_to_python_index(text, entity.offset + entity.length)
-        if URL_RE.fullmatch(text[start:end]):
-            return text[start:end], (start, end)
+        url = entity.url if entity.type == "text_link" else text[start:end]
+        if url and URL_RE.fullmatch(url):
+            return url, (start, end)
     match = URL_RE.search(text)
     if match:
         line_start = text.rfind("\n", 0, match.start()) + 1
@@ -51,7 +52,15 @@ class EventParser:
         spans: list[tuple[int, int]] = []
         link = caption_url(raw, entities)
         if link:
-            spans.append(link[1])
+            start, end = link[1]
+            line_start = raw.rfind("\n", 0, start) + 1
+            line_end = raw.find("\n", end)
+            if line_end == -1:
+                line_end = len(raw)
+            outside_link = raw[line_start:start] + raw[end:line_end]
+            if not any(char.isalnum() for char in outside_link):
+                start, end = line_start, line_end
+            spans.append((start, end))
         # A ticket link can itself contain dates, times and venue aliases.
         caption_text = self._remove_spans(raw, spans)
         date_match = DATE_RE.search(caption_text)

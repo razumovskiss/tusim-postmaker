@@ -21,6 +21,9 @@ class AllowedUserMiddleware(BaseMiddleware):
         self.database = database
         self._locks: weakref.WeakValueDictionary[tuple[int, int | str], asyncio.Lock] = weakref.WeakValueDictionary()
 
+    def draft_lock(self, user_id: int, draft_id: str) -> asyncio.Lock:
+        return self._locks.setdefault((user_id, draft_id), asyncio.Lock())
+
     async def __call__(
         self,
         handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
@@ -42,8 +45,7 @@ class AllowedUserMiddleware(BaseMiddleware):
         if isinstance(event, CallbackQuery):
             action, _, draft_id = (event.data or "").partition(":")
             if action in {"regen", "edit", "verify", "verify_retry", "delete", "deliver"} and draft_id:
-                lock = self._locks.setdefault((user.id, draft_id), asyncio.Lock())
-                async with lock:
+                async with self.draft_lock(user.id, draft_id):
                     return await handler(event, data)
             if (event.data or "").startswith(("source:", "venue:")):
                 job_id = await self.database.request_for_prompt(user.id, message.message_id)
@@ -52,13 +54,16 @@ class AllowedUserMiddleware(BaseMiddleware):
                     return None
         elif message.photo and data.get("raw_state") != "EventStates:waiting_template":
             job_id = message.message_id
-        elif message.reply_to_message and not (message.text or "").startswith("/"):
+        elif message.reply_to_message:
+            text = message.text or ""
             prompt_id = message.reply_to_message.message_id
-            if message.text:
+            retry_request = text.startswith("/retry_request") and text.split(maxsplit=1)[0].split("@", 1)[0] == "/retry_request"
+            if text.startswith("/") and not retry_request:
+                return await handler(event, data)
+            if text and not retry_request:
                 draft_id = await self.database.draft_for_edit_prompt(user.id, prompt_id)
                 if draft_id:
-                    lock = self._locks.setdefault((user.id, draft_id), asyncio.Lock())
-                    async with lock:
+                    async with self.draft_lock(user.id, draft_id):
                         if await self.database.draft_for_edit_prompt(user.id, prompt_id) != draft_id:
                             await message.answer("Это приглашение уже закрыто.")
                             return None

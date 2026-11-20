@@ -53,6 +53,16 @@ async def test_keeps_url_punctuation_on_its_own_line_and_in_telegram_url_entity(
 
 
 @pytest.mark.asyncio
+async def test_reads_a_hidden_ticket_link_after_an_emoji(venue_service):
+    url = "https://qtickets.ru/event/test?q=exact!"
+    lead = "🎸 "
+    entity = MessageEntity(type="text_link", offset=utf16_length(lead), length=utf16_length("Билеты"), url=url)
+    parsed = await EventParser(venue_service).parse(f"{lead}Билеты", entities=[entity])
+    assert parsed.event_url == url
+    assert parsed.artist is None
+
+
+@pytest.mark.asyncio
 async def test_keeps_unknown_venue_for_address_dialogue(venue_service):
     parser = EventParser(venue_service)
 

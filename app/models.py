@@ -65,6 +65,7 @@ class PendingEvent(BaseModel):
     source_time_needs_confirmation: bool = False
     source_time_venue_name: str | None = None
     source_time_venue_address: str | None = None
+    source_time_year: int | None = None
     venue_save_decided: bool = True
     age_restriction: str | None = None
     workflow_message_ids: list[int] = Field(default_factory=list)
@@ -105,6 +106,7 @@ class EventDraft(BaseModel):
     pending_preview: PreparedPreview | None = None
     template: TemplateData | None = None
     verified_message_id: int | None = None
+    verification_caption_text: str | None = None
     verification_cleanup: VerificationCleanup | None = None
     caption_text: str | None = None
     workflow_message_ids: list[int] = Field(default_factory=list)

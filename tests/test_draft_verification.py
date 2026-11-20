@@ -159,16 +159,16 @@ async def test_verification_skips_expired_message_and_retries_only_remaining_wor
     assert stored.verified_message_id == 99
     assert stored.verification_cleanup.has_undeletable_messages
     if transient:
-        assert stored.status != DraftStatus.VERIFIED and bot.edits == []
+        assert stored.status != DraftStatus.VERIFIED and bot.edits == [(42, 99, None)]
         assert stored.verification_cleanup.remaining_message_ids == [12, 100]
-        assert primary.answers == [("Не всё удалилось — нажми «Проверено» ещё раз", True)]
+        assert primary.answers == [("Не всё удалилось. Используй /retry_verification.", True)]
         bot.deletions.clear()
         retry = FakeCallback(FakeMessage(message_id=100, chat_id=42))
         await _finalize_draft(retry, bot, database, draft.id)
         assert bot.deletions == [(42, [12, 100])]
     else:
         retry = primary
-    assert bot.edits == [(42, 99, None)]
+    assert bot.edits == [(42, 99, None)] * (2 if transient else 1)
     assert retry.answers == [("Превью сохранено. Telegram не дал удалить часть старых сообщений.", True)]
     stored = await database.get_draft(draft.id)
     assert stored.status == DraftStatus.VERIFIED
@@ -196,7 +196,7 @@ async def test_retry_skips_already_deleted_batches(database):
     await _finalize_draft(callback, bot, database, draft.id)
     await _finalize_draft(callback, bot, database, draft.id)
     assert bot.deletions == [(42, message_ids[:100]), (42, message_ids[100:]), (42, message_ids[100:])]
-    assert bot.edits == [(42, 99, None)]
+    assert bot.edits == [(42, 99, None), (42, 99, None)]
 
 
 @pytest.mark.asyncio
@@ -238,8 +238,8 @@ async def test_finalize_retries_with_the_original_preview_even_after_restart(dat
     failing_bot = FailingBot()
     await _finalize_draft(callback, failing_bot, database, draft.id)  # type: ignore[arg-type]
 
-    assert failing_bot.edits == []
-    assert callback.answers == [("Не всё удалилось — нажми «Проверено» ещё раз", True)]
+    assert failing_bot.edits == [(42, 99, None)]
+    assert callback.answers == [("Не всё удалилось. Используй /retry_verification.", True)]
     stored = await database.get_draft(draft.id)
     assert stored is not None
     assert stored.status is DraftStatus.READY
