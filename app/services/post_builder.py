@@ -8,6 +8,8 @@ from aiogram.types import MessageEntity
 from app.agent.schemas import MIN_DESCRIPTION_WORDS
 from app.models import DEFAULT_CITY, EventDraft, RichFragment, StoredEntity, TemplateData
 from app.services.entities import rebase_entities, telegram_entities, utf16_length
+from app.services.event_address import city_display_name, city_key, normalize_venue_key, same_venue_address
+from app.services.source_events import same_event_date
 
 
 INFO_LABELS = ("Дата", "Время", "Место", "Адрес площадки")
@@ -26,13 +28,13 @@ def _description_with_exclamation(description: str) -> str:
 
 
 def _header_suffix(draft: EventDraft, template: TemplateData) -> str:
-    city = draft.city.casefold()
-    if city == DEFAULT_CITY.casefold():
+    city = city_key(draft.city)
+    if city == city_key(DEFAULT_CITY):
         return template.header.suffix
     if city == "иркутск":
         return " В ИРКУТСКЕ!"
     # Editor assignments can contain arbitrary place names.
-    return f" — {draft.city.upper()}!"
+    return f" — {city_display_name(draft.city).upper()}!"
 
 
 class CaptionTooLongError(ValueError):
@@ -161,10 +163,16 @@ class PostBuilder:
                 return None
             values.append(value.strip())
         date, time, venue_name, venue_address = values
-        event = draft.model_copy(update={
+        facts = {
             "artist": artist, "date": date, "time": time, "venue_name": venue_name,
             "venue_address": venue_address, "description": description.strip(),
-        })
+        }
+        if (normalize_venue_key(artist) != normalize_venue_key(draft.artist)
+                or not same_event_date(date, draft.date) or time != draft.time
+                or normalize_venue_key(venue_name) != normalize_venue_key(draft.venue_name)
+                or not same_venue_address(venue_address, draft.venue_address, draft.city)):
+            facts.update(source_description=None, source_fetched_at=None, source_fields=[], age_restriction=None)
+        event = draft.model_copy(update=facts)
         return ManualCaption(event, header + separator + info + info_separator, text[before_tickets:])
 
     def replace_manual_description(self, caption: ManualCaption, description: str, template: TemplateData) -> BuiltPost:

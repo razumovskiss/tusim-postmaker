@@ -11,7 +11,7 @@ _STREET_MARKER = re.compile(
     r"|площадь|наб|набережная|шоссе)(?=\s|$))", re.IGNORECASE,
 )
 _ADMIN_AREA = re.compile(
-    r"\b(?:район\w*|р[-‐‑–]н|микрорайон\w*|мкр|квартал\w*|округ\w*|область|край|республика"
+    r"\b(?:район\w*|р[-‐‑–]н|микрорайон\w*|мкр|квартал\w*|округ\w*|область|обл|край|республика"
     r"|жилмассив|жилой\s+массив|жилой\s+комплекс)\b", re.IGNORECASE,
 )
 _VENUE_COMPONENT = re.compile(r"\b(?:дк|клуб|театр|дворец|сцена|зал|этаж\w*|офис\w*|корпус\w*|подъезд\w*)\b", re.IGNORECASE)
@@ -30,7 +30,11 @@ def normalize_venue_key(value: str) -> str:
 
 
 def city_key(value: str | None) -> str:
-    return normalize_venue_key(_CITY_PREFIX.sub("", value.strip())) if value else ""
+    return normalize_venue_key(city_display_name(value or ""))
+
+
+def city_display_name(value: str) -> str:
+    return _CITY_PREFIX.sub("", unicodedata.normalize("NFKC", value).strip()).strip()
 
 
 @dataclass(frozen=True)
@@ -49,7 +53,9 @@ def parse_address(address: str, *, locality: str | None = None, venue_name: str 
         )
 
     raw_parts = [part.strip() for part in address.split(",") if part.strip()]
-    parts = [part for part in raw_parts if not _COUNTRY_OR_POSTCODE.fullmatch(part)]
+    parts = [part for part in raw_parts if not _COUNTRY_OR_POSTCODE.fullmatch(part)
+             and not (_ADMIN_AREA.search(part) and not (_STREET_MARKER.search(part) or part.casefold().startswith("ориентир:")))]
+    has_geography = len(parts) < len(raw_parts)
     if parts and (marker := _STREET_MARKER.search(parts[0])) and marker.start():
         prefix, street = parts[0][:marker.start()].strip(), parts[0][marker.start():].strip()
         if looks_like_city(_CITY_PREFIX.sub("", prefix)):
@@ -63,32 +69,48 @@ def parse_address(address: str, *, locality: str | None = None, venue_name: str 
             cities.setdefault(key, part)
     remaining = [part for part in parts if city_key(part) not in cities]
 
-    possible_city = None
-    if len(remaining) >= 3 and looks_like_city(remaining[-1]) and _HOUSE_NUMBER.fullmatch(remaining[-2]):
-        found = remaining.pop()
-        if any(_STREET_MARKER.search(part) for part in remaining[:-1]):
-            cities.setdefault(city_key(found), found)
-        else:
-            possible_city = found
-    elif len(remaining) >= 2 and looks_like_city(remaining[0]) and (
-        _STREET_MARKER.search(remaining[1]) or (len(remaining) >= 3 and _HOUSE_NUMBER.fullmatch(remaining[-1]))
+    candidates = {}
+    marked_street = next((index for index, part in enumerate(remaining) if _STREET_MARKER.search(part)), None)
+    has_marked_street = marked_street is not None
+    if marked_street:
+        for index in range(marked_street - 1, -1, -1):
+            if looks_like_city(remaining[index]):
+                found = remaining.pop(index)
+                candidates.setdefault(city_key(found), found)
+    if len(remaining) >= 2 and looks_like_city(remaining[0]) and (
+        _STREET_MARKER.search(remaining[1])
+        or (_HOUSE_AT_END.search(remaining[1]) and not _HOUSE_NUMBER.fullmatch(remaining[1]))
+        or (len(remaining) >= 3 and looks_like_city(remaining[1]) and _HOUSE_NUMBER.fullmatch(remaining[2]))
     ):
-        possible_city = remaining.pop(0)
-    elif len(remaining) >= 2 and looks_like_city(remaining[-1]) and _HOUSE_AT_END.search(remaining[-2]):
-        possible_city = remaining.pop()
-    elif len(remaining) >= 2 and looks_like_city(remaining[0]) and _HOUSE_AT_END.search(remaining[1]):
-        possible_city = remaining.pop(0)
-    elif len(remaining) == 1 and len(raw_parts) > len(parts) and looks_like_city(remaining[0]):
-        possible_city = remaining.pop()
+        found = remaining.pop(0)
+        candidates[city_key(found)] = found
+    index = len(remaining) - 1
+    while index > 0:
+        if _UNIT_MARKER.match(remaining[index]):
+            index -= 1
+            continue
+        previous = remaining[index - 1]
+        if not (looks_like_city(remaining[index]) and (_HOUSE_AT_END.search(previous) or has_marked_street)):
+            break
+        found = remaining.pop(index)
+        evidence = cities if has_marked_street and _HOUSE_NUMBER.fullmatch(previous) else candidates
+        evidence[city_key(found)] = found
+        index -= 1
+    if len(remaining) == 1 and has_geography and looks_like_city(remaining[0]):
+        found = remaining.pop()
+        candidates[city_key(found)] = found
+    if len(cities.keys() | candidates.keys()) > 1:
+        cities.update(candidates)
+        candidates.clear()
 
     street = None
     if any(
         re.search(r"[^\W\d_]", part) and not _HOUSE_NUMBER.fullmatch(part)
-        and (not _ADMIN_AREA.search(part) or _STREET_MARKER.search(part))
+        and (not _ADMIN_AREA.search(part) or _STREET_MARKER.search(part) or part.casefold().startswith("ориентир:"))
         for part in remaining
     ):
         street = ", ".join(remaining)
-    return AddressParts(tuple(cities.values()), possible_city, street)
+    return AddressParts(tuple(cities.values()), next(iter(candidates.values()), None), street)
 
 
 def is_complete_address(parts: AddressParts) -> bool:

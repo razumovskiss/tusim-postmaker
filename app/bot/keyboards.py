@@ -22,15 +22,19 @@ def draft_keyboard(draft_id: str, *, allow_regeneration: bool = True) -> InlineK
     )
 
 
-def delivery_retry_keyboard(draft_id: str, *, generation: bool = False, correction: bool = False) -> InlineKeyboardMarkup:
-    if correction:
+def delivery_retry_keyboard(
+    draft_id: str, *, generation: bool = False, correction: bool = False, needs_photo: bool = False,
+) -> InlineKeyboardMarkup:
+    if needs_photo:
+        action = InlineKeyboardButton(text="Заменить афишу", callback_data=f"poster:{draft_id}")
+    elif correction:
         action = InlineKeyboardButton(text="Исправить подпись", callback_data=f"edit:{draft_id}")
     else:
         action = InlineKeyboardButton(
             text="Повторить генерацию" if generation else "Повторить отправку", callback_data=f"deliver:{draft_id}",
         )
     rows = [[action]]
-    if generation or correction:
+    if generation or correction or needs_photo:
         rows.append([InlineKeyboardButton(text="🗑 Удалить черновик", callback_data=f"delete:{draft_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 

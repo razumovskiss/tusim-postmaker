@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 from aiogram.types import MessageEntity
 
 from app.models import ParsedCaption
 from app.services.entities import utf16_offset_to_python_index
-from app.services.source_events import is_calendar_date, is_event_source_url, is_supported_source_url
+from app.services.source_events import (
+    QTICKETS_DOORS, QTICKETS_DOORS_AFTER_TIME, is_calendar_date, is_event_source_url, is_supported_source_url,
+)
 from app.services.venue_service import VenueService
 
 
@@ -23,6 +26,58 @@ DATE_RE = re.compile(
     r"|(?<!\d)(?:0?[1-9]|[12]\d|3[01])[./-](?:0?[1-9]|1[0-2])(?:[./-]\d{2,4})?(?!\d)",
     re.IGNORECASE,
 )
+EDITOR_CLOCK_RE = re.compile(r"(?<![\d.])(?P<hour>[01]?\d|2[0-3])(?P<separator>[:.])(?P<minute>[0-5]\d)(?!\d|[./-]\d)")
+CLOCK_ROLE_RE = re.compile(
+    rf"\b(?:(?P<door>{QTICKETS_DOORS})|время(?:\s+начала)?|начало(?:\s+концерта)?|старт)"
+    r"[ \t]*[:—–-]?[ \t]*(?:(?:в|с)[ \t]+)?$", re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class EditorSchedule:
+    date: str | None
+    time: str | None
+    needs_time: bool
+    spans: list[tuple[int, int]]
+
+
+def parse_editor_schedule(text: str) -> EditorSchedule:
+    dates = list(DATE_RE.finditer(text))
+    consumed_dates = set()
+    times = set()
+    spans = []
+    for clock in EDITOR_CLOCK_RE.finditer(text):
+        if spans and clock.start() < spans[-1][1]:
+            continue
+        role = CLOCK_ROLE_RE.search(text[:clock.start()])
+        matching_date = next((date for date in dates if date.span() == clock.span()), None)
+        if matching_date and not role:
+            # A dotted clock that also looks like a date needs a preceding date or a time label.
+            earlier_date = any(date not in consumed_dates and date.end() <= clock.start()
+                               and re.fullmatch(r"[\s,;—–-]*(?:в\s+)?", text[date.end():clock.start()], re.IGNORECASE)
+                               for date in dates)
+            if not earlier_date:
+                continue
+        if matching_date:
+            consumed_dates.add(matching_date)
+        suffix = QTICKETS_DOORS_AFTER_TIME.match(text, clock.start())
+        time = f"{int(clock['hour']):02d}:{clock['minute']}"
+        door = (role and role["door"]) or (suffix and (not suffix["entry"] or suffix["entry"].zfill(5) == time))
+        if not door:
+            times.add(time)
+        start = role.start() if role else clock.start()
+        preposition = re.search(r"\b(?:в|с)[ \t]+$", text[:start], re.IGNORECASE)
+        spans.append((preposition.start() if preposition else start, suffix.end() if suffix else clock.end()))
+
+    needs_time = bool(spans) and len(times) != 1
+    date = next((match for match in dates if match not in consumed_dates), None)
+    if date:
+        spans.append(date.span())
+    # Conjunctions between two removed clocks belong to the schedule, too.
+    ordered = sorted(spans)
+    spans.extend((left[1], right[0]) for left, right in zip(ordered, ordered[1:])
+                 if re.fullmatch(r"[\s,;—–-]*(?:и|или)[\s,;—–-]*", text[left[1]:right[0]], re.IGNORECASE))
+    return EditorSchedule(date[0] if date else None, next(iter(times)) if len(times) == 1 else None, needs_time, spans)
 
 
 def caption_links(
@@ -89,13 +144,10 @@ class EventParser:
                 empty_link_lines.append((line_start, line_end))
         spans.extend(empty_link_lines)
         caption_text = self._remove_spans(caption_text, empty_link_lines)
-        date_match = DATE_RE.search(caption_text)
-        date = date_match.group(0).strip() if date_match else None
+        schedule = parse_editor_schedule(caption_text)
+        date = schedule.date
         invalid_date = date is not None and not is_calendar_date(date)
-        time_match = TIME_RE.search(caption_text)
-        for match in (date_match, time_match):
-            if match:
-                spans.append(match.span())
+        spans.extend(schedule.spans)
 
         venues = self._venues.for_city(city) if city else self._venues
         venue_result = await venues.find_in_text(caption_text)
@@ -108,7 +160,7 @@ class EventParser:
             spans.append(venue_span)
 
         stripped = self._remove_spans(raw, spans)
-        lines = [re.sub(r"\s+", " ", line).strip(" ,;|-–") for line in stripped.splitlines()]
+        lines = [re.sub(r"\s+", " ", line).strip(" ,;:|-–—.") for line in stripped.splitlines()]
         lines = [line for line in lines if line]
         artist: str | None = None
         if venue or unknown_venue_name:
@@ -123,8 +175,9 @@ class EventParser:
             artist=artist,
             date=date if not invalid_date else None,
             invalid_date=invalid_date,
-            time=time_match.group(0) if time_match else self._default_time,
-            time_explicit=time_match is not None,
+            time=schedule.time or self._default_time,
+            time_explicit=schedule.time is not None,
+            time_needs_confirmation=schedule.needs_time,
             event_url=choose_event_url(links),
             venue=venue,
             unknown_venue_name=unknown_venue_name,

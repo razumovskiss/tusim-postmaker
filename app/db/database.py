@@ -10,6 +10,7 @@ from weakref import WeakValueDictionary
 import aiosqlite
 
 from app.models import DEFAULT_CITY, DraftStatus, EventDraft, PendingEvent, PreparedPreview, TemplateData, Venue, VerificationCleanup
+from app.services.event_address import city_display_name, city_key
 
 
 def _now() -> datetime:
@@ -121,6 +122,7 @@ class Database:
             WHERE workflow_message_ids_json='[]' AND telegram_message_id IS NOT NULL"""
         )
         await self._migrate_legacy_previews(columns)
+        await self._migrate_city_keys()
         if "age_restriction" in columns:
             await self.connection.execute(
                 """UPDATE drafts SET age_restriction=NULL WHERE age_restriction IS NOT NULL
@@ -168,19 +170,52 @@ class Database:
                     )"""
                 )
         await self.connection.execute("INSERT INTO settings (key,value) VALUES ('root_preview_migration','1')")
+
+    async def _migrate_city_keys(self) -> None:
+        marker = "normalized_city_keys"
+        cursor = await self.connection.execute("SELECT 1 FROM settings WHERE key=?", (marker,))
+        if await cursor.fetchone():
+            return
+        names = await (await self.connection.execute("SELECT display_name FROM cities ORDER BY rowid")).fetchall()
+        editors = await self.list_editors()
+        rows = await (await self.connection.execute("SELECT city,payload FROM city_venues ORDER BY rowid")).fetchall()
+        display_names = {city_key(DEFAULT_CITY): DEFAULT_CITY}
+        for name in [*(row[0] for row in names), *(city for _, city in editors), *(row[0] for row in rows)]:
+            display_names.setdefault(city_key(name), city_display_name(name))
+        await self.connection.execute("DELETE FROM cities")
+        await self.connection.executemany("INSERT INTO cities VALUES (?,?)", display_names.items())
+        await self.connection.executemany("UPDATE editors SET city=? WHERE user_id=?", (
+            (display_names[city_key(city)], user_id) for user_id, city in editors
+        ))
+        await self.connection.execute("DELETE FROM city_venues")
+        seen: dict[str, set[str]] = {}
+        for row in rows:
+            key = city_key(row["city"])
+            if row["payload"] in seen.setdefault(key, set()):
+                continue
+            seen[key].add(row["payload"])
+            venue = Venue.model_validate_json(row["payload"])
+            base_key = venue.key
+            suffix = 1
+            while not await self._insert_city_venue(key, venue):
+                suffix += 1
+                venue = venue.model_copy(update={"key": f"{base_key}-{suffix}"})
+        await self.connection.execute("INSERT INTO settings (key,value) VALUES (?,'1')", (marker,))
+
     async def editor_city(self, user_id: int) -> str | None:
         async with self.connection.execute("SELECT city FROM editors WHERE user_id=?", (user_id,)) as cursor:
             row = await cursor.fetchone()
         return row["city"] if row else None
 
     async def canonical_city(self, name: str) -> str:
-        if name.casefold() == DEFAULT_CITY.casefold():
+        key = city_key(name)
+        if key == city_key(DEFAULT_CITY):
             return DEFAULT_CITY
         async with self.connection.execute(
             """INSERT INTO cities VALUES (?,?)
             ON CONFLICT(normalized_name) DO UPDATE SET normalized_name=excluded.normalized_name
             RETURNING display_name""",
-            (name.casefold(), name),
+            (key, city_display_name(name)),
         ) as cursor:
             row = await cursor.fetchone()
         await self.connection.commit()
@@ -190,6 +225,7 @@ class Database:
         if city is None:
             await self.connection.execute("DELETE FROM editors WHERE user_id=?", (user_id,))
         else:
+            city = await self.canonical_city(city)
             await self.connection.execute(
                 "INSERT INTO editors VALUES (?,?) ON CONFLICT(user_id) DO UPDATE SET city=excluded.city",
                 (user_id, city),
@@ -224,24 +260,28 @@ class Database:
         await self.connection.commit()
 
     async def list_city_venues(self, city: str) -> list[Venue]:
-        if city == DEFAULT_CITY:
+        key = city_key(city)
+        if key == city_key(DEFAULT_CITY):
             return await self.list_venues()
         async with self.connection.execute(
-            "SELECT payload FROM city_venues WHERE city=? ORDER BY key", (city,)
+            "SELECT payload FROM city_venues WHERE city=? ORDER BY key", (key,)
         ) as cursor:
             return [Venue.model_validate_json(row["payload"]) for row in await cursor.fetchall()]
 
     async def insert_city_venue(self, city: str, venue: Venue) -> bool:
-        params = (city, venue.key, venue.model_dump_json())
+        inserted = await self._insert_city_venue(city_key(city), venue)
+        await self.connection.commit()
+        return inserted
+
+    async def _insert_city_venue(self, key: str, venue: Venue) -> bool:
+        params = (key, venue.key, venue.model_dump_json())
         sql = "INSERT OR IGNORE INTO city_venues VALUES (?,?,?)"
-        if city == DEFAULT_CITY:
+        if key == city_key(DEFAULT_CITY):
             now = _now().isoformat()
             sql = "INSERT OR IGNORE INTO venues VALUES (?,?,?,?,?,?)"
             params = (venue.key, venue.name, venue.address, json.dumps(venue.aliases), now, now)
         async with self.connection.execute(sql, params) as cursor:
-            inserted = cursor.rowcount == 1
-        await self.connection.commit()
-        return inserted
+            return cursor.rowcount == 1
 
     async def seed_venues(self, venues: list[Venue]) -> None:
         now = _now().isoformat()
@@ -351,10 +391,11 @@ class Database:
         )
         await self.connection.commit()
 
-    async def draft_for_edit_prompt(self, user_id: int, message_id: int) -> str | None:
+    async def draft_for_edit_prompt(self, user_id: int, message_id: int, *, photo: bool = False) -> str | None:
         async with self.connection.execute(
-            "SELECT id FROM drafts WHERE telegram_user_id=? AND edit_prompt_message_id=?",
-            (user_id, message_id),
+            """SELECT id FROM drafts WHERE telegram_user_id=? AND edit_prompt_message_id=?
+            AND COALESCE(json_extract(pending_preview_json, '$.needs_photo'), 0)=?""",
+            (user_id, message_id, photo),
         ) as cursor:
             row = await cursor.fetchone()
             return row["id"] if row else None
@@ -458,6 +499,23 @@ class Database:
             """UPDATE drafts SET pending_preview_json=json_set(pending_preview_json, '$.needs_correction', json('true')),
             updated_at=? WHERE id=? AND status=?""",
             (_now().isoformat(), draft_id, DraftStatus.PENDING_DELIVERY.value),
+        )
+        await self.connection.commit()
+
+    async def require_replacement_poster(self, draft_id: str) -> None:
+        await self.connection.execute(
+            """UPDATE drafts SET pending_preview_json=json_set(pending_preview_json, '$.needs_photo', json('true')),
+            updated_at=? WHERE id=? AND status=?""",
+            (_now().isoformat(), draft_id, DraftStatus.PENDING_DELIVERY.value),
+        )
+        await self.connection.commit()
+
+    async def replace_preview_poster(self, draft_id: str, file_id: str, path: Path) -> None:
+        await self.connection.execute(
+            """UPDATE drafts SET image_file_id=?, local_image_path=?, edit_prompt_message_id=NULL,
+            pending_preview_json=json_remove(pending_preview_json, '$.needs_photo'), updated_at=?
+            WHERE id=? AND status=?""",
+            (file_id, str(path), _now().isoformat(), draft_id, DraftStatus.PENDING_DELIVERY.value),
         )
         await self.connection.commit()
 

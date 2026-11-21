@@ -65,3 +65,29 @@ async def test_custom_venue_identity_uses_normalized_name_address_and_city(venue
     assert different.key != first.key
     assert len(await city.list_venues()) == 2
     assert await venue_service.for_city("Томск").list_venues() == [other_city]
+
+
+@pytest.mark.asyncio
+async def test_city_aliases_reuse_default_and_migrate_preexisting_directories(database):
+    saved = Venue(key="club", name="Клуб", address="улица Ленина, 1")
+    alias = saved.model_copy(update={"address": "улица Ленина, 2"})
+    rostov = saved.model_copy(update={"address": "улица Мира, 1"})
+    await database.connection.execute("DELETE FROM settings WHERE key='normalized_city_keys'")
+    await database.connection.executemany("INSERT OR REPLACE INTO cities VALUES (?,?)", [
+        ("иркутск", "Иркутск"), ("г. иркутск", "г. Иркутск"),
+    ])
+    await database.connection.execute("INSERT INTO editors VALUES (1,'г. Иркутск')")
+    await database.connection.executemany("INSERT INTO city_venues VALUES (?,?,?)", [
+        ("Иркутск", saved.key, saved.model_dump_json()), ("г. Иркутск", alias.key, alias.model_dump_json()),
+        ("г. Ростов-на-Дону", rostov.key, rostov.model_dump_json()),
+    ])
+    await database.connection.commit()
+    await database.initialize()
+    await database.initialize()
+    assert await database.canonical_city("г. РОСТОВ–НА–ДОНУ") == "Ростов-на-Дону"
+    assert await database.list_city_venues("Ростов-на-Дону") == [rostov]
+    assert await database.list_city_venues("г. Ростов-на-Дону") == [rostov]
+    assert await database.editor_city(1) == "Иркутск"
+    venues = await database.list_city_venues("г. ИРКУТСК")
+    assert {venue.address for venue in venues} == {saved.address, alias.address}
+    assert len({venue.key for venue in venues}) == 2

@@ -32,6 +32,7 @@ class ParsedCaption(BaseModel):
     invalid_date: bool = False
     time: str = "19:00"
     time_explicit: bool = False
+    time_needs_confirmation: bool = False
     event_url: str | None = None
     venue: Venue | None = None
     unknown_venue_name: str | None = None
@@ -52,6 +53,7 @@ class PendingEvent(BaseModel):
     artist: str | None = None
     date: str | None = None
     invalid_date: bool = False
+    time_needs_confirmation: bool = False
     source_notice: str | None = None
     time: str = "19:00"
     venue_key: str | None = None
@@ -146,6 +148,7 @@ class PreparedPreview(BaseModel):
     manual: bool = False
     allow_regeneration: bool = True
     needs_correction: bool = False
+    needs_photo: bool = False
 
 
 class RichFragment(BaseModel):

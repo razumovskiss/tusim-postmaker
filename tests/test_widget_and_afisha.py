@@ -5,7 +5,7 @@ import pytest
 
 from app.models import PendingEvent
 from app.services.event_enrichment import EventEnrichmentService, source_confirmation_text
-from app.services.source_events import SourceEventClient, SourcePageError, SourceSessionUnavailable, parse_event_page
+from app.services.source_events import SourceEventClient, SourcePageError, SourceSessionUnavailable, matches_afisha_session, parse_event_page
 
 
 AFISHA_URL = "https://www.afisha.ru/concert/test/"
@@ -118,6 +118,49 @@ def test_afisha_structured_event_without_schedule_and_blocked_page():
     event, = parse_event_page(AFISHA_URL, html)
     assert (event.artist, event.date, event.time, event.venue_address) == ("Тест", "17 января", "00:30", None)
     assert parse_event_page(AFISHA_URL, '<meta property="og:title" content="Один момент…">') == []
+
+
+def afisha_session_page(start, *, items=(), host="", zone=None):
+    return afisha_page([{
+        "Name": "Тест", "Place": {"Name": "Клуб", "Address": "улица Ленина, 1", "timeZone": zone},
+        "Sessions": [{"DateTime": start, "Url": host + "/concert/test/?priorityDates=session"}],
+    }], items)
+
+
+@pytest.mark.parametrize("duplicate_status, expected", [
+    ("EventCancelled", "eventcancelled"), ("EventScheduled", "conflicting"),
+])
+def test_afisha_keeps_status_even_when_optional_details_are_ambiguous(duplicate_status, expected):
+    start = "2026-11-21T19:00:00+08:00"
+    item = {"@type": "MusicEvent", "name": "Тест", "startDate": start, "location": {"name": "Клуб"},
+            "eventStatus": "EventCancelled"}
+    html = afisha_session_page(start, items=[item, {**item, "eventStatus": duplicate_status}])
+    event, = parse_event_page(AFISHA_URL, html)
+    assert event.event_status == expected and event.artist is None
+
+
+def test_afisha_selector_must_match_schedule_and_allowed_host():
+    url = AFISHA_URL + "?priorityDates=session"
+    original = afisha_session_page("2026-11-21T19:00:00+08:00")
+    expected, = parse_event_page(url, original)
+    assert matches_afisha_session(url, [expected], expected)
+    for changed in ("2026-11-22T19:00:00+08:00", "2027-11-21T19:00:00+08:00", "2026-11-21T21:00:00+08:00"):
+        assert not matches_afisha_session(url, parse_event_page(url, afisha_session_page(changed)), expected)
+    with pytest.raises(SourceSessionUnavailable):
+        parse_event_page(url, afisha_session_page("2026-11-21T19:00:00+08:00", host="https://example.org"))
+
+
+@pytest.mark.parametrize(("start", "zone", "date", "time"), [
+    ("2026-11-21T17:30:00Z", "Asia/Irkutsk", "22 ноября", "01:30"),
+    ("2026-11-21T17:30:00Z", None, None, None),
+    ("2026-11-21t19:30:00+08:00", None, "21 ноября", "19:30"),
+])
+@pytest.mark.parametrize("embedded", [True, False])
+def test_afisha_uses_local_schedule_or_asks_when_zone_is_unknown(start, zone, date, time, embedded):
+    item = {"@type": "MusicEvent", "name": "Тест", "startDate": start, "location": {"name": "Клуб", "timeZone": zone}}
+    html = afisha_session_page(start, zone=zone) if embedded else afisha_page([], [item])
+    event, = parse_event_page(AFISHA_URL, html)
+    assert (event.date, event.time, event.time_needs_confirmation) == (date, time, time is None)
 
 
 @pytest.fixture

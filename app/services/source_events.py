@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from html import unescape
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import aiohttp
@@ -365,28 +365,50 @@ def _merge_qtickets_metadata(structured: SourceEvent, metadata: SourceEvent) -> 
 
 
 def _qtickets_sessions(scripts: list[str], url: str) -> list[SourceEvent]:
-    sessions: dict[tuple[object, ...], SourceEvent] = {}
+    sessions: dict[tuple[object, ...], list[SourceEvent]] = {}
     for index, item in enumerate(_json_ld_events(scripts)):
         event = _json_ld_event(item, "qtickets", url)
         if not event.useful_fields():
             continue
         # A raw timestamp still distinguishes records whose local clock is unresolved.
         start = (event.date_year, event.date, event.time) if event.time else _parse_start(item.get("startDate"))
-        key = (
-            start, normalize_venue_key(event.artist or ""), normalize_venue_key(event.venue_name or ""),
-            normalize_venue_key(event.venue_address or ""), city_key(event.venue_city),
-            city_key(event.venue_city_candidate), event.venue_city_conflicts,
-        ) if start and event.artist and event.venue_name else (index,)
-        previous = sessions.get(key)
-        if previous is None:
-            sessions[key] = event
-            continue
-        statuses = {previous.event_status, event.event_status} - {None}
-        if len(statuses) > 1:
-            sessions[key] = previous.model_copy(update={"event_status": "conflicting"})
-        elif statuses and not previous.event_status:
-            sessions[key] = previous.model_copy(update={"event_status": event.event_status})
-    return list(sessions.values())
+        key = (index,)
+        if start and event.artist and event.venue_name:
+            key = (start, normalize_venue_key(event.artist), normalize_venue_key(event.venue_name))
+        sessions.setdefault(key, []).append(event)
+    return [event for variants in sessions.values() for event in _merge_session_addresses(variants)]
+
+
+def _session_status(events: list[SourceEvent]) -> str | None:
+    statuses = {event.event_status for event in events if event.event_status}
+    return "conflicting" if len(statuses) > 1 else next(iter(statuses), None)
+
+
+def _session_location(event: SourceEvent) -> tuple[str, tuple[str, ...]]:
+    cities = tuple(sorted({city_key(city) for city in (
+        event.venue_city, event.venue_city_candidate, *event.venue_city_conflicts,
+    ) if city}))
+    address = parse_address(event.venue_address or "", venue_name=event.venue_name)
+    return normalize_venue_key(address.street or event.venue_address or ""), cities
+
+
+def _merge_session_addresses(variants: list[SourceEvent]) -> list[SourceEvent]:
+    places: dict[tuple[str, tuple[str, ...]], list[SourceEvent]] = {}
+    for event in variants:
+        places.setdefault(_session_location(event), []).append(event)
+    for location in sorted(places, key=lambda key: -sum(map(bool, key))):
+        events = places[location]
+        address, cities = location
+        richer = [key for key in places if key != location
+                  and (not address or address == key[0]) and (not cities or cities == key[1])]
+        if len(richer) == 1:
+            places[richer[0]].extend(places.pop(location))
+        elif len(richer) > 1:
+            status = _session_status(events)
+            if status and status != "eventscheduled":
+                return [events[0].model_copy(update={"event_status": "conflicting"})]
+            del places[location]
+    return [events[0].model_copy(update={"event_status": _session_status(events)}) for events in places.values()]
 
 
 def _json_ld_events(scripts: list[str]) -> Iterator[dict[str, Any]]:
@@ -410,13 +432,11 @@ def _json_ld_event(item: dict[str, Any], provider: str, url: str) -> SourceEvent
     location = location if isinstance(location, dict) else {}
     start_date = start_time = year = None
     needs_time = False
-    if provider == "qtickets":
-        zone = _string(location.get("timeZone") or location.get("timezone") or item.get("timeZone") or item.get("timezone"))
-        start_date, start_time, year = _format_start(item.get("startDate"), utc_zone=zone, require_local_time=True)
-        parsed_start = _parse_start(item.get("startDate"))
-        needs_time = bool(parsed_start and parsed_start[1] and start_time is None)
-    elif provider != "yandex_afisha":
-        start_date, start_time, year = _format_start(item.get("startDate"))
+    if provider != "yandex_afisha":
+        start = item.get("startDate")
+        zone = _event_timezone(location, item)
+        start_date, start_time, year = _format_start(start, utc_zone=zone, require_local_time=True)
+        needs_time = _unresolved_clock(start, start_time)
     address = location.get("address")
     venue_name = _string(location.get("name"))
     description = _plain_text(item.get("description"))
@@ -478,7 +498,12 @@ def _afisha_sessions(
 ) -> list[SourceEvent]:
     # priorityDates is a provider selection key. The real local date and
     # time, including the year for matching, come from the session itself.
-    metadata = [(_json_ld_event(item, "afisha", url), _local_slot(item.get("startDate"))) for item in items]
+    metadata = []
+    for item in items:
+        location = item.get("location")
+        zone = _event_timezone(location if isinstance(location, dict) else {}, item)
+        slot = _local_slot(item.get("startDate"), utc_zone=zone, require_local_time=True)
+        metadata.append((_json_ld_event(item, "afisha", url), slot, _string(item.get("startDate"))))
     target = urlparse(url)
     sessions: list[SourceEvent] = []
     selected: list[SourceEvent] = []
@@ -489,27 +514,40 @@ def _afisha_sessions(
         place = row.get("Place")
         if not name or not isinstance(place, dict):
             continue
-        namesakes = [(event, slot) for event, slot in metadata if event.title == name]
+        namesakes = [(event, slot) for event, slot, _ in metadata if event.title == name]
         venue = _plain_text(place.get("Name"))
         address = _plain_text(place.get("Address"))
         address_fields = _address_fields(address, venue)
         for session in row["Sessions"]:
             if not isinstance(session, dict):
                 continue
+            href = _string(session.get("Url") or row.get("Url"))
+            if not href:
+                continue
             try:
-                link = urlparse(_string(session.get("Url") or row.get("Url")) or "")
-            except ValueError:
+                link_url = urljoin(url, href)
+                if _validate_source_url(link_url) not in AFISHA_HOSTS:
+                    continue
+                link = urlparse(link_url)
+            except (UnsupportedSourceError, ValueError):
                 continue
             if link.path.rstrip("/") != target.path.rstrip("/"):
                 continue
-            date, time, year = _format_start(session.get("DateTime"))
-            if not date:
+            start = session.get("DateTime")
+            zone = _event_timezone(session, place, row)
+            date, time, year = _format_start(start, utc_zone=zone, require_local_time=True)
+            needs_time = _unresolved_clock(start, time)
+            if not date and not needs_time:
                 continue
-            slot = _local_slot(session.get("DateTime"))
-            matches = [
-                event for event, other_slot in namesakes
-                if slot is not None and slot == other_slot and venue and venue == event.venue_name
-                and _compatible_addresses(address, event.venue_address)
+            slot = _local_slot(start, utc_zone=zone, require_local_time=True)
+            compatible = [(event, other_slot) for event, other_slot in namesakes
+                          if venue and venue == event.venue_name and _compatible_addresses(address, event.venue_address)]
+            matches = [event for event, other_slot in compatible if slot is not None and slot == other_slot]
+            status_records = matches + [
+                event for event, other_slot in compatible
+                if (slot is None or other_slot is None) and (
+                    not date or not event.date or same_event_date(date, event.date, known_year=year, other_year=event.date_year)
+                )
             ]
             details = matches[0] if len(matches) == 1 else None
             artist = name if not namesakes else None
@@ -517,18 +555,24 @@ def _afisha_sessions(
                 artist = details.artist
             session_selector = parse_qs(link.query).get("priorityDates")
             cities = [*address_fields["venue_city_conflicts"], address_fields["venue_city"]]
-            if details:
-                cities.extend((*details.venue_city_conflicts, details.venue_city))
+            potential_cities = [address_fields["venue_city_candidate"]]
+            for record in matches:
+                cities.extend((*record.venue_city_conflicts, record.venue_city))
+                potential_cities.append(record.venue_city_candidate)
             cities = list({city_key(value): value for value in cities if value}.values())
-            candidate = address_fields["venue_city_candidate"] or (details.venue_city_candidate if details else None)
+            candidates = {city_key(value): value for value in potential_cities if value}
+            if len({city_key(value) for value in cities} | candidates.keys()) > 1:
+                cities = list({**{city_key(value): value for value in cities}, **candidates}.values())
+                candidates.clear()
+            candidate = next(iter(candidates.values()), None)
             event = SourceEvent(
                 provider="afisha", source_url=url, title=name, artist=artist,
                 session_key=(target.path.rstrip("/"), *session_selector) if session_selector else None,
                 venue_city=cities[0] if len(cities) == 1 else None,
                 venue_city_candidate=None if len(cities) == 1 and city_key(cities[0]) == city_key(candidate) else candidate,
                 venue_city_conflicts=tuple(cities) if len(cities) > 1 else (),
-                date=date, date_year=year, time=time, venue_name=venue,
-                event_status=details.event_status if details else None,
+                date=date, date_year=year, time=time, time_needs_confirmation=needs_time, venue_name=venue,
+                event_status=_session_status(status_records),
                 venue_address=(details.venue_address if details and details.venue_address else address_fields["venue_address"]),
                 description=details.description if details else None,
                 age_restriction=details.age_restriction if details else None,
@@ -538,7 +582,15 @@ def _afisha_sessions(
                 selected.append(event)
     if selector is not None and not selected:
         raise SourceSessionUnavailable(_deduplicate(sessions))
-    return _deduplicate(selected or sessions or [event for event, _ in metadata])
+    if selected or sessions:
+        return _deduplicate(selected or sessions)
+    versions: dict[tuple, list[SourceEvent]] = {}
+    for event, slot, raw_start in metadata:
+        version = slot
+        if event.time_needs_confirmation:
+            version = _parse_start(raw_start) or raw_start
+        versions.setdefault((event.title, event.venue_name, version, event.date, event.date_year), []).append(event)
+    return [event for group in versions.values() for event in _merge_session_addresses(group)]
 
 
 def matches_afisha_session(url: str, events: list[SourceEvent], expected: SourceEvent) -> bool:
@@ -547,18 +599,33 @@ def matches_afisha_session(url: str, events: list[SourceEvent], expected: Source
     except ValueError:
         return False
     selector = parse_qs(supplied.query).get("priorityDates")
-    return bool(
+    if not (
         supplied.hostname in AFISHA_HOSTS
         and selector
         and expected.session_key
         and tuple(selector) == expected.session_key[1:]
         and len(events) == 1
         and events[0].session_key == expected.session_key
-    )
+    ):
+        return False
+    current = events[0]
+    if expected.date_year and current.date_year != expected.date_year:
+        return False
+    if expected.date and (not current.date or not same_event_date(
+        expected.date, current.date, known_year=expected.date_year, other_year=current.date_year,
+    )):
+        return False
+    return all(
+        not before or normalize_venue_key(before) == normalize_venue_key(after or "")
+        for before, after in ((expected.time, current.time), (expected.venue_name, current.venue_name), (expected.title, current.title))
+    ) and (not expected.venue_address or bool(current.venue_address and (
+        _compatible_addresses(expected.venue_address, current.venue_address)
+        or _compatible_addresses(current.venue_address, expected.venue_address)
+    )))
 
 
-def _local_slot(value: Any) -> datetime | None:
-    start = _parse_start(value)
+def _local_slot(value: Any, *, utc_zone: str | None = None, require_local_time: bool = False) -> datetime | None:
+    start = _local_start(value, utc_zone=utc_zone, require_local_time=require_local_time)
     if start is None or not start[1]:
         return None
     return start[0].replace(tzinfo=None)
@@ -652,7 +719,7 @@ def _parse_start(value: Any) -> tuple[datetime, bool] | None:
     if not raw:
         return None
     try:
-        return datetime.fromisoformat(raw), "T" in raw or " " in raw
+        return datetime.fromisoformat(raw), "t" in raw.casefold() or " " in raw
     except ValueError:
         return None
 
@@ -695,20 +762,36 @@ def is_calendar_date(text: str) -> bool:
 def _format_start(
     value: Any, *, utc_zone: str | None = None, require_local_time: bool = False,
 ) -> tuple[str | None, str | None, int | None]:
-    start = _parse_start(value)
+    start = _local_start(value, utc_zone=utc_zone, require_local_time=require_local_time)
     if start is None:
         return None, None, None
     parsed, has_time = start
-    if require_local_time and parsed.utcoffset() == timedelta(0):
-        if not utc_zone:
-            return None, None, None
-        try:
-            parsed = parsed.astimezone(ZoneInfo(utc_zone))
-        except (ZoneInfoNotFoundError, ValueError, OverflowError):
-            return None, None, None
     date = f"{parsed.day} {MONTHS[parsed.month]}"
     time = parsed.strftime("%H:%M") if has_time else None
     return date, time, parsed.year
+
+
+def _event_timezone(*records: dict[str, Any]) -> str | None:
+    return next((zone for record in records if (zone := _string(record.get("timeZone") or record.get("timezone")))), None)
+
+
+def _unresolved_clock(value: Any, time: str | None) -> bool:
+    return time is None and isinstance(value, str) and bool(re.search(r"[Tt ]\S", value.strip()))
+
+
+def _local_start(value: Any, *, utc_zone: str | None, require_local_time: bool) -> tuple[datetime, bool] | None:
+    start = _parse_start(value)
+    if start is None:
+        return None
+    parsed, has_time = start
+    if require_local_time and parsed.utcoffset() == timedelta(0):
+        if not utc_zone:
+            return None
+        try:
+            parsed = parsed.astimezone(ZoneInfo(utc_zone))
+        except (ZoneInfoNotFoundError, ValueError, OverflowError):
+            return None
+    return parsed, has_time
 
 
 def _yandex_events(parser: _PageParser, html: str, url: str) -> list[SourceEvent]:
@@ -721,19 +804,24 @@ def _yandex_events(parser: _PageParser, html: str, url: str) -> list[SourceEvent
     for item in _json_ld_events(parser.json_ld):
         event = _json_ld_event(item, "yandex_afisha", url)
         slot, scoped = _yandex_linked_slot(item, matching_slots)
-        identity = (
-            event.title, event.venue_name, event.venue_address, event.venue_city,
-            event.venue_city_candidate, event.venue_city_conflicts, event.event_status,
-        )
+        identity = (normalize_venue_key(event.artist or ""), normalize_venue_key(event.venue_name or ""),
+                    _session_location(event))
         versions = by_event.setdefault(identity, {})
         key = (slot, scoped if slot is None else False)
-        if key not in versions or scoped:
-            versions[key] = (event, (slot, scoped))
+        versions.setdefault(key, []).append((event, (slot, scoped)))
     candidates = []
     for versions in by_event.values():
-        if any(slot is not None for slot, _ in versions):
-            versions.pop((None, False), None)
-        candidates.extend(versions.values())
+        linked = [key for key in versions if key[0] is not None]
+        if linked:
+            unlinked = versions.pop((None, False), [])
+            if len(linked) == 1:
+                versions[linked[0]].extend(unlinked)
+            elif any(event.event_status not in (None, "eventscheduled") for event, _ in unlinked):
+                event, _ = unlinked[0]
+                return [event.model_copy(update={"event_status": "conflicting"})]
+        for group in versions.values():
+            event, slot = next((version for version in reversed(group) if version[1][1]), group[0])
+            candidates.append((event.model_copy(update={"event_status": _session_status([e for e, _ in group])}), slot))
     if not candidates:
         event = _yandex_from_meta(parser.meta, url)
         if event is None:

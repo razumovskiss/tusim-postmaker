@@ -1,6 +1,9 @@
 from aiogram.fsm.state import State, StatesGroup
 
 
+REPLACEMENT_POSTER_PROMPT = "Ответь на это сообщение фотографией той же афиши. Подпись уже сохранена."
+
+
 class EventStates(StatesGroup):
     waiting_source_choice = State()
     waiting_source_confirmation = State()
@@ -14,4 +17,5 @@ class EventStates(StatesGroup):
     waiting_venue_address = State()
     waiting_venue_save = State()
     waiting_full_edit = State()
+    waiting_draft_photo = State()
     waiting_template = State()

@@ -37,14 +37,14 @@ from app.bot.keyboards import (
     verification_retry_keyboard,
 )
 from app.bot.middleware import AllowedUserMiddleware
-from app.bot.states import EventStates
+from app.bot.states import EventStates, REPLACEMENT_POSTER_PROMPT
 from app.container import AppServices
 from app.db.database import Database
 from app.models import DraftStatus, EventDraft, PendingEvent, PreparedPreview, TemplateData, VerificationCleanup
 from app.services.entities import stored_entities, telegram_entities, utf16_length
 from app.services.event_address import city_key, is_complete_address, parse_address, same_venue_address
 from app.services.event_enrichment import require_local_time, source_confirmation_text
-from app.services.event_parser import DATE_RE, TIME_RE, caption_links, choose_event_url
+from app.services.event_parser import caption_links, choose_event_url, parse_editor_schedule
 from app.services.post_builder import CaptionTooLongError, TicketLineError
 from app.services.source_events import (
     SourceEvent, SourcePageError, SourceSessionUnavailable, is_calendar_date, matches_afisha_session, same_event_date,
@@ -63,6 +63,10 @@ MANUAL_REGEN_UNAVAILABLE = (
     "«Новый текст» недоступен: в ручном тексте не удалось надёжно выделить описание "
     "между блоком события и строкой с билетами."
 )
+
+
+class PreviewPhotoUnavailable(ValueError):
+    pass
 
 START_TEXT = """Отправь афишу со ссылкой на QTickets, Яндекс Афишу, Афишу.ру или Ticketscloud.
 
@@ -148,14 +152,19 @@ def build_router(services: AppServices) -> Router:
                 if draft and draft.status in {DraftStatus.PENDING_DELIVERY, DraftStatus.PENDING_GENERATION}:
                     generation = draft.status == DraftStatus.PENDING_GENERATION
                     correction = bool(draft.pending_preview and draft.pending_preview.needs_correction)
+                    needs_photo = bool(draft.pending_preview and draft.pending_preview.needs_photo)
                     text = f"Готовое превью для «{artist[:100]}»."
                     if generation:
                         text = f"Можно повторить генерацию для «{artist[:100]}»."
                     elif correction:
                         text = f"Правка для «{artist[:100]}» сохранена. Telegram просит исправить подпись."
+                    elif needs_photo:
+                        text = f"Правка для «{artist[:100]}» сохранена. Для отправки нужна афиша."
                     await _answer_for_draft(
                         message, services, draft_id, text,
-                        reply_markup=delivery_retry_keyboard(draft_id, generation=generation, correction=correction),
+                        reply_markup=delivery_retry_keyboard(
+                            draft_id, generation=generation, correction=correction, needs_photo=needs_photo,
+                        ),
                     )
                     sent = True
         if not sent:
@@ -277,6 +286,7 @@ def build_router(services: AppServices) -> Router:
             date=parsed.date,
             invalid_date=getattr(parsed, "invalid_date", False),
             time=parsed.time,
+            time_needs_confirmation=getattr(parsed, "time_needs_confirmation", False),
             venue_key=venue.key if venue else None,
             venue_name=venue.name if venue else None,
             venue_address=venue.address if venue else None,
@@ -375,26 +385,28 @@ def build_router(services: AppServices) -> Router:
     async def receive_date(message: Message, state: FSMContext) -> None:
         pending = await _pending(state)
         _remember_message(pending, message.message_id)
-        date_match = DATE_RE.search(message.text or "")
-        time_match = TIME_RE.search(message.text or "")
-        if not date_match and not time_match:
+        schedule = parse_editor_schedule(message.text or "")
+        if not (schedule.date or schedule.time or schedule.needs_time):
             await _answer_for_pending(
                 message, services.database, state, pending,
                 "Пришли дату, время или оба значения, например: 22 ноября, 19:00.",
             )
             return
-        if date_match:
-            date = date_match.group(0).strip()
+        if schedule.date:
+            date = schedule.date
             pending.invalid_date = not is_calendar_date(date)
             if not pending.invalid_date:
                 if pending.date and not same_event_date(pending.date, date, known_year=pending.source_time_year):
                     require_local_time(pending)
                 pending.date = date
                 pending.user_fields = list(dict.fromkeys([*pending.user_fields, "date"]))
-        if time_match:
+        if schedule.needs_time:
+            pending.time_needs_confirmation = True
+        if schedule.time:
             if "time" in pending.source_fields:
                 pending.source_fields.remove("time")
-            pending.time = time_match.group(0)
+            pending.time = schedule.time
+            pending.time_needs_confirmation = False
             pending.source_time_needs_confirmation = False
             pending.user_fields = list(dict.fromkeys([*pending.user_fields, "time"]))
         await _store_pending(state, pending)
@@ -681,6 +693,9 @@ def build_router(services: AppServices) -> Router:
         if draft.pending_preview and draft.pending_preview.needs_correction:
             await callback.answer("Исправь подпись. Для нового приглашения используй /retry_preview.", show_alert=True)
             return
+        if draft.pending_preview and draft.pending_preview.needs_photo:
+            await callback.answer("Для отправки нужна афиша. Открой /retry_preview.", show_alert=True)
+            return
         await callback.answer("Повторяю отправку…")
 
         if draft.status == DraftStatus.PENDING_GENERATION:
@@ -820,6 +835,39 @@ def build_router(services: AppServices) -> Router:
         if await _deliver_prepared_preview(message, draft, services) and not allow_regeneration:
             await _answer_for_draft(message, services, draft.id, MANUAL_REGEN_UNAVAILABLE)
 
+    @router.callback_query(F.data.startswith("poster:"))
+    async def ask_for_draft_photo(callback: CallbackQuery) -> None:
+        draft_id = callback.data.split(":", 1)[1]
+        draft = await services.database.get_draft(draft_id)
+        if (draft is None or draft.telegram_user_id != callback.from_user.id or not callback.message
+                or draft.status != DraftStatus.PENDING_DELIVERY or not (draft.pending_preview and draft.pending_preview.needs_photo)):
+            await callback.answer("Это приглашение больше не нужно.", show_alert=True)
+            return
+        await callback.answer()
+        await _ask_for_full_edit(callback.message, services, draft_id, REPLACEMENT_POSTER_PROMPT)
+
+    @router.message(EventStates.waiting_draft_photo, F.photo)
+    async def receive_draft_photo(message: Message, bot: Bot, edit_draft_id: str) -> None:
+        draft = await services.database.get_draft(edit_draft_id)
+        if (draft is None or draft.telegram_user_id != message.from_user.id or draft.status != DraftStatus.PENDING_DELIVERY
+                or not (draft.pending_preview and draft.pending_preview.needs_photo)):
+            await message.answer("Это приглашение уже закрыто.")
+            return
+        await services.database.append_draft_message(draft.id, message.message_id)
+        file_id = message.photo[-1].file_id
+        try:
+            local_path = await services.images.save_photo(bot, file_id)
+        except Exception as error:
+            logger.warning("Could not save replacement poster for draft %s: %s", draft.id, type(error).__name__)
+            await message.answer("Не удалось скачать афишу. Ответь на то же приглашение ещё раз.")
+            return
+        await services.database.replace_preview_poster(draft.id, file_id, local_path)
+        updated = draft.model_copy(update={
+            "image_file_id": file_id, "local_image_path": str(local_path),
+            "pending_preview": draft.pending_preview.model_copy(update={"needs_photo": False}),
+        })
+        await _deliver_prepared_preview(message, updated, services)
+
     @router.callback_query(F.data.startswith("verify:"))
     @router.callback_query(F.data.startswith("verify_retry:"))
     async def verify_draft(callback: CallbackQuery, bot: Bot) -> None:
@@ -832,7 +880,8 @@ def build_router(services: AppServices) -> Router:
             return
         resume = action == "verify_retry"
         completed = await _finalize_draft(callback, bot, services.database, draft_id, resume=resume)
-        if resume and completed and callback.message and callback.message.message_id not in draft.workflow_message_ids:
+        if (resume and completed and callback.message and callback.message.message_id != draft.verified_message_id
+                and callback.message.message_id not in draft.workflow_message_ids):
             with suppress(TelegramAPIError):
                 await callback.message.delete()
 
@@ -844,7 +893,7 @@ def build_router(services: AppServices) -> Router:
             await callback.answer("Черновик не найден", show_alert=True)
             return
         if (draft.status == DraftStatus.PENDING_DELIVERY
-                and not (draft.pending_preview and draft.pending_preview.needs_correction)
+                and not (draft.pending_preview and (draft.pending_preview.needs_correction or draft.pending_preview.needs_photo))
                 and await _preview_is_pending(callback, draft)):
             return
         if draft.verification_started:
@@ -894,6 +943,7 @@ async def _enrich_or_advance(
     expected_data = source_state.get("expected_source")
     expected = SourceEvent.model_validate(expected_data) if expected_data else None
     unavailable = False
+    changed_session = False
     try:
         events = await services.sources.fetch(pending.event_url)
     except SourceSessionUnavailable as error:
@@ -916,12 +966,16 @@ async def _enrich_or_advance(
         return
     if expected and not unavailable:
         if not matches_afisha_session(pending.event_url, events, expected):
-            await _ask_for_source_url(
-                message, state, pending, services.database,
-                "Ссылка не подтверждает выбранный сеанс. Пришли прямую ссылку на этот сеанс.",
-                allow_reset=True,
-            )
-            return
+            if any(event.session_key == expected.session_key for event in events):
+                unavailable = True
+                changed_session = True
+            else:
+                await _ask_for_source_url(
+                    message, state, pending, services.database,
+                    "Ссылка не подтверждает выбранный сеанс. Пришли прямую ссылку на этот сеанс.",
+                    allow_reset=True,
+                )
+                return
     if any(event.event_status == "conflicting" for event in events):
         await state.update_data(needs_schedule_check=True)
         await _ask_for_source_url(
@@ -937,6 +991,8 @@ async def _enrich_or_advance(
             events = [event for event in events if event.session_key]
             if events:
                 text = "Сеанс из ссылки больше не найден. Уточни ссылку или выбери другой сеанс и пришли его ссылку."
+                if changed_session:
+                    text = "Расписание или площадка сеанса изменились. Проверь данные, выбери сеанс и пришли его ссылку."
         await state.update_data(
             source_candidates=[event.model_dump(mode="json") for event in events], source_unavailable=unavailable,
             expected_source=None,
@@ -1158,7 +1214,7 @@ async def _advance_or_generate(
             not same_venue_address(pending.source_time_venue_address, pending.venue_address, pending.city))
     ):
         require_local_time(pending)
-    if pending.source_time_needs_confirmation and "time" not in pending.user_fields:
+    if pending.time_needs_confirmation or (pending.source_time_needs_confirmation and "time" not in pending.user_fields):
         await _answer_for_pending(
             message, services.database, state, pending,
             f"Не могу подтвердить время сеанса на площадке «{pending.venue_name}». Пришли точное время.",
@@ -1277,6 +1333,15 @@ async def _deliver_prepared_preview(message: Message, draft: EventDraft, service
             delivered = await _publish_prepared_preview(
                 message, draft, prepared.model_copy(update={"message_id": None}), services.database,
             )
+    except PreviewPhotoUnavailable:
+        await services.database.require_replacement_poster(draft.id)
+        with suppress(TelegramAPIError):
+            await _answer_for_draft(
+                message, services, draft.id,
+                "Не удалось отправить афишу. Подпись сохранена. Нажми «Заменить афишу» и пришли фото.",
+                reply_markup=delivery_retry_keyboard(draft.id, needs_photo=True),
+            )
+        return False
     except TelegramAPIError as error:
         logger.warning("Preview delivery for draft %s failed: %s", draft.id, type(error).__name__)
         if prepared.manual and isinstance(error, TelegramBadRequest) and isinstance(error.method, SendPhoto):
@@ -1333,13 +1398,28 @@ async def _send_prepared_photo(message: Message, draft: EventDraft, prepared: Pr
     try:
         return await message.answer_photo(photo=draft.image_file_id, caption=prepared.text, caption_entities=entities)
     except TelegramBadRequest as error:
-        reason = error.message.casefold()
-        if not any(fragment in reason for fragment in ("file identifier", "file_id", "wrong remote file")):
+        if not _photo_upload_rejected(error):
             raise
         image = Path(draft.local_image_path)
-        if not image.is_file():
+        if image.is_file():
+            try:
+                return await message.answer_photo(photo=FSInputFile(image), caption=prepared.text, caption_entities=entities)
+            except TelegramBadRequest as upload_error:
+                if not prepared.manual or not _photo_upload_rejected(upload_error):
+                    raise
+            except OSError:
+                if not prepared.manual:
+                    raise
+        if not prepared.manual:
             raise
-        return await message.answer_photo(photo=FSInputFile(image), caption=prepared.text, caption_entities=entities)
+        raise PreviewPhotoUnavailable from None
+
+
+def _photo_upload_rejected(error: TelegramBadRequest) -> bool:
+    reason = error.message.casefold()
+    return any(fragment in reason for fragment in (
+        "file identifier", "file_id", "wrong remote file", "photo_invalid", "image_process_failed", "file must be non-empty",
+    ))
 
 
 async def _preview_is_pending(callback: CallbackQuery, draft: EventDraft) -> bool:
@@ -1549,9 +1629,30 @@ async def _finalize_draft(
         await callback.answer("Сначала выбери чистовое превью.", show_alert=True)
         return False
     chat_id = callback.message.chat.id
-    updated_message = None
+    async def edit_controls(markup: InlineKeyboardMarkup | None) -> Message | bool | None:
+        try:
+            return await bot.edit_message_reply_markup(chat_id=chat_id, message_id=selected_id, reply_markup=markup)
+        except TelegramAPIError as error:
+            if not _markup_unchanged(error):
+                raise
+            return None
+
+    async def save_caption(response: Message | bool | None) -> bool:
+        if not isinstance(response, Message) or response.caption is None:
+            return False
+        await database.confirm_verification_caption(draft.id, selected_id, response.caption)
+        return True
+
     try:
-        updated_message = await bot.edit_message_reply_markup(chat_id=chat_id, message_id=selected_id, reply_markup=None)
+        response = await edit_controls(None)
+        if selected_id in draft.unconfirmed_preview_edits and not await save_caption(response):
+            # Telegram can say "not modified" after a lost response. A real
+            # markup change on this same preview returns its current caption.
+            reconciled = await save_caption(await edit_controls(verification_retry_keyboard(draft.id)))
+            response = await edit_controls(None)
+            if not reconciled and not await save_caption(response):
+                await callback.answer("Telegram не вернул подпись. Используй /retry_verification.", show_alert=True)
+                return False
     except TelegramAPIError as error:
         if _message_to_edit_missing(error):
             await database.release_verified_preview(draft.id, selected_id)
@@ -1559,13 +1660,9 @@ async def _finalize_draft(
                 "Выбранное превью удалено. Выбери другое превью или пришли афишу заново.", show_alert=True,
             )
             return False
-        if not _markup_unchanged(error):
-            logger.warning("Could not remove buttons from verified preview for draft %s", draft.id)
-            await callback.answer("Telegram не подтвердил снятие кнопок. Используй /retry_verification.", show_alert=True)
-            return False
-    if (selected_id in draft.unconfirmed_preview_edits
-            and isinstance(updated_message, Message) and updated_message.caption is not None):
-        await database.confirm_verification_caption(draft.id, selected_id, updated_message.caption)
+        logger.warning("Could not reconcile verified preview for draft %s: %s", draft.id, type(error).__name__)
+        await callback.answer("Telegram не подтвердил проверку. Используй /retry_verification.", show_alert=True)
+        return False
     await database.append_draft_message(draft.id, selected_id)
     progress = draft.verification_cleanup
     cleanup_ids = (progress.remaining_message_ids if progress is not None else

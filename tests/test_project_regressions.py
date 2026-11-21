@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -12,7 +13,7 @@ from app.bot.keyboards import source_choice
 from app.models import DraftStatus, PendingEvent
 from app.services.entities import utf16_length
 from app.services.event_address import is_complete_address, parse_address
-from app.services.event_parser import caption_links, choose_event_url
+from app.services.event_parser import caption_links, choose_event_url, parse_editor_schedule
 from app.services.post_builder import _description_with_exclamation
 from app.services.source_events import SourceEvent, is_event_source_url, parse_event_page
 from app.services.template_service import TemplateCaptureError, TemplateService
@@ -65,6 +66,53 @@ def test_unit_number_is_not_a_street_address(address):
 def test_house_number_remains_valid_with_unit_details():
     assert is_complete_address(parse_address("ул. Ленина 7, офис 2"))
     assert is_complete_address(parse_address("ул. Ленина, д. 7 подъезд 2"))
+
+
+@pytest.mark.parametrize(("address", "cities", "street"), [
+    ("Иркутская область, Ангарск, ул. Ленина, 7", {"Ангарск"}, "ул. Ленина, 7"),
+    ("г. Иркутск, ул. Ленина, 7, Ангарск, Иркутская область", {"г. Иркутск", "Ангарск"}, "ул. Ленина, 7"),
+    ("Иркутск, Ангарск, ул. Ленина, 7", {"Иркутск", "Ангарск"}, "ул. Ленина, 7"),
+    ("ул. Ленина, 7, Ангарск, подъезд 2", {"Ангарск"}, "ул. Ленина, 7, подъезд 2"),
+])
+def test_region_does_not_hide_city_evidence(address, cities, street):
+    parts = parse_address(address)
+    assert {city for city in (*parts.cities, parts.possible_city) if city} == cities
+    assert parts.street == street
+
+
+@pytest.mark.parametrize(("text", "date", "time", "needs_time"), [
+    ("21 ноября, двери 18:00, начало 19:30", "21 ноября", "19:30", False),
+    ("21 ноября, вход с 18:00", "21 ноября", None, True),
+    ("18:00 или 20:00", None, None, True),
+    ("21 ноября, 20.30", "21 ноября", "20:30", False),
+    ("Время 19.05", None, "19:05", False),
+    ("21 ноября, 20.05", "21 ноября", "20:05", False),
+    ("19.05.2026, 20:30", "19.05.2026", "20:30", False),
+    ("19.05", "19.05", None, False),
+])
+def test_editor_schedule_distinguishes_dates_start_and_door_clocks(text, date, time, needs_time):
+    parsed = parse_editor_schedule(text)
+    assert (parsed.date, parsed.time, parsed.needs_time) == (date, time, needs_time)
+
+
+@pytest.mark.parametrize("provider", ["qtickets", "yandex"])
+def test_structured_duplicate_status_is_combined_before_session_selection(provider):
+    url = "https://qtickets.ru/event/test" if provider == "qtickets" else "https://afisha.yandex.ru/irkutsk/concert/test"
+    venue = {"name": "Клуб", "address": "ул. Ленина, 1"}
+    item = {"@type": "MusicEvent", "name": "Тест", "startDate": "2026-11-21T19:30:00+08:00", "location": venue}
+    versions = [{**item, "eventStatus": "EventCancelled"}, {
+        **item, "eventStatus": "EventScheduled", "location": {"name": "Клуб"} if provider == "qtickets" else venue,
+    }]
+    html = ('<meta property="og:title" content="Тест, 21 ноября 2026, 19:30">'
+            '<script>var data = {"singleShowtime":"2026-11-21T19:30:00"};</script>'
+            f'<script type="application/ld+json">{json.dumps(versions)}</script>')
+    event, = parse_event_page(url, html)
+    assert event.event_status == "conflicting"
+    if provider == "qtickets":
+        assert event.venue_address == "ул. Ленина, 1"
+        versions[1]["location"]["address"] = "ул. Ленина, 2"
+        html = f'<script type="application/ld+json">{json.dumps(versions)}</script>'
+        assert {event.event_status for event in parse_event_page(url, html)} == {"eventcancelled", "eventscheduled"}
 
 
 def test_an_explicit_landmark_can_identify_a_venue_without_house_number():
