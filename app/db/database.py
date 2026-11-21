@@ -65,6 +65,7 @@ class Database:
                 edit_prompt_message_id INTEGER, verification_cleanup_json TEXT,
                 pending_preview_json TEXT, template_json TEXT, generation_request_json TEXT,
                 preview_captions_json TEXT NOT NULL DEFAULT '{}',
+                unconfirmed_preview_edits_json TEXT NOT NULL DEFAULT '{}',
                 workflow_message_ids_json TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL
             );
@@ -109,6 +110,7 @@ class Database:
             "template_json": "ALTER TABLE drafts ADD COLUMN template_json TEXT",
             "generation_request_json": "ALTER TABLE drafts ADD COLUMN generation_request_json TEXT",
             "preview_captions_json": "ALTER TABLE drafts ADD COLUMN preview_captions_json TEXT NOT NULL DEFAULT '{}'",
+            "unconfirmed_preview_edits_json": "ALTER TABLE drafts ADD COLUMN unconfirmed_preview_edits_json TEXT NOT NULL DEFAULT '{}'",
         }
         for name, statement in migrations.items():
             if name not in columns:
@@ -119,6 +121,13 @@ class Database:
             WHERE workflow_message_ids_json='[]' AND telegram_message_id IS NOT NULL"""
         )
         await self._migrate_legacy_previews(columns)
+        if "age_restriction" in columns:
+            await self.connection.execute(
+                """UPDATE drafts SET age_restriction=NULL WHERE age_restriction IS NOT NULL
+                AND NOT EXISTS(SELECT 1 FROM json_each(source_fields_json) WHERE value='age_restriction')
+                AND NOT EXISTS(SELECT 1 FROM settings WHERE key='confirmed_age_migration')""",
+            )
+            await self.connection.execute("INSERT OR IGNORE INTO settings (key,value) VALUES ('confirmed_age_migration','1')")
         if "status" in columns:
             await self.connection.execute(
                 "UPDATE drafts SET status=? WHERE status=? AND generation_request_json IS NOT NULL",
@@ -328,6 +337,7 @@ class Database:
             verified_message_id=row["verified_message_id"],
             verification_caption_text=row["verification_caption_text"],
             verification_cleanup=VerificationCleanup.model_validate_json(cleanup) if cleanup else None,
+            unconfirmed_preview_edits=json.loads(row["unconfirmed_preview_edits_json"]),
             pending_preview=PreparedPreview.model_validate_json(preview) if preview else None,
             generation_request=PendingEvent.model_validate_json(request) if request else None,
             template=TemplateData.model_validate_json(template) if template else None,
@@ -351,12 +361,16 @@ class Database:
 
     async def claim_verified_preview(self, draft_id: str, message_id: int, caption: str | None = None) -> EventDraft | None:
         # The first recorded selection survives cleanup failures and restarts.
+        path = f'$."{message_id}"'
         await self.connection.execute(
             """UPDATE drafts SET verified_message_id=?,
-            verification_caption_text=COALESCE(json_extract(preview_captions_json, ?), ?),
+            verification_caption_text=COALESCE(
+                CASE WHEN json_type(unconfirmed_preview_edits_json, ?) IS NOT NULL THEN ? END,
+                json_extract(preview_captions_json, ?), ?
+            ),
             edit_prompt_message_id=NULL, updated_at=?
             WHERE id=? AND verified_message_id IS NULL AND status NOT IN (?,?,?,?)""",
-            (message_id, f'$."{message_id}"', caption, _now().isoformat(), draft_id,
+            (message_id, path, caption, path, caption, _now().isoformat(), draft_id,
              DraftStatus.VERIFIED.value, DraftStatus.PENDING_DELIVERY.value,
              DraftStatus.PENDING_GENERATION.value, DraftStatus.DELETING.value),
         )
@@ -439,6 +453,14 @@ class Database:
         )
         await self.connection.commit()
 
+    async def require_preview_correction(self, draft_id: str) -> None:
+        await self.connection.execute(
+            """UPDATE drafts SET pending_preview_json=json_set(pending_preview_json, '$.needs_correction', json('true')),
+            updated_at=? WHERE id=? AND status=?""",
+            (_now().isoformat(), draft_id, DraftStatus.PENDING_DELIVERY.value),
+        )
+        await self.connection.commit()
+
     async def finish_draft_delivery(self, draft_id: str, *, delivered: bool) -> None:
         status = DraftStatus.READY if delivered else DraftStatus.ERROR
         await self.connection.execute(
@@ -473,6 +495,24 @@ class Database:
         ) as cursor:
             return [(row["id"], row["artist"]) for row in await cursor.fetchall()]
 
+    async def record_preview_edit(self, draft_id: str, message_id: int, caption: str) -> None:
+        await self.connection.execute(
+            "UPDATE drafts SET unconfirmed_preview_edits_json=json_set(unconfirmed_preview_edits_json, ?, ?) WHERE id=?",
+            (f'$."{message_id}"', caption, draft_id),
+        )
+        await self.connection.commit()
+
+    async def confirm_verification_caption(self, draft_id: str, message_id: int, caption: str) -> None:
+        path = f'$."{message_id}"'
+        await self.connection.execute(
+            """UPDATE drafts SET verification_caption_text=?,
+            preview_captions_json=json_set(preview_captions_json, ?, ?),
+            unconfirmed_preview_edits_json=json_remove(unconfirmed_preview_edits_json, ?)
+            WHERE id=? AND verified_message_id=?""",
+            (caption, path, caption, path, draft_id, message_id),
+        )
+        await self.connection.commit()
+
     async def update_draft_description(
         self, draft_id: str, description: str, warnings: list[str], *, caption_text: str | None = None,
         preview_message_id: int | None = None, preview_text: str | None = None,
@@ -480,9 +520,12 @@ class Database:
         await self.connection.execute(
             """UPDATE drafts SET description=?,agent_warnings_json=?,caption_text=?,
             preview_captions_json=CASE WHEN ? IS NOT NULL THEN json_set(preview_captions_json, ?, ?)
-                ELSE preview_captions_json END, status=?,updated_at=? WHERE id=?""",
+                ELSE preview_captions_json END,
+            unconfirmed_preview_edits_json=json_remove(unconfirmed_preview_edits_json, ?),
+            status=?,updated_at=? WHERE id=?""",
             (description, json.dumps(warnings, ensure_ascii=False), caption_text,
-             preview_message_id, f'$."{preview_message_id}"', preview_text, DraftStatus.READY.value, _now().isoformat(), draft_id),
+             preview_message_id, f'$."{preview_message_id}"', preview_text, f'$."{preview_message_id}"',
+             DraftStatus.READY.value, _now().isoformat(), draft_id),
         )
         await self.connection.commit()
 

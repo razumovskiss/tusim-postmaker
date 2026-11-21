@@ -114,6 +114,7 @@ class EventDraft(BaseModel):
     verified_message_id: int | None = None
     verification_caption_text: str | None = None
     verification_cleanup: VerificationCleanup | None = None
+    unconfirmed_preview_edits: dict[int, str] = Field(default_factory=dict)
     caption_text: str | None = None
     workflow_message_ids: list[int] = Field(default_factory=list)
     created_at: datetime
@@ -144,6 +145,7 @@ class PreparedPreview(BaseModel):
     message_id: int | None = None
     manual: bool = False
     allow_regeneration: bool = True
+    needs_correction: bool = False
 
 
 class RichFragment(BaseModel):

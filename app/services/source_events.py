@@ -37,12 +37,16 @@ QTICKETS_DOORS = (
     r"(?:открытие\s+дверей|двери(?:\s+(?:открываются|откроются))?|"
     r"сбор(?:\s+гостей)?|вход(?:\s+(?:открывается|откроется))?)"
 )
-QTICKETS_DOORS_BEFORE_TIME = re.compile(rf"\b{QTICKETS_DOORS}\s*[:—–-]?\s*(?:(?:в|с)\s+)?$", re.IGNORECASE)
-QTICKETS_DOORS_SUFFIX = (
-    rf"(?:[ \t]*\([ \t]*{QTICKETS_DOORS}[ \t]*\)|"
-    rf"(?:[ \t]*[—–,:-][ \t]*|[ \t]+){QTICKETS_DOORS}(?=[ \t]*(?:$|[,;)])))"
+QTICKETS_LABELED_DOOR_CLOCK = rf"\b{QTICKETS_DOORS}\s*[:—–-]?\s*(?:(?:в|с)\s+)?{TIME_RE.pattern}"
+QTICKETS_DOORS_BEFORE_TIME = re.compile(
+    rf"\(\s*{QTICKETS_LABELED_DOOR_CLOCK}\s*\)|{QTICKETS_LABELED_DOOR_CLOCK}", re.IGNORECASE,
 )
-QTICKETS_DOORS_AFTER_TIME = re.compile(rf"^{QTICKETS_DOORS_SUFFIX}", re.IGNORECASE)
+QTICKETS_DOORS_AFTER_TIME = re.compile(
+    rf"(?P<showtime>(?:\b(?:в|с)\s+)?(?P<clock>{TIME_RE.pattern}))(?:[ \t]*\([ \t]*{QTICKETS_DOORS}"
+    rf"(?:\s+(?:(?:в|с)\s+)?(?P<entry>{TIME_RE.pattern}))?[ \t]*\)|"
+    rf"(?:[ \t]*[—–,:-][ \t]*|[ \t]+){QTICKETS_DOORS}(?=[ \t]*(?:$|[,;)]|[—–-]\s)))",
+    re.IGNORECASE,
+)
 QTICKETS_JOINT_DATES = re.compile(
     rf"(?<!\d)(?:(?:0?[1-9]|[12]\d|3[01])\s*(?:[,–—-]|\b(?:и|или)\b)\s*)+{RUSSIAN_DATE_RE.pattern}",
     re.IGNORECASE,
@@ -170,9 +174,9 @@ def is_event_source_url(url: str) -> bool:
     if host == "afisha.yandex.ru" or host in AFISHA_HOSTS:
         return len(path) >= 2 and (path[0] in {"event", "concert", "music", "performance", "show", "festival"}
                                   or len(path) >= 3 and path[1] in {"concert", "music", "performance", "show", "festival", "event"})
-    if not path or path[0] in {"profile", "login", "help"}:
-        return False
-    return path[0] != "events" or len(path) >= 2
+    if len(path) == 2 and path[0] == "event":
+        return True
+    return host.endswith("qtickets.events") and len(path) == 1 and bool(re.fullmatch(r"\d+(?:-[^/]+)?", path[0]))
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -315,7 +319,7 @@ def parse_event_page(url: str, html: str, *, requested_url: str | None = None) -
         return []
     if host == "afisha.yandex.ru":
         return _yandex_events(parser, html, url)
-    events = [event for event in _events_from_json_ld(parser.json_ld, "qtickets", url) if event.useful_fields()]
+    events = _qtickets_sessions(parser.json_ld, url)
     event = _qtickets_from_meta(parser.meta, url)
     if len(events) == 1 and event:
         events = [_merge_qtickets_metadata(events[0], event)]
@@ -360,8 +364,29 @@ def _merge_qtickets_metadata(structured: SourceEvent, metadata: SourceEvent) -> 
     return structured.model_copy(update=fallback)
 
 
-def _events_from_json_ld(scripts: list[str], provider: str, url: str) -> list[SourceEvent]:
-    return [_json_ld_event(item, provider, url) for item in _json_ld_events(scripts)]
+def _qtickets_sessions(scripts: list[str], url: str) -> list[SourceEvent]:
+    sessions: dict[tuple[object, ...], SourceEvent] = {}
+    for index, item in enumerate(_json_ld_events(scripts)):
+        event = _json_ld_event(item, "qtickets", url)
+        if not event.useful_fields():
+            continue
+        # A raw timestamp still distinguishes records whose local clock is unresolved.
+        start = (event.date_year, event.date, event.time) if event.time else _parse_start(item.get("startDate"))
+        key = (
+            start, normalize_venue_key(event.artist or ""), normalize_venue_key(event.venue_name or ""),
+            normalize_venue_key(event.venue_address or ""), city_key(event.venue_city),
+            city_key(event.venue_city_candidate), event.venue_city_conflicts,
+        ) if start and event.artist and event.venue_name else (index,)
+        previous = sessions.get(key)
+        if previous is None:
+            sessions[key] = event
+            continue
+        statuses = {previous.event_status, event.event_status} - {None}
+        if len(statuses) > 1:
+            sessions[key] = previous.model_copy(update={"event_status": "conflicting"})
+        elif statuses and not previous.event_status:
+            sessions[key] = previous.model_copy(update={"event_status": event.event_status})
+    return list(sessions.values())
 
 
 def _json_ld_events(scripts: list[str]) -> Iterator[dict[str, Any]]:
@@ -415,14 +440,13 @@ def _json_ld_event(item: dict[str, Any], provider: str, url: str) -> SourceEvent
 
 def _event_status(value: Any) -> str | None:
     values = value if isinstance(value, list) else [value]
+    identifiers = (item.get("@id") if isinstance(item, dict) else item for item in values)
     statuses = {
         item.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1].casefold()
-        for item in values if isinstance(item, str)
+        for item in identifiers if isinstance(item, str)
     }
-    for status in ("eventcancelled", "eventpostponed", "eventrescheduled"):
-        if status in statuses:
-            return status
-    return None
+    known = statuses & {"eventcancelled", "eventpostponed", "eventrescheduled", "eventscheduled"}
+    return "conflicting" if len(known) > 1 else next(iter(known), None)
 
 
 def _json_ld_objects(payload: Any) -> list[dict[str, Any]]:
@@ -553,8 +577,13 @@ def _qtickets_from_meta(meta: dict[str, str], url: str) -> SourceEvent | None:
     if not title:
         return None
     description = _plain_text(meta.get("og:description") or meta.get("description"))
-    dates = list(RUSSIAN_DATE_RE.finditer(title))
-    joint_dates = QTICKETS_JOINT_DATES.search(title)
+    schedule = QTICKETS_DOORS_AFTER_TIME.sub(
+        lambda match: match["showtime"] if match["entry"] and match["entry"].zfill(5) != match["clock"].zfill(5) else "",
+        title,
+    )
+    schedule = QTICKETS_DOORS_BEFORE_TIME.sub("", schedule)
+    dates = list(RUSSIAN_DATE_RE.finditer(schedule))
+    joint_dates = QTICKETS_JOINT_DATES.search(schedule)
     ambiguous_date = (
         bool(joint_dates)
         or any(not is_calendar_date(item["date"]) for item in dates)
@@ -572,8 +601,8 @@ def _qtickets_from_meta(meta: dict[str, str], url: str) -> SourceEvent | None:
             date = re.sub(r"\s+\d{4}\b", "", match.group("date")).strip()
         else:
             year = None
-        before = _remove_title_clocks(title[:match.start()]).strip(" ,.-—–:;")
-        after = _remove_title_clocks(title[dates[-1].end():]).strip(" ,./-—–:;")
+        before = QTICKETS_TITLE_CLOCK.sub("", schedule[:match.start()]).strip(" ,.-—–:;")
+        after = QTICKETS_TITLE_CLOCK.sub("", schedule[dates[-1].end():]).strip(" ,./-—–:;")
         after = re.sub(r"\s+(?:и|или)$", "", after, flags=re.IGNORECASE)
         before = re.sub(r"^Билеты\s+на\s+", "", before, flags=re.IGNORECASE)
         before = re.sub(
@@ -584,12 +613,7 @@ def _qtickets_from_meta(meta: dict[str, str], url: str) -> SourceEvent | None:
         )
         artist = before or None
         venue = re.split(r"\s*\([^)]*\)\s*$", after, maxsplit=1)[0].strip(" ,.-") or None
-    clocks = list(TIME_RE.finditer(title))
-    showtimes = {
-        clock[0].zfill(5) for clock in clocks
-        if not QTICKETS_DOORS_BEFORE_TIME.search(title[:clock.start()])
-        and not QTICKETS_DOORS_AFTER_TIME.match(title[clock.end():])
-    }
+    showtimes = {clock[0].zfill(5) for clock in TIME_RE.finditer(schedule)}
     image = meta.get("og:image")
     return SourceEvent(
         provider="qtickets",
@@ -599,17 +623,11 @@ def _qtickets_from_meta(meta: dict[str, str], url: str) -> SourceEvent | None:
         date=date,
         date_year=year,
         time=next(iter(showtimes)) if not ambiguous_date and len(showtimes) == 1 else None,
-        time_needs_confirmation=ambiguous_date or (bool(clocks) and len(showtimes) != 1),
+        time_needs_confirmation=ambiguous_date or (bool(TIME_RE.search(title)) and len(showtimes) != 1),
         venue_name=venue,
         description=description,
         age_restriction=_find_age(f"{title} {description or ''}"),
         image_url=image,
-    )
-
-
-def _remove_title_clocks(text: str) -> str:
-    return re.sub(
-        rf"{QTICKETS_TITLE_CLOCK.pattern}(?:{QTICKETS_DOORS_SUFFIX})?", "", text, flags=re.IGNORECASE,
     )
 
 

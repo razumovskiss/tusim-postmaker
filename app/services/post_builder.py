@@ -5,6 +5,7 @@ import re
 
 from aiogram.types import MessageEntity
 
+from app.agent.schemas import MIN_DESCRIPTION_WORDS
 from app.models import DEFAULT_CITY, EventDraft, RichFragment, StoredEntity, TemplateData
 from app.services.entities import rebase_entities, telegram_entities, utf16_length
 
@@ -73,6 +74,19 @@ class _Composer:
 class PostBuilder:
     def __init__(self, caption_limit: int = 1024) -> None:
         self._caption_limit = caption_limit
+
+    @staticmethod
+    def minimum_caption_length(template: TemplateData) -> int:
+        header = template.header.prefix.text + "А" + template.header.suffix
+        info = "\n".join(_info_prefix(label).text + value for label, value in zip(
+            INFO_LABELS, ("1 мая", "0:00", "А", "А 1"),
+        ))
+        description = _description_with_exclamation(" ".join(["а"] * MIN_DESCRIPTION_WORDS))
+        tickets = template.tickets.before_link.text + template.tickets.link_text + template.tickets.after_link
+        blocks = [header, info, description, tickets]
+        if template.footer.text:
+            blocks.append(template.footer.text)
+        return utf16_length("\n\n".join(blocks))
 
     def build(self, draft: EventDraft, template: TemplateData) -> BuiltPost:
         composer = _Composer()

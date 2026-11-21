@@ -16,6 +16,7 @@ from app.models import (
 )
 from app.services.entities import fragment_from_range, stored_entities
 from app.services.event_parser import DATE_RE, TIME_RE
+from app.services.post_builder import PostBuilder
 
 
 class TemplateCaptureError(ValueError):
@@ -40,8 +41,12 @@ class TemplateService:
     async def is_configured(self) -> bool:
         return await self.load() is not None
 
-    async def capture(self, text: str, entities: list[MessageEntity] | None) -> TemplateData:
+    async def capture(self, text: str, entities: list[MessageEntity] | None, *, caption_limit: int = 1024) -> TemplateData:
         template = self.parse(text, entities)
+        if PostBuilder.minimum_caption_length(template) > caption_limit:
+            raise TemplateCaptureError(
+                f"Обязательные части шаблона и короткое описание не помещаются в лимит подписи ({caption_limit}).",
+            )
         await self.save(template)
         return template
 

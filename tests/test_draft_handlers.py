@@ -344,14 +344,14 @@ async def test_city_mismatch_requires_a_corrected_source_before_generation(chat,
     await chat.reply(11, url)
     assert "Не удалось проверить" in chat.outgoing[-1][1].text
     chat.agent.generate_event_post.assert_not_awaited()
-    await chat.reply(12, url + "/another")
+    await chat.reply(12, "https://qtickets.ru/event/another")
     assert "Москва" in chat.outgoing[-1][1].text
     await chat.click(chat.outgoing[-1][0], "source:change_url")
-    await chat.reply(13, url + "/unknown-city")
+    await chat.reply(13, "https://qtickets.ru/event/unknown-city")
     assert "не удалось подтвердить город «Иркутск»" in chat.outgoing[-1][1].text
     chat.agent.generate_event_post.assert_not_awaited()
     await chat.click(chat.outgoing[-1][0], "source:change_url")
-    await chat.reply(14, url + "/correct-city")
+    await chat.reply(14, "https://qtickets.ru/event/correct-city")
     await chat.click(chat.outgoing[-1][0], "source:confirm")
     assert chat.outgoing[-1][1].caption.startswith("АРТИСТ В ИРКУТСКЕ!")
 
@@ -626,6 +626,7 @@ async def test_venue_name_at_start_of_string_address_is_not_a_city(chat, venue_s
 @pytest.mark.parametrize("address", [
     {"@type": "PostalAddress", "addressLocality": "Иркутск", "addressCountry": "Россия"},
     "г. Иркутск, Россия",
+    "г. Иркутск, этаж 2",
 ])
 async def test_city_and_country_do_not_fill_unknown_venue_address(chat, venue_service, address):
     url = "https://qtickets.ru/event/test"
@@ -1285,6 +1286,58 @@ async def test_long_caption_opens_actionable_manual_reply(chat):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("has_preview", [False, True])
+async def test_rejected_manual_caption_stays_editable(chat, database, has_preview):
+    if has_preview:
+        draft = await chat.create_draft([10, 20])
+        draft_id = draft.id
+        await chat.click(20, f"edit:{draft_id}")
+    else:
+        chat.services.builder = PostBuilder(caption_limit=126)
+        chat.agent.regenerate_description.return_value = chat.agent.generate_event_post.return_value
+        await chat.send_poster()
+        await chat.click(chat.outgoing[-1][0], "source:confirm")
+        (draft_id, _), = await database.pending_deliveries(42)
+
+    async def reject_photo(method):
+        if isinstance(method, SendPhoto):
+            raise TelegramBadRequest(method, "caption entities are invalid")
+
+    chat.before_request.side_effect = reject_photo
+    rejected = "Артист в Иркутске\n\nНовый текст.\n\nБилеты здесь"
+    await chat.reply(30, rejected)
+    rejection_prompt, notice = chat.outgoing[-1]
+    assert isinstance(notice.reply_markup, ForceReply)
+    draft = await database.get_draft(draft_id)
+    assert draft.pending_preview.text == rejected and draft.pending_preview.needs_correction
+    if has_preview:
+        await chat.send(31, text="/retry_preview")
+        card_id, card = chat.outgoing[-1]
+        assert card.reply_markup.inline_keyboard[0][0].callback_data == f"edit:{draft_id}"
+        await chat.click(card_id, f"edit:{draft_id}")
+        rejection_prompt = chat.outgoing[-1][0]
+    chat.before_request.side_effect = None
+    corrected = rejected.replace("Новый текст", "Исправленный текст")
+    await chat.reply(32, corrected, prompt_id=rejection_prompt)
+    draft = await database.get_draft(draft_id)
+    assert draft.status == DraftStatus.READY and draft.caption_text == corrected
+
+
+@pytest.mark.asyncio
+async def test_failed_first_generation_can_be_deleted_from_retry_card(chat, database):
+    chat.agent.generate_event_post.side_effect = AgentResponseError("temporary")
+    await chat.send_poster()
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
+    (draft_id, _), = await database.pending_deliveries(42)
+    card_id, card = chat.outgoing[-1]
+    action = card.reply_markup.inline_keyboard[-1][0].callback_data
+    assert action == f"delete:{draft_id}"
+    await chat.click(card_id, action)
+    assert await database.get_draft(draft_id) is None
+    assert not any(isinstance(method, SendPhoto) for method in chat.requests)
+
+
+@pytest.mark.asyncio
 async def test_manual_photo_has_no_actions_until_recorded_and_can_be_retried(chat, database):
     draft = await chat.create_draft([10, 20])
     await chat.click(20, f"edit:{draft.id}")
@@ -1330,6 +1383,40 @@ async def test_verification_uses_saved_caption_when_simultaneous_callback_carrie
     updated, = [method for method in chat.requests if isinstance(method, EditMessageCaption)]
     stored = await database.get_draft(draft.id)
     assert stored.status == DraftStatus.VERIFIED and stored.caption_text == updated.caption
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("telegram_applied_edit", [False, True])
+async def test_verification_reads_live_caption_after_regeneration_response_is_lost(
+    chat, database, monkeypatch, telegram_applied_edit,
+):
+    await chat.send_poster()
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
+    preview_id, photo = chat.outgoing[-1]
+    draft_id = chat.preview_keyboard(preview_id).inline_keyboard[0][0].callback_data.split(":", 1)[1]
+    visible_caption = photo.caption
+
+    async def telegram(bot, method, **kwargs):
+        nonlocal visible_caption
+        if isinstance(method, EditMessageCaption):
+            if telegram_applied_edit:
+                visible_caption = method.caption
+            raise TelegramNetworkError(method, "response lost")
+        if isinstance(method, EditMessageReplyMarkup) and method.message_id == preview_id:
+            return Message.model_validate({**chat.message_fields, "message_id": preview_id, "caption": visible_caption})
+        return await chat.make_request(bot, method, **kwargs)
+
+    monkeypatch.setattr(chat.bot.session, "make_request", telegram)
+    await chat.click(preview_id, f"regen:{draft_id}", caption=photo.caption)
+    await database.close()
+    await database.connect()
+    await database.initialize()
+    draft = await database.get_draft(draft_id)
+    assert "Другой вариант!" in draft.unconfirmed_preview_edits[preview_id]
+    await chat.click(preview_id, f"verify:{draft_id}", caption=photo.caption)
+    draft = await database.get_draft(draft_id)
+    assert draft.status == DraftStatus.VERIFIED and draft.caption_text == visible_caption
+    assert not draft.unconfirmed_preview_edits
 
 
 @pytest.mark.asyncio
@@ -1401,10 +1488,12 @@ async def test_poster_download_log_omits_url_and_token(chat, caplog):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["EventCancelled", "EventPostponed"])
+@pytest.mark.parametrize("status", [
+    "https://schema.org/EventCancelled", "https://schema.org/EventPostponed", {"@id": "https://schema.org/EventCancelled"},
+])
 async def test_unavailable_event_requires_another_ticket_link(chat, venue_service, status):
     url = "https://qtickets.ru/event/test"
-    item = {"@type": "Event", "name": "Артист", "eventStatus": "https://schema.org/" + status,
+    item = {"@type": "Event", "name": "Артист", "eventStatus": status,
             "startDate": "2026-11-21T19:00:00+08:00"}
     chat.services.parser.parse.return_value.event_url = url
     chat.services.sources.fetch.return_value = parse_event_page(
@@ -1418,6 +1507,62 @@ async def test_unavailable_event_requires_another_ticket_link(chat, venue_servic
         "source:change_url", "source:cancel",
     ]
     chat.agent.generate_event_post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("active_status", ["EventScheduled", None])
+async def test_qtickets_duplicate_cannot_offer_a_cancelled_session_as_active(chat, active_status):
+    url = "https://qtickets.ru/event/test"
+    item = {"@type": "Event", "name": "Артист", "startDate": "2026-11-21T19:00:00+08:00",
+            "location": {"name": "Клуб", "address": "ул. Ленина, 1"}}
+    payload = [{**item, "eventStatus": active_status}, {**item, "eventStatus": "EventCancelled"}]
+    events = parse_event_page(url, f'<script type="application/ld+json">{json.dumps(payload)}</script>')
+    event, = events
+    assert event.event_status == ("conflicting" if active_status else "eventcancelled")
+    chat.services.parser.parse.return_value.event_url = url
+    chat.services.sources.fetch.return_value = events
+    await chat.send_poster()
+    card_id, card = chat.outgoing[-1]
+    assert "Пришли ссылку на действующий сеанс" in card.text
+    assert [row[0].callback_data for row in chat.preview_keyboard(card_id).inline_keyboard] == [
+        "source:change_url", "source:cancel",
+    ]
+    chat.agent.generate_event_post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_source_street_without_comma_still_checks_city(chat):
+    url = "https://qtickets.ru/event/test"
+    item = {"@type": "Event", "name": "Артист", "location": {"name": "Клуб", "address": "Ангарск ул. Ленина 7"}}
+    chat.services.parser.parse.return_value.event_url = url
+    chat.services.sources.fetch.return_value = parse_event_page(
+        url, f'<script type="application/ld+json">{json.dumps(item)}</script>',
+    )
+    await chat.send_poster()
+    notice = chat.outgoing[-1][1].text
+    assert "Уточни город площадки" in notice and "Ангарск ул. Ленина 7" in notice
+    await chat.reply(11, "Ангарск ул. Ленина 7")
+    assert "Уточни город площадки" in chat.outgoing[-1][1].text
+    chat.agent.generate_event_post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmed_age", [None, "16+"])
+async def test_regeneration_uses_only_age_from_confirmed_source(chat, database, venue_service, confirmed_age):
+    chat.agent.generate_event_post.return_value = chat.agent.generate_event_post.return_value.model_copy(
+        update={"age_restriction": "18+"},
+    )
+    chat.services.sources.fetch.return_value[0].age_restriction = confirmed_age
+    if confirmed_age:
+        chat.services.enrichment = EventEnrichmentService(venue_service)
+    await chat.send_poster()
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
+    preview_id, _ = chat.outgoing[-1]
+    draft_id = chat.preview_keyboard(preview_id).inline_keyboard[0][0].callback_data.split(":", 1)[1]
+    await chat.click(preview_id, f"regen:{draft_id}")
+    request = chat.agent.regenerate_description.call_args.args[0]
+    assert request.event.age_restriction == confirmed_age
+    assert (await database.get_draft(draft_id)).age_restriction == confirmed_age
 
 
 @pytest.mark.asyncio
@@ -1444,11 +1589,12 @@ async def test_impossible_date_is_rejected_at_intake_and_in_reply(chat, venue_se
     await chat.database.insert_city_venue("Иркутск", Venue(key="club", name="Клуб", address="Улица, 1"))
     await chat.send_poster(caption="Артист\n31.02.2026\nКлуб\nhttps://qtickets.ru/event/test")
     assert "Такой даты в календаре нет" in chat.outgoing[-1][1].text
-    await chat.reply(11, "30 февраля 2026")
+    await chat.reply(11, "30 февраля 2026, 20:30")
     assert "Такой даты в календаре нет" in chat.outgoing[-1][1].text
     await chat.reply(12, "28.02.2026")
     await chat.click(chat.outgoing[-1][0], "source:confirm")
     assert "Дата: 28.02.2026" in chat.outgoing[-1][1].caption
+    assert "Время: 20:30" in chat.outgoing[-1][1].caption
 
 
 @pytest.mark.asyncio

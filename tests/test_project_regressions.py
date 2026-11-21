@@ -14,13 +14,15 @@ from app.services.entities import utf16_length
 from app.services.event_address import is_complete_address, parse_address
 from app.services.event_parser import caption_links, choose_event_url
 from app.services.post_builder import _description_with_exclamation
-from app.services.source_events import SourceEvent, parse_event_page
+from app.services.source_events import SourceEvent, is_event_source_url, parse_event_page
 from app.services.template_service import TemplateCaptureError, TemplateService
 
 
 @pytest.mark.parametrize("title", [
     "Группа, 21 ноября, 18:00 (открытие дверей), Клуб",
     "Группа, 21 ноября, 18:00 — открытие дверей, Клуб",
+    "Группа, 21 ноября, 18:00 — открытие дверей — Клуб",
+    "Группа, 21 ноября, 18:00 (вход с 18:00), Клуб",
     "Группа, 21 и 22 ноября в 19:00, Клуб",
     "Группа, 21, 22, 23 ноября в 19:00, Клуб",
 ])
@@ -32,10 +34,37 @@ def test_qtickets_title_does_not_guess_the_showtime(title):
         assert event.date is None
 
 
-@pytest.mark.parametrize("address", ["Ангарск, Ленина 7", "Ленина 7, Ангарск"])
-def test_compact_street_and_building_exposes_city_for_confirmation(address):
+def test_qtickets_distinguishes_showtime_from_a_different_parenthesized_door_clock():
+    event, = parse_event_page(
+        "https://qtickets.ru/event/test",
+        '<meta property="og:title" content="Группа, 21 ноября в 19:00 (вход с 18:00), Клуб">',
+    )
+    assert event.time == "19:00" and event.venue_name == "Клуб"
+    assert not event.time_needs_confirmation
+
+
+@pytest.mark.parametrize(("address", "street"), [
+    ("Ангарск, Ленина 7", "Ленина 7"),
+    ("Ленина 7, Ангарск", "Ленина 7"),
+    ("Ангарск ул. Ленина 7", "ул. Ленина 7"),
+    ("Ангарск улица Ленина, 7", "улица Ленина, 7"),
+])
+def test_compact_street_and_building_exposes_city_for_confirmation(address, street):
     parts = parse_address(address)
-    assert parts.possible_city == "Ангарск" and parts.street == "Ленина 7"
+    assert parts.possible_city == "Ангарск" and parts.street == street
+    assert is_complete_address(parts)
+
+
+@pytest.mark.parametrize("address", [
+    "Иркутск, этаж 2", "Клуб, вход 2", "Улица Ленина, офис 3", "Улица Ленина подъезд 3", "просп. Ленина, вх. 2",
+])
+def test_unit_number_is_not_a_street_address(address):
+    assert not is_complete_address(parse_address(address))
+
+
+def test_house_number_remains_valid_with_unit_details():
+    assert is_complete_address(parse_address("ул. Ленина 7, офис 2"))
+    assert is_complete_address(parse_address("ул. Ленина, д. 7 подъезд 2"))
 
 
 def test_an_explicit_landmark_can_identify_a_venue_without_house_number():
@@ -43,9 +72,14 @@ def test_an_explicit_landmark_can_identify_a_venue_without_house_number():
     assert not is_complete_address(parse_address("Ориентир: не знаю"))
 
 
-@pytest.mark.parametrize("ticket", ["https://qtickets.ru/event/123", "https://example.org/event"])
-def test_navigation_url_cannot_displace_a_supplied_ticket(ticket):
-    navigation = "https://afisha.yandex.ru/irkutsk"
+@pytest.mark.parametrize("ticket", [
+    "https://qtickets.ru/event/123?ref=exact!", "https://spb.qtickets.events/225269-boulevard-depo", "https://example.org/event",
+])
+@pytest.mark.parametrize("navigation", [
+    "https://afisha.yandex.ru/irkutsk", "https://qtickets.ru/organizers/example", "https://qtickets.events/about",
+])
+def test_navigation_url_cannot_displace_a_supplied_ticket(ticket, navigation):
+    assert not is_event_source_url(navigation)
     assert choose_event_url(caption_links(navigation)) is None
     assert choose_event_url(caption_links(f"{navigation}\n{ticket}")) == ticket
 
@@ -94,6 +128,25 @@ def test_model_contract_rejects_english_prose_and_links(valid_description):
     for description in (english, valid_description + " https://example.org/tickets"):
         with pytest.raises(ValidationError):
             AgentResult(artist=None, description=description, age_restriction=None, extra_info=None, warnings=[])
+
+
+@pytest.mark.asyncio
+async def test_age_migration_keeps_only_provenanced_values_from_older_drafts(database):
+    pending = PendingEvent(
+        telegram_user_id=1, telegram_message_id=10, photo_file_id="file", local_image_path="poster.jpg",
+        artist="Артист", date="21 ноября", venue_name="Клуб", venue_address="Улица, 1",
+        event_url="https://example.org/event",
+    )
+    unconfirmed = await database.create_draft(pending, description="", age_restriction="18+", extra_info=None, warnings=[])
+    confirmed = await database.create_draft(
+        pending.model_copy(update={"age_restriction": "16+", "source_fields": ["age_restriction"]}),
+        description="", age_restriction=None, extra_info=None, warnings=[],
+    )
+    await database.connection.execute("DELETE FROM settings WHERE key='confirmed_age_migration'")
+    await database.connection.commit()
+    await database.initialize()
+    assert (await database.get_draft(unconfirmed.id)).age_restriction is None
+    assert (await database.get_draft(confirmed.id)).age_restriction == "16+"
 
 
 def test_description_indents_each_nonempty_line_once():

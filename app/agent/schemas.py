@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
 from app.models import PendingEvent
 
 
+MIN_DESCRIPTION_WORDS = 30
 DESCRIPTION_WORD_RE = re.compile(r"[^\W_]+(?:[-‑'’][^\W_]+)*")
 DESCRIPTION_URL_RE = re.compile(
     r"https?://|www\.|\b[\w-]+\.(?:рф|com|org|net|info|events|[a-z]{2})(?=[/\s.,;!?)]|$)",
@@ -42,7 +43,7 @@ class AgentResult(BaseModel):
     @classmethod
     def check_word_count(cls, value: str) -> str:
         words = DESCRIPTION_WORD_RE.findall(value)
-        if not 30 <= len(words) <= 60:
+        if not MIN_DESCRIPTION_WORDS <= len(words) <= 60:
             raise ValueError("Description must contain 30–60 words")
         if DESCRIPTION_URL_RE.search(value):
             raise ValueError("Description must not contain URLs")

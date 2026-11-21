@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from app.models import PendingEvent
-from app.services.event_address import same_venue_address
+from app.services.event_address import is_complete_address, parse_address, same_venue_address
 from app.services.source_events import SourceEvent, same_event_date
 from app.services.venue_service import VenueService, normalize_venue_key
 
@@ -13,6 +13,9 @@ class EventEnrichmentService:
     async def apply(self, pending: PendingEvent, source: SourceEvent) -> PendingEvent:
         applied: list[str] = []
         venues = self._venues.for_city(pending.city)
+        source_address = source.venue_address
+        if source_address and not is_complete_address(parse_address(source_address, venue_name=source.venue_name)):
+            source_address = None
         updates: dict[str, object] = {
             "source_url": pending.source_url or source.source_url,
             "source_provider": source.provider,
@@ -43,29 +46,29 @@ class EventEnrichmentService:
                 updates.update(
                     venue_key=None,
                     venue_name=source.venue_name,
-                    venue_address=source.venue_address,
+                    venue_address=source_address,
                     unknown_venue_name=source.venue_name,
-                    venue_save_decided=not bool(source.venue_address),
+                    venue_save_decided=not bool(source_address),
                 )
                 applied.append("venue_name")
-                if source.venue_address:
+                if source_address:
                     applied.append("venue_address")
         elif (
             source.venue_name
-            and source.venue_address
+            and source_address
             and pending.unknown_venue_name
             and not pending.venue_address
             and normalize_venue_key(source.venue_name) == normalize_venue_key(pending.unknown_venue_name)
         ):
-            known = await venues.find(pending.unknown_venue_name, address=source.venue_address)
-            if known and same_venue_address(known.address, source.venue_address, pending.city):
+            known = await venues.find(pending.unknown_venue_name, address=source_address)
+            if known and same_venue_address(known.address, source_address, pending.city):
                 updates.update(
                     venue_key=known.key, venue_name=known.name, venue_address=known.address,
                     unknown_venue_name=None, venue_save_decided=True,
                 )
             else:
                 updates.update(
-                    venue_name=pending.unknown_venue_name, venue_address=source.venue_address, venue_save_decided=False,
+                    venue_name=pending.unknown_venue_name, venue_address=source_address, venue_save_decided=False,
                 )
             applied.append("venue_address")
 
