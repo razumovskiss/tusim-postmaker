@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import aiohttp
 from pydantic import BaseModel, Field
 
-from app.services.event_address import city_key, normalize_venue_key, parse_address
+from app.services.event_address import city_key, normalize_venue_key, parse_address, street_address_key
 
 
 AFISHA_HOSTS = {"afisha.ru", "www.afisha.ru"}
@@ -37,7 +37,10 @@ QTICKETS_DOORS = (
     r"(?:открытие\s+дверей|двери(?:\s+(?:открываются|откроются))?|"
     r"сбор(?:\s+гостей)?|вход(?:\s+(?:открывается|откроется))?)"
 )
-QTICKETS_LABELED_DOOR_CLOCK = rf"\b{QTICKETS_DOORS}\s*[:—–-]?\s*(?:(?:в|с)\s+)?{TIME_RE.pattern}"
+QTICKETS_LABELED_DOOR_CLOCK = (
+    rf"\b{QTICKETS_DOORS}\s*[:—–-]?\s*(?:(?:в|с)\s+)?{TIME_RE.pattern}"
+    rf"(?:[ \t]*(?:до\b|[-–—])[ \t]*{TIME_RE.pattern})?"
+)
 QTICKETS_DOORS_BEFORE_TIME = re.compile(
     rf"\(\s*{QTICKETS_LABELED_DOOR_CLOCK}\s*\)|{QTICKETS_LABELED_DOOR_CLOCK}", re.IGNORECASE,
 )
@@ -389,10 +392,15 @@ def _session_location(event: SourceEvent) -> tuple[str, tuple[str, ...]]:
         event.venue_city, event.venue_city_candidate, *event.venue_city_conflicts,
     ) if city}))
     address = parse_address(event.venue_address or "", venue_name=event.venue_name)
-    return normalize_venue_key(address.street or event.venue_address or ""), cities
+    return street_address_key(address.street or event.venue_address or ""), cities
 
 
 def _merge_session_addresses(variants: list[SourceEvent]) -> list[SourceEvent]:
+    return [events[0].model_copy(update={"event_status": _session_status(events)})
+            for events in _session_address_groups(variants)]
+
+
+def _session_address_groups(variants: list[SourceEvent]) -> list[list[SourceEvent]]:
     places: dict[tuple[str, tuple[str, ...]], list[SourceEvent]] = {}
     for event in variants:
         places.setdefault(_session_location(event), []).append(event)
@@ -406,9 +414,9 @@ def _merge_session_addresses(variants: list[SourceEvent]) -> list[SourceEvent]:
         elif len(richer) > 1:
             status = _session_status(events)
             if status and status != "eventscheduled":
-                return [events[0].model_copy(update={"event_status": "conflicting"})]
+                return [[events[0].model_copy(update={"event_status": "conflicting"})]]
             del places[location]
-    return [events[0].model_copy(update={"event_status": _session_status(events)}) for events in places.values()]
+    return list(places.values())
 
 
 def _json_ld_events(scripts: list[str]) -> Iterator[dict[str, Any]]:
@@ -784,13 +792,14 @@ def _local_start(value: Any, *, utc_zone: str | None, require_local_time: bool) 
     if start is None:
         return None
     parsed, has_time = start
-    if require_local_time and parsed.utcoffset() == timedelta(0):
-        if not utc_zone:
-            return None
+    offset = parsed.utcoffset()
+    if require_local_time and offset is not None and utc_zone:
         try:
             parsed = parsed.astimezone(ZoneInfo(utc_zone))
         except (ZoneInfoNotFoundError, ValueError, OverflowError):
             return None
+    elif require_local_time and offset == timedelta(0):
+        return None
     return parsed, has_time
 
 
@@ -800,17 +809,20 @@ def _yandex_events(parser: _PageParser, html: str, url: str) -> list[SourceEvent
         slot for match in SINGLE_SHOWTIME_RE.finditer(html) if (slot := _local_slot(match["value"])) is not None
     }
     date, year, matching_slots, title_time = _yandex_schedule(title, published_slots)
-    by_event = {}
+    by_event: dict[tuple[str, str], list[SourceEvent]] = {}
+    slots_by_record: dict[int, tuple[datetime | None, bool]] = {}
     for item in _json_ld_events(parser.json_ld):
         event = _json_ld_event(item, "yandex_afisha", url)
-        slot, scoped = _yandex_linked_slot(item, matching_slots)
-        identity = (normalize_venue_key(event.artist or ""), normalize_venue_key(event.venue_name or ""),
-                    _session_location(event))
-        versions = by_event.setdefault(identity, {})
-        key = (slot, scoped if slot is None else False)
-        versions.setdefault(key, []).append((event, (slot, scoped)))
+        identity = (normalize_venue_key(event.artist or ""), normalize_venue_key(event.venue_name or ""))
+        by_event.setdefault(identity, []).append(event)
+        slots_by_record[id(event)] = _yandex_linked_slot(item, matching_slots)
     candidates = []
-    for versions in by_event.values():
+    for location in (group for records in by_event.values() for group in _session_address_groups(records)):
+        versions: dict[tuple[datetime | None, bool], list[tuple[SourceEvent, tuple[datetime | None, bool]]]] = {}
+        for event in location:
+            slot, scoped = slots_by_record.get(id(event), (None, False))
+            key = (slot, scoped if slot is None else False)
+            versions.setdefault(key, []).append((event, (slot, scoped)))
         linked = [key for key in versions if key[0] is not None]
         if linked:
             unlinked = versions.pop((None, False), [])
@@ -821,7 +833,14 @@ def _yandex_events(parser: _PageParser, html: str, url: str) -> list[SourceEvent
                 return [event.model_copy(update={"event_status": "conflicting"})]
         for group in versions.values():
             event, slot = next((version for version in reversed(group) if version[1][1]), group[0])
-            candidates.append((event.model_copy(update={"event_status": _session_status([e for e, _ in group])}), slot))
+            # Carry address evidence if a scoped duplicate omitted it.
+            location_facts = {"venue_address": event.venue_address or location[0].venue_address}
+            city_fields = ("venue_city", "venue_city_candidate", "venue_city_conflicts")
+            if not any(getattr(event, field) for field in city_fields):
+                location_facts.update((field, getattr(location[0], field)) for field in city_fields)
+            candidates.append((event.model_copy(update={
+                **location_facts, "event_status": _session_status([e for e, _ in group]),
+            }), slot))
     if not candidates:
         event = _yandex_from_meta(parser.meta, url)
         if event is None:

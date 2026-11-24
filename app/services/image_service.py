@@ -17,7 +17,12 @@ class ImageService:
         if extension not in {".jpg", ".jpeg", ".png", ".webp"}:
             extension = ".jpg"
         target = self._images_dir / f"{uuid.uuid4()}{extension}"
-        await bot.download(remote_file, destination=target)
+        temporary = target.with_suffix(f"{extension}.part")
+        try:
+            await bot.download(remote_file, destination=temporary)
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
         return target
 
     def delete_photo(self, photo_path: str) -> None:

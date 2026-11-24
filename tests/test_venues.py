@@ -2,6 +2,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
+from aiosqlite import Cursor
 
 from app.models import PendingEvent, Venue
 from app.services.venue_service import VenueService
@@ -91,3 +92,52 @@ async def test_city_aliases_reuse_default_and_migrate_preexisting_directories(da
     venues = await database.list_city_venues("г. ИРКУТСК")
     assert {venue.address for venue in venues} == {saved.address, alias.address}
     assert len({venue.key for venue in venues}) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_normalized", [False, True])
+async def test_city_migration_merges_equivalent_venues_and_preserves_aliases(database, already_normalized):
+    original = Venue(key="moon", name="Клуб Луна", address="ул. Ленина, 7", aliases=["Луна"])
+    duplicate = original.model_copy(update={"address": "Ленина, 7", "aliases": ["Moon"]})
+    await database.connection.execute("DELETE FROM settings WHERE key='merged_venue_addresses'")
+    if already_normalized:
+        duplicate.key = "moon-2"
+        cities = ("иркутск", "иркутск")
+    else:
+        await database.connection.execute("DELETE FROM settings WHERE key='normalized_city_keys'")
+        cities = ("Иркутск", "г. Иркутск")
+    await database.connection.executemany("INSERT INTO city_venues VALUES (?,?,?)", [
+        (city, venue.key, venue.model_dump_json()) for city, venue in zip(cities, (original, duplicate))
+    ])
+    await database.connection.commit()
+    await database.initialize()
+    await database.initialize()
+    saved, = await database.list_city_venues("г. Иркутск")
+    assert saved.key == original.key and saved.address == original.address and saved.aliases == ["Луна", "Moon"]
+    directory = VenueService(database, Path("unused.json"), "Иркутск")
+    assert (await directory.find_in_text("Клуб Луна"))[0] == saved
+
+
+@pytest.mark.asyncio
+async def test_concurrent_commit_can_finish_while_city_display_name_is_being_read(database, monkeypatch):
+    await database.set_editor(1, "Томск")
+    reading = asyncio.Event()
+    released = asyncio.Event()
+    fetchone = Cursor.fetchone
+
+    async def pause_read(cursor):
+        if cursor.description and cursor.description[0][0] == "display_name":
+            reading.set()
+            await released.wait()
+        return await fetchone(cursor)
+
+    monkeypatch.setattr(Cursor, "fetchone", pause_read)
+    assigning = asyncio.create_task(database.set_editor(2, "г. Иркутск"))
+    try:
+        await asyncio.wait_for(reading.wait(), 3)
+        await asyncio.wait_for(database.set_editor(1, None), 3)
+    finally:
+        released.set()
+        await assigning
+    assert await database.editor_city(1) is None
+    assert await database.editor_city(2) == "Иркутск"

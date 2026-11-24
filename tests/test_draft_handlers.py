@@ -237,24 +237,40 @@ async def test_deleted_undelivered_preview_resends_prepared_photo_without_model(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("local_poster", [True, False])
-async def test_refused_file_id_uploads_saved_poster_or_ends_delivery(chat, database, local_poster):
+async def test_refused_generated_preview_photo_uses_local_file_or_preserves_caption_for_replacement(chat, database, local_poster):
     if local_poster:
         chat.services.images.save_photo.return_value.write_bytes(b"synthetic image")
 
     async def reject_file_id(method):
-        if isinstance(method, SendPhoto) and isinstance(method.photo, str):
+        if isinstance(method, SendPhoto) and method.photo == "file":
             raise TelegramBadRequest(method, "wrong file identifier/HTTP URL specified")
 
     chat.before_request.side_effect = reject_file_id
     await chat.send_poster()
     await chat.click(chat.outgoing[-1][0], "source:confirm")
-    assert await database.pending_deliveries(42) == []
     sent = chat.outgoing[-1][1]
     if local_poster:
         assert isinstance(sent, SendPhoto) and isinstance(sent.photo, FSInputFile)
+        assert await database.pending_deliveries(42) == []
     else:
-        assert "Telegram отклонил превью" in sent.text
-        assert sent.reply_markup is None
+        (draft_id, _), = await database.pending_deliveries(42)
+        draft = await database.get_draft(draft_id)
+        assert draft.pending_preview.needs_photo and not draft.pending_preview.manual
+        caption = draft.pending_preview.text
+        await database.close()
+        await database.connect()
+        await database.initialize()
+        await chat.send(11, text="/retry_preview")
+        card_id, card = chat.outgoing[-1]
+        assert card.reply_markup.inline_keyboard[0][0].callback_data == f"poster:{draft_id}"
+        await chat.click(card_id, f"poster:{draft_id}")
+        prompt_id = chat.outgoing[-1][0]
+        await chat.send(12, photo=[{"file_id": "new", "file_unique_id": "unique", "width": 1, "height": 1}],
+                        reply_to_message={**chat.message_fields, "message_id": prompt_id})
+        sent = chat.outgoing[-1][1]
+        assert isinstance(sent, SendPhoto) and (sent.photo, sent.caption) == ("new", caption)
+        assert (await database.get_draft(draft_id)).status == DraftStatus.READY
+    chat.agent.generate_event_post.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -1675,6 +1691,47 @@ async def test_editor_schedule_preserves_venue_and_asks_about_alternative_times(
     await chat.reply(12, "Время 19.05")
     assert "Дата: 21 ноября" in chat.outgoing[-1][1].text
     assert "Время: 19:05" in chat.outgoing[-1][1].text
+
+
+@pytest.mark.asyncio
+async def test_schedule_confirmation_keeps_time_when_editor_corrects_one_of_two_dates(chat, venue_service):
+    chat.services.parser = EventParser(venue_service)
+    await chat.database.insert_city_venue("Иркутск", Venue(key="club", name="Клуб", address="Улица, 1"))
+    await chat.send_poster(caption="Артист\nКлуб\n21–22 ноября в 20:30\nhttps://qtickets.ru/event/test")
+    assert "Пришли одну точную дату" in chat.outgoing[-1][1].text
+    await chat.reply(11, "22 ноября")
+    card_id, card = chat.outgoing[-1]
+    assert "Артист: Артист" in card.text and "Дата: 22 ноября" in card.text and "Время: 20:30" in card.text
+    await chat.click(card_id, "source:edit:date")
+    await chat.reply(12, "22 ноября, вход с 18:00 до 19:30")
+    assert "Пришли точное время" in chat.outgoing[-1][1].text
+    chat.agent.generate_event_post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit_address", ["ул. Новая, 5", "Иркутская обл. Ангарск; ул. Новая, 5", ""])
+async def test_labeled_editor_address_has_priority_or_requires_correction(chat, venue_service, explicit_address):
+    await chat.database.insert_city_venue("Иркутск", Venue(key="club", name="Клуб", address="ул. Ленина, 7"))
+    chat.services.parser = EventParser(venue_service)
+    chat.services.venues = venue_service
+    chat.services.enrichment = EventEnrichmentService(venue_service)
+    chat.services.sources.fetch.return_value[0].venue_name = "Клуб"
+    chat.services.sources.fetch.return_value[0].venue_address = "ул. Ленина, 7"
+    chat.services.sources.fetch.return_value[0].description = "Описание страницы"
+    await chat.send_poster(caption=f"Группа\n21 ноября\nКлуб\nАдрес: {explicit_address}\nhttps://qtickets.ru/event/test")
+    card_id, card = chat.outgoing[-1]
+    if explicit_address != "ул. Новая, 5":
+        assert "Пришли её адрес" in card.text
+        chat.agent.generate_event_post.assert_not_awaited()
+        await chat.reply(11, "ул. Новая, 5")
+        await chat.click(chat.outgoing[-1][0], "venue:once")
+        card_id, card = chat.outgoing[-1]
+    assert "Артист: Группа\n" in card.text and "Адрес: ул. Новая, 5" in card.text
+    await chat.click(card_id, "source:confirm")
+    if explicit_address == "ул. Новая, 5":
+        await chat.click(chat.outgoing[-1][0], "venue:once")
+    assert "Адрес площадки: ул. Новая, 5" in chat.outgoing[-1][1].caption
+    assert [venue.address for venue in await venue_service.for_city("Иркутск").list_venues()] == ["ул. Ленина, 7"]
 
 
 @pytest.mark.asyncio

@@ -10,7 +10,7 @@ from weakref import WeakValueDictionary
 import aiosqlite
 
 from app.models import DEFAULT_CITY, DraftStatus, EventDraft, PendingEvent, PreparedPreview, TemplateData, Venue, VerificationCleanup
-from app.services.event_address import city_display_name, city_key
+from app.services.event_address import city_display_name, city_key, normalize_venue_key, same_venue_address
 
 
 def _now() -> datetime:
@@ -123,6 +123,7 @@ class Database:
         )
         await self._migrate_legacy_previews(columns)
         await self._migrate_city_keys()
+        await self._merge_duplicate_venue_addresses()
         if "age_restriction" in columns:
             await self.connection.execute(
                 """UPDATE drafts SET age_restriction=NULL WHERE age_restriction IS NOT NULL
@@ -202,6 +203,35 @@ class Database:
                 venue = venue.model_copy(update={"key": f"{base_key}-{suffix}"})
         await self.connection.execute("INSERT INTO settings (key,value) VALUES (?,'1')", (marker,))
 
+    async def _merge_duplicate_venue_addresses(self) -> None:
+        marker = "merged_venue_addresses"
+        cursor = await self.connection.execute("SELECT 1 FROM settings WHERE key=?", (marker,))
+        if await cursor.fetchone():
+            return
+        default_key = city_key(DEFAULT_CITY)
+        rows = await (await self.connection.execute("SELECT city,payload FROM city_venues ORDER BY rowid")).fetchall()
+        directories = {default_key: await self.list_venues()}
+        for row in rows:
+            directories.setdefault(row["city"], []).append(Venue.model_validate_json(row["payload"]))
+        for city, venues in directories.items():
+            by_name: dict[str, list[Venue]] = {}
+            for venue in venues:
+                namesakes = by_name.setdefault(normalize_venue_key(venue.name), [])
+                match = next((saved for saved in namesakes if same_venue_address(saved.address, venue.address, city)), None)
+                if match is None:
+                    namesakes.append(venue)
+                    continue
+                match.aliases = list(dict.fromkeys([*match.aliases, *venue.aliases]))
+                if city == default_key:
+                    await self.connection.execute("UPDATE venues SET aliases_json=? WHERE key=?", (json.dumps(match.aliases), match.key))
+                    await self.connection.execute("DELETE FROM venues WHERE key=?", (venue.key,))
+                else:
+                    await self.connection.execute(
+                        "UPDATE city_venues SET payload=? WHERE city=? AND key=?", (match.model_dump_json(), city, match.key),
+                    )
+                    await self.connection.execute("DELETE FROM city_venues WHERE city=? AND key=?", (city, venue.key))
+        await self.connection.execute("INSERT INTO settings (key,value) VALUES (?,'1')", (marker,))
+
     async def editor_city(self, user_id: int) -> str | None:
         async with self.connection.execute("SELECT city FROM editors WHERE user_id=?", (user_id,)) as cursor:
             row = await cursor.fetchone()
@@ -211,12 +241,8 @@ class Database:
         key = city_key(name)
         if key == city_key(DEFAULT_CITY):
             return DEFAULT_CITY
-        async with self.connection.execute(
-            """INSERT INTO cities VALUES (?,?)
-            ON CONFLICT(normalized_name) DO UPDATE SET normalized_name=excluded.normalized_name
-            RETURNING display_name""",
-            (key, city_display_name(name)),
-        ) as cursor:
+        await self.connection.execute("INSERT OR IGNORE INTO cities VALUES (?,?)", (key, city_display_name(name)))
+        async with self.connection.execute("SELECT display_name FROM cities WHERE normalized_name=?", (key,)) as cursor:
             row = await cursor.fetchone()
         await self.connection.commit()
         return row["display_name"]

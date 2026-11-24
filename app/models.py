@@ -30,11 +30,14 @@ class ParsedCaption(BaseModel):
     artist: str | None = None
     date: str | None = None
     invalid_date: bool = False
+    date_needs_confirmation: bool = False
     time: str = "19:00"
     time_explicit: bool = False
     time_needs_confirmation: bool = False
     event_url: str | None = None
     venue: Venue | None = None
+    venue_address: str | None = None
+    address_needs_confirmation: bool = False
     unknown_venue_name: str | None = None
 
 
@@ -53,12 +56,14 @@ class PendingEvent(BaseModel):
     artist: str | None = None
     date: str | None = None
     invalid_date: bool = False
+    date_needs_confirmation: bool = False
     time_needs_confirmation: bool = False
     source_notice: str | None = None
     time: str = "19:00"
     venue_key: str | None = None
     venue_name: str | None = None
     venue_address: str | None = None
+    address_needs_confirmation: bool = False
     unknown_venue_name: str | None = None
     event_url: str | None = None
     source_url: str | None = None

@@ -14,6 +14,7 @@ _ADMIN_AREA = re.compile(
     r"\b(?:район\w*|р[-‐‑–]н|микрорайон\w*|мкр|квартал\w*|округ\w*|область|обл|край|республика"
     r"|жилмассив|жилой\s+массив|жилой\s+комплекс)\b", re.IGNORECASE,
 )
+_REGION_SUFFIX = re.compile(r"\b(?:область|обл\.?|край|округ|район)(?=\s|$)", re.IGNORECASE)
 _VENUE_COMPONENT = re.compile(r"\b(?:дк|клуб|театр|дворец|сцена|зал|этаж\w*|офис\w*|корпус\w*|подъезд\w*)\b", re.IGNORECASE)
 _UNIT_MARKER = re.compile(
     r"\b(?:этаж|эт|вход|вх|офис|оф|подъезд|под|помещение|пом|зал|павильон|пав|корпус|корп|кв|строение|стр)"
@@ -47,18 +48,30 @@ class AddressParts:
 def parse_address(address: str, *, locality: str | None = None, venue_name: str | None = None) -> AddressParts:
     def looks_like_city(part: str) -> bool:
         return bool(
-            re.fullmatch(r"[А-ЯЁа-яё]+(?:[ -][А-ЯЁа-яё]+)*", part)
+            re.fullmatch(r"[А-ЯЁа-яё]+(?:[ \-‐‑–][А-ЯЁа-яё]+)*", part)
             and normalize_venue_key(part) != normalize_venue_key(venue_name or "")
             and not (_STREET_MARKER.search(part) or _ADMIN_AREA.search(part) or _VENUE_COMPONENT.search(part))
         )
 
-    raw_parts = [part.strip() for part in address.split(",") if part.strip()]
-    parts = [part for part in raw_parts if not _COUNTRY_OR_POSTCODE.fullmatch(part)
-             and not (_ADMIN_AREA.search(part) and not (_STREET_MARKER.search(part) or part.casefold().startswith("ориентир:")))]
-    has_geography = len(parts) < len(raw_parts)
+    raw_parts = [part.strip() for part in re.split(r"[,;\n]", address) if part.strip()]
+    parts = []
+    has_geography = False
+    for part in raw_parts:
+        street_marker = _STREET_MARKER.search(part)
+        landmark = part.casefold().startswith("ориентир:")
+        region = _REGION_SUFFIX.search(part)
+        if not landmark and region and region.start() and (not street_marker or region.start() < street_marker.start()):
+            part = part[region.end():].strip()
+            has_geography = True
+            street_marker = _STREET_MARKER.search(part)
+        if not part or _COUNTRY_OR_POSTCODE.fullmatch(part) or (_ADMIN_AREA.search(part) and not (street_marker or landmark)):
+            has_geography = True
+            continue
+        parts.append(part)
     if parts and (marker := _STREET_MARKER.search(parts[0])) and marker.start():
         prefix, street = parts[0][:marker.start()].strip(), parts[0][marker.start():].strip()
-        if looks_like_city(_CITY_PREFIX.sub("", prefix)):
+        street_name = parts[0][marker.end():].strip()
+        if street_name and not _HOUSE_NUMBER.fullmatch(street_name) and looks_like_city(_CITY_PREFIX.sub("", prefix)):
             parts[:1] = [prefix, street]
     cities = {}
     if locality and city_key(locality) and not _ADMIN_AREA.search(locality):
@@ -133,6 +146,13 @@ def is_complete_address(parts: AddressParts) -> bool:
     return False
 
 
+def is_local_address(address: str, city: str, *, venue_name: str | None = None) -> bool:
+    parts = parse_address(address, locality=city, venue_name=venue_name)
+    return is_complete_address(parts) and all(
+        city_key(value) == city_key(city) for value in (*parts.cities, parts.possible_city) if value
+    )
+
+
 def same_venue_address(first: str, second: str, city: str) -> bool:
     normalized = []
     for address in (first, second):
@@ -140,5 +160,9 @@ def same_venue_address(first: str, second: str, city: str) -> bool:
         localities = {city_key(value) for value in (*parts.cities, parts.possible_city) if value}
         if parts.street and (not localities or localities == {city_key(city)}):
             address = parts.street
-        normalized.append(re.sub(r"^ул(?:ица)?-", "", normalize_venue_key(address)))
+        normalized.append(street_address_key(address))
     return normalized[0] == normalized[1]
+
+
+def street_address_key(street: str) -> str:
+    return re.sub(r"^ул(?:ица)?-", "", normalize_venue_key(street))

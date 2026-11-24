@@ -24,6 +24,7 @@ from app.services.template_service import TemplateCaptureError, TemplateService
     "Группа, 21 ноября, 18:00 — открытие дверей, Клуб",
     "Группа, 21 ноября, 18:00 — открытие дверей — Клуб",
     "Группа, 21 ноября, 18:00 (вход с 18:00), Клуб",
+    "Группа, 21 ноября, вход с 18:00 до 19:30, Клуб",
     "Группа, 21 и 22 ноября в 19:00, Клуб",
     "Группа, 21, 22, 23 ноября в 19:00, Клуб",
 ])
@@ -66,6 +67,8 @@ def test_unit_number_is_not_a_street_address(address):
 def test_house_number_remains_valid_with_unit_details():
     assert is_complete_address(parse_address("ул. Ленина 7, офис 2"))
     assert is_complete_address(parse_address("ул. Ленина, д. 7 подъезд 2"))
+    parts = parse_address("Ленинский проспект, 7")
+    assert parts.possible_city is None and is_complete_address(parts)
 
 
 @pytest.mark.parametrize(("address", "cities", "street"), [
@@ -73,6 +76,9 @@ def test_house_number_remains_valid_with_unit_details():
     ("г. Иркутск, ул. Ленина, 7, Ангарск, Иркутская область", {"г. Иркутск", "Ангарск"}, "ул. Ленина, 7"),
     ("Иркутск, Ангарск, ул. Ленина, 7", {"Иркутск", "Ангарск"}, "ул. Ленина, 7"),
     ("ул. Ленина, 7, Ангарск, подъезд 2", {"Ангарск"}, "ул. Ленина, 7, подъезд 2"),
+    ("Иркутская обл. Ангарск, ул. Ленина, 7", {"Ангарск"}, "ул. Ленина, 7"),
+    ("Иркутская область г. Ангарск ул. Ленина 7", {"г. Ангарск"}, "ул. Ленина 7"),
+    ("Ангарск; ул. Ленина, 7", {"Ангарск"}, "ул. Ленина, 7"),
 ])
 def test_region_does_not_hide_city_evidence(address, cities, street):
     parts = parse_address(address)
@@ -83,6 +89,9 @@ def test_region_does_not_hide_city_evidence(address, cities, street):
 @pytest.mark.parametrize(("text", "date", "time", "needs_time"), [
     ("21 ноября, двери 18:00, начало 19:30", "21 ноября", "19:30", False),
     ("21 ноября, вход с 18:00", "21 ноября", None, True),
+    ("21 ноября, вход с 18:00 до 19:30", "21 ноября", None, True),
+    ("21 ноября, сбор гостей с 18.05 до 19.10; начало 20:30", "21 ноября", "20:30", False),
+    ("21 ноября, двери 18:00–19:30; начало 20:30", "21 ноября", "20:30", False),
     ("18:00 или 20:00", None, None, True),
     ("21 ноября, 20.30", "21 ноября", "20:30", False),
     ("Время 19.05", None, "19:05", False),
@@ -93,6 +102,15 @@ def test_region_does_not_hide_city_evidence(address, cities, street):
 def test_editor_schedule_distinguishes_dates_start_and_door_clocks(text, date, time, needs_time):
     parsed = parse_editor_schedule(text)
     assert (parsed.date, parsed.time, parsed.needs_time) == (date, time, needs_time)
+
+
+@pytest.mark.parametrize("text", [
+    "21 ноября или 22 ноября в 19:00", "21–22 ноября в 19:00", "21 и 22 ноября 19:00", "21–22.11 в 19:00",
+])
+def test_editor_schedule_keeps_clock_while_asking_for_one_date(text):
+    schedule = parse_editor_schedule(text)
+    assert schedule.date is None and schedule.needs_date
+    assert schedule.time == "19:00" and not schedule.needs_time
 
 
 @pytest.mark.parametrize("provider", ["qtickets", "yandex"])
@@ -113,6 +131,39 @@ def test_structured_duplicate_status_is_combined_before_session_selection(provid
         versions[1]["location"]["address"] = "ул. Ленина, 2"
         html = f'<script type="application/ld+json">{json.dumps(versions)}</script>'
         assert {event.event_status for event in parse_event_page(url, html)} == {"eventcancelled", "eventscheduled"}
+
+
+@pytest.mark.parametrize("provider", ["qtickets", "yandex"])
+@pytest.mark.parametrize("other_city", [None, "Ангарск"])
+def test_session_status_uses_equivalent_streets_but_keeps_distinct_cities(provider, other_city):
+    url = "https://qtickets.ru/event/test" if provider == "qtickets" else "https://afisha.yandex.ru/irkutsk/concert/test"
+    base = {"@type": "MusicEvent", "name": "Группа", "startDate": "2026-11-21T19:30:00+08:00"}
+    versions = [
+        {**base, "eventStatus": status, "location": {"name": "Клуб", "address": {"streetAddress": address, "addressLocality": city}}}
+        for status, address, city in (
+            ("EventCancelled", "ул. Ленина, 7", "Иркутск"), ("EventScheduled", "Ленина, 7", other_city),
+        )
+    ]
+    html = ('<meta property="og:title" content="Группа, 21 ноября 2026, 19:30">'
+            '<script>var data = {"singleShowtime":"2026-11-21T19:30:00"};</script>'
+            f'<script type="application/ld+json">{json.dumps(versions)}</script>')
+    options = parse_event_page(url, html)
+    if other_city:
+        assert {event.event_status for event in options} == {"eventcancelled", "eventscheduled"}
+        assert {event.venue_city for event in options} == {"Иркутск", "Ангарск"}
+    else:
+        event, = options
+        assert event.event_status == "conflicting" and event.venue_city == "Иркутск"
+
+
+@pytest.mark.parametrize(("zone", "date", "time"), [
+    ("Asia/Irkutsk", "22 ноября", "00:30"), ("Invalid/Zone", None, None), (None, "21 ноября", "19:30"),
+])
+def test_qtickets_uses_explicit_venue_zone_for_nonzero_offset(zone, date, time):
+    item = {"@type": "Event", "name": "Тест", "startDate": "2026-11-21T19:30:00+03:00",
+            "location": {"name": "Клуб", "timeZone": zone}}
+    event, = parse_event_page("https://qtickets.ru/event/test", f'<script type="application/ld+json">{json.dumps(item)}</script>')
+    assert (event.date, event.time, event.time_needs_confirmation) == (date, time, time is None)
 
 
 def test_an_explicit_landmark_can_identify_a_venue_without_house_number():

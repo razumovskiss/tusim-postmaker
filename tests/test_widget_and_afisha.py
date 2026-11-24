@@ -152,6 +152,7 @@ def test_afisha_selector_must_match_schedule_and_allowed_host():
 
 @pytest.mark.parametrize(("start", "zone", "date", "time"), [
     ("2026-11-21T17:30:00Z", "Asia/Irkutsk", "22 ноября", "01:30"),
+    ("2026-11-21T19:30:00+03:00", "Asia/Irkutsk", "22 ноября", "00:30"),
     ("2026-11-21T17:30:00Z", None, None, None),
     ("2026-11-21t19:30:00+08:00", None, "21 ноября", "19:30"),
 ])

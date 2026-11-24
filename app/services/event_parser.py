@@ -5,10 +5,12 @@ from dataclasses import dataclass
 
 from aiogram.types import MessageEntity
 
-from app.models import ParsedCaption
+from app.models import DEFAULT_CITY, ParsedCaption
 from app.services.entities import utf16_offset_to_python_index
+from app.services.event_address import is_local_address, same_venue_address
 from app.services.source_events import (
     QTICKETS_DOORS, QTICKETS_DOORS_AFTER_TIME, is_calendar_date, is_event_source_url, is_supported_source_url,
+    same_event_date,
 )
 from app.services.venue_service import VenueService
 
@@ -19,6 +21,10 @@ LINK_LABEL_RE = re.compile(
     r"ссылка\s+на\s+билеты|профиль|подробнее|регистрация)", re.IGNORECASE,
 )
 TICKET_CTA_RE = re.compile(r"(?:купить|заказать|забронировать)\s+билеты?\b", re.IGNORECASE)
+ADDRESS_LINE_RE = re.compile(
+    r"^[ \t]*адрес(?:[ \t]+площадки)?[ \t]*(?:[:—–-][ \t]*(?P<address>[^\r\n]*)|(?=\r?$))",
+    re.IGNORECASE | re.MULTILINE,
+)
 TIME_RE = re.compile(r"(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d(?!\d)")
 MONTHS = "января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря"
 DATE_RE = re.compile(
@@ -27,6 +33,12 @@ DATE_RE = re.compile(
     re.IGNORECASE,
 )
 EDITOR_CLOCK_RE = re.compile(r"(?<![\d.])(?P<hour>[01]?\d|2[0-3])(?P<separator>[:.])(?P<minute>[0-5]\d)(?!\d|[./-]\d)")
+COMPACT_DATES_RE = re.compile(
+    rf"(?<![\d:./-])(?:(?:0?[1-9]|[12]\d|3[01])\s*(?:[-–—,]|\b(?:и|или)\b)\s*)+"
+    rf"(?:0?[1-9]|[12]\d|3[01])(?:\s*(?:{MONTHS})(?:\s+\d{{4}})?(?!\w)|[./](?:0?[1-9]|1[0-2])(?:[./]\d{{2,4}})?(?![\d:]))",
+    re.IGNORECASE,
+)
+DOOR_RANGE_END_RE = re.compile(rf"[ \t]*(?:до\b|[-–—])[ \t]*{EDITOR_CLOCK_RE.pattern}", re.IGNORECASE)
 CLOCK_ROLE_RE = re.compile(
     rf"\b(?:(?P<door>{QTICKETS_DOORS})|время(?:\s+начала)?|начало(?:\s+концерта)?|старт)"
     r"[ \t]*[:—–-]?[ \t]*(?:(?:в|с)[ \t]+)?$", re.IGNORECASE,
@@ -39,22 +51,26 @@ class EditorSchedule:
     time: str | None
     needs_time: bool
     spans: list[tuple[int, int]]
+    needs_date: bool = False
 
 
 def parse_editor_schedule(text: str) -> EditorSchedule:
     dates = list(DATE_RE.finditer(text))
+    compact_dates = list(COMPACT_DATES_RE.finditer(text))
     consumed_dates = set()
     times = set()
     spans = []
     for clock in EDITOR_CLOCK_RE.finditer(text):
-        if spans and clock.start() < spans[-1][1]:
+        if (spans and clock.start() < spans[-1][1]) or any(
+            date.start() <= clock.start() < date.end() for date in compact_dates
+        ):
             continue
         role = CLOCK_ROLE_RE.search(text[:clock.start()])
         matching_date = next((date for date in dates if date.span() == clock.span()), None)
         if matching_date and not role:
             # A dotted clock that also looks like a date needs a preceding date or a time label.
             earlier_date = any(date not in consumed_dates and date.end() <= clock.start()
-                               and re.fullmatch(r"[\s,;—–-]*(?:в\s+)?", text[date.end():clock.start()], re.IGNORECASE)
+                               and re.fullmatch(r"[\s,;]*(?:в\s+)?", text[date.end():clock.start()], re.IGNORECASE)
                                for date in dates)
             if not earlier_date:
                 continue
@@ -67,17 +83,25 @@ def parse_editor_schedule(text: str) -> EditorSchedule:
             times.add(time)
         start = role.start() if role else clock.start()
         preposition = re.search(r"\b(?:в|с)[ \t]+$", text[:start], re.IGNORECASE)
-        spans.append((preposition.start() if preposition else start, suffix.end() if suffix else clock.end()))
+        end = suffix.end() if suffix else clock.end()
+        if door and (range_end := DOOR_RANGE_END_RE.match(text, end)):
+            end = range_end.end()
+        spans.append((preposition.start() if preposition else start, end))
 
     needs_time = bool(spans) and len(times) != 1
-    date = next((match for match in dates if match not in consumed_dates), None)
-    if date:
-        spans.append(date.span())
+    dates = [date for date in dates if date not in consumed_dates and not any(
+        start <= date.start() and date.end() <= end for start, end in spans
+    )]
+    needs_date = bool(compact_dates) or any(
+        not same_event_date(first[0], second[0]) for index, first in enumerate(dates) for second in dates[index + 1:]
+    )
+    spans.extend(match.span() for match in [*dates, *compact_dates])
     # Conjunctions between two removed clocks belong to the schedule, too.
     ordered = sorted(spans)
     spans.extend((left[1], right[0]) for left, right in zip(ordered, ordered[1:])
                  if re.fullmatch(r"[\s,;—–-]*(?:и|или)[\s,;—–-]*", text[left[1]:right[0]], re.IGNORECASE))
-    return EditorSchedule(date[0] if date else None, next(iter(times)) if len(times) == 1 else None, needs_time, spans)
+    date = dates[0][0] if dates and not needs_date else None
+    return EditorSchedule(date, next(iter(times)) if len(times) == 1 else None, needs_time, spans, needs_date)
 
 
 def caption_links(
@@ -144,6 +168,10 @@ class EventParser:
                 empty_link_lines.append((line_start, line_end))
         spans.extend(empty_link_lines)
         caption_text = self._remove_spans(caption_text, empty_link_lines)
+        address_lines = list(ADDRESS_LINE_RE.finditer(caption_text))
+        address_spans = [match.span() for match in address_lines]
+        spans.extend(address_spans)
+        caption_text = self._remove_spans(caption_text, address_spans)
         schedule = parse_editor_schedule(caption_text)
         date = schedule.date
         invalid_date = date is not None and not is_calendar_date(date)
@@ -170,16 +198,28 @@ class EventParser:
         elif lines:
             artist = lines[0]
 
+        city = city or self._venues.city or DEFAULT_CITY
+        venue_name = venue.name if venue else unknown_venue_name
+        explicit_addresses = [(line["address"] or "").strip() for line in address_lines]
+        address = explicit_addresses[0] if explicit_addresses else None
+        address_needs_confirmation = address is not None and (
+            not is_local_address(address, city, venue_name=venue_name)
+            or any(not same_venue_address(address, other, city) for other in explicit_addresses[1:])
+        )
+
         return ParsedCaption(
             raw_caption=raw.strip(),
             artist=artist,
             date=date if not invalid_date else None,
             invalid_date=invalid_date,
+            date_needs_confirmation=schedule.needs_date,
             time=schedule.time or self._default_time,
             time_explicit=schedule.time is not None,
             time_needs_confirmation=schedule.needs_time,
             event_url=choose_event_url(links),
             venue=venue,
+            venue_address=None if address_needs_confirmation else address,
+            address_needs_confirmation=address_needs_confirmation,
             unknown_venue_name=unknown_venue_name,
         )
 

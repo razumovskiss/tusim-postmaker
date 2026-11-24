@@ -42,7 +42,7 @@ from app.container import AppServices
 from app.db.database import Database
 from app.models import DraftStatus, EventDraft, PendingEvent, PreparedPreview, TemplateData, VerificationCleanup
 from app.services.entities import stored_entities, telegram_entities, utf16_length
-from app.services.event_address import city_key, is_complete_address, parse_address, same_venue_address
+from app.services.event_address import city_key, is_complete_address, is_local_address, parse_address, same_venue_address
 from app.services.event_enrichment import require_local_time, source_confirmation_text
 from app.services.event_parser import caption_links, choose_event_url, parse_editor_schedule
 from app.services.post_builder import CaptionTooLongError, TicketLineError
@@ -159,7 +159,7 @@ def build_router(services: AppServices) -> Router:
                     elif correction:
                         text = f"Правка для «{artist[:100]}» сохранена. Telegram просит исправить подпись."
                     elif needs_photo:
-                        text = f"Правка для «{artist[:100]}» сохранена. Для отправки нужна афиша."
+                        text = f"Подпись для «{artist[:100]}» сохранена. Для отправки нужна афиша."
                     await _answer_for_draft(
                         message, services, draft_id, text,
                         reply_markup=delivery_retry_keyboard(
@@ -275,6 +275,12 @@ def build_router(services: AppServices) -> Router:
             return
         parsed = await services.parser.parse(message.caption, city=editor_city, entities=message.caption_entities)
         venue = parsed.venue
+        address = getattr(parsed, "venue_address", None)
+        ask_address = getattr(parsed, "address_needs_confirmation", False)
+        unknown_name = parsed.unknown_venue_name
+        if venue and (ask_address or (address and not same_venue_address(address, venue.address, editor_city))):
+            unknown_name = venue.name
+            venue = None
         pending = PendingEvent(
             telegram_user_id=message.from_user.id,
             city=editor_city,
@@ -285,12 +291,15 @@ def build_router(services: AppServices) -> Router:
             artist=parsed.artist,
             date=parsed.date,
             invalid_date=getattr(parsed, "invalid_date", False),
+            date_needs_confirmation=getattr(parsed, "date_needs_confirmation", False),
             time=parsed.time,
             time_needs_confirmation=getattr(parsed, "time_needs_confirmation", False),
             venue_key=venue.key if venue else None,
-            venue_name=venue.name if venue else None,
-            venue_address=venue.address if venue else None,
-            unknown_venue_name=parsed.unknown_venue_name,
+            venue_name=venue.name if venue else (unknown_name if address else None),
+            venue_address=address or (venue.address if venue else None),
+            address_needs_confirmation=ask_address,
+            unknown_venue_name=unknown_name,
+            venue_save_decided=not (address and unknown_name),
             event_url=parsed.event_url,
             source_url=parsed.event_url,
             user_fields=[
@@ -299,6 +308,7 @@ def build_router(services: AppServices) -> Router:
                     ("date", bool(parsed.date)),
                     ("time", parsed.time_explicit),
                     ("venue", bool(parsed.venue or parsed.unknown_venue_name)),
+                    ("venue_address", bool(address)),
                 ) if present
             ],
             workflow_message_ids=[message.message_id],
@@ -358,6 +368,7 @@ def build_router(services: AppServices) -> Router:
                 pending.venue_save_decided = False
             pending.user_fields = list(dict.fromkeys([*pending.user_fields, "venue"]))
         pending.venue_address = address
+        pending.address_needs_confirmation = False
         pending.user_fields = list(dict.fromkeys([*pending.user_fields, "venue_address"]))
         source = source.model_copy(update={
             "venue_city": pending.city, "venue_city_candidate": None, "venue_city_conflicts": (),
@@ -386,13 +397,16 @@ def build_router(services: AppServices) -> Router:
         pending = await _pending(state)
         _remember_message(pending, message.message_id)
         schedule = parse_editor_schedule(message.text or "")
-        if not (schedule.date or schedule.time or schedule.needs_time):
+        if not (schedule.date or schedule.time or schedule.needs_time or schedule.needs_date):
             await _answer_for_pending(
                 message, services.database, state, pending,
                 "Пришли дату, время или оба значения, например: 22 ноября, 19:00.",
             )
             return
+        if schedule.needs_date:
+            pending.date_needs_confirmation = True
         if schedule.date:
+            pending.date_needs_confirmation = False
             date = schedule.date
             pending.invalid_date = not is_calendar_date(date)
             if not pending.invalid_date:
@@ -435,7 +449,7 @@ def build_router(services: AppServices) -> Router:
                 pending.venue_save_decided = False
             await _advance_or_generate(message, state, services, pending=pending)
             return
-        if known:
+        if known and not pending.address_needs_confirmation:
             pending.venue_key, pending.venue_name, pending.venue_address = known.key, known.name, known.address
             pending.unknown_venue_name = None
             pending.venue_save_decided = True
@@ -460,10 +474,7 @@ def build_router(services: AppServices) -> Router:
         pending = await _pending(state)
         _remember_message(pending, message.message_id)
         address = (message.text or "").strip()
-        parts = parse_address(address, locality=pending.city, venue_name=pending.unknown_venue_name)
-        if not is_complete_address(parts) or any(
-            city_key(value) != city_key(pending.city) for value in (*parts.cities, parts.possible_city) if value
-        ):
+        if not is_local_address(address, pending.city, venue_name=pending.unknown_venue_name):
             await _answer_for_pending(
                 message, services.database, state, pending,
                 f"Пришли полный адрес площадки в городе «{pending.city}» с номером дома. "
@@ -476,6 +487,7 @@ def build_router(services: AppServices) -> Router:
             return
         pending.venue_name = pending.unknown_venue_name
         pending.venue_address = address
+        pending.address_needs_confirmation = False
         pending.user_fields = list(dict.fromkeys([*pending.user_fields, "venue", "venue_address"]))
         known = await services.venues.for_city(pending.city).find(pending.venue_name, address=address)
         if known and same_venue_address(known.address, address, pending.city):
@@ -1185,6 +1197,12 @@ async def _advance_or_generate(
             next_state=EventStates.waiting_artist,
         )
         return
+    if pending.date_needs_confirmation:
+        await _answer_for_pending(
+            message, services.database, state, pending,
+            "Вижу несколько возможных дат. Пришли одну точную дату.", next_state=EventStates.waiting_date,
+        )
+        return
     if pending.invalid_date or not pending.date:
         await _answer_for_pending(
             message, services.database, state, pending,
@@ -1401,17 +1419,14 @@ async def _send_prepared_photo(message: Message, draft: EventDraft, prepared: Pr
         if not _photo_upload_rejected(error):
             raise
         image = Path(draft.local_image_path)
-        if image.is_file():
-            try:
+        try:
+            if image.is_file():
                 return await message.answer_photo(photo=FSInputFile(image), caption=prepared.text, caption_entities=entities)
-            except TelegramBadRequest as upload_error:
-                if not prepared.manual or not _photo_upload_rejected(upload_error):
-                    raise
-            except OSError:
-                if not prepared.manual:
-                    raise
-        if not prepared.manual:
-            raise
+        except TelegramBadRequest as upload_error:
+            if not _photo_upload_rejected(upload_error):
+                raise
+        except OSError:
+            pass
         raise PreviewPhotoUnavailable from None
 
 

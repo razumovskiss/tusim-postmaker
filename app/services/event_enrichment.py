@@ -32,32 +32,39 @@ class EventEnrichmentService:
             updates["date"] = source.date
             applied.append("date")
         if source.venue_name and "venue" not in pending.user_fields:
-            known = await venues.find(source.venue_name, address=source.venue_address)
-            if known:
+            explicit_address = pending.venue_address if "venue_address" in pending.user_fields else None
+            known = await venues.find(source.venue_name, address=explicit_address or source.venue_address)
+            if known and not pending.address_needs_confirmation and (
+                not explicit_address or same_venue_address(known.address, explicit_address, pending.city)
+            ):
                 updates.update(
                     venue_key=known.key,
                     venue_name=known.name,
-                    venue_address=known.address,
+                    venue_address=explicit_address or known.address,
                     unknown_venue_name=None,
                     venue_save_decided=True,
                 )
-                applied.extend(["venue_name", "venue_address"])
+                applied.append("venue_name")
+                if not explicit_address:
+                    applied.append("venue_address")
             else:
+                address = explicit_address or (None if pending.address_needs_confirmation else source_address)
                 updates.update(
                     venue_key=None,
                     venue_name=source.venue_name,
-                    venue_address=source_address,
+                    venue_address=address,
                     unknown_venue_name=source.venue_name,
-                    venue_save_decided=not bool(source_address),
+                    venue_save_decided=not bool(address),
                 )
                 applied.append("venue_name")
-                if source_address:
+                if address and not explicit_address:
                     applied.append("venue_address")
         elif (
             source.venue_name
             and source_address
             and pending.unknown_venue_name
             and not pending.venue_address
+            and not pending.address_needs_confirmation
             and normalize_venue_key(source.venue_name) == normalize_venue_key(pending.unknown_venue_name)
         ):
             known = await venues.find(pending.unknown_venue_name, address=source_address)
