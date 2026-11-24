@@ -21,6 +21,13 @@ async def test_parses_known_venue_url_date_and_default_time(venue_service):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("date", ["21.11", "21.11.2026", "2026-11-21"])
+async def test_sentence_period_does_not_turn_a_date_into_a_clock(venue_service, date):
+    parsed = await EventParser(venue_service).parse(f"SALUKI\n{date}.\nКроп\nhttps://example.com/event")
+    assert (parsed.artist, parsed.date, parsed.time, parsed.time_explicit) == ("SALUKI", date, "19:00", False)
+
+
+@pytest.mark.asyncio
 async def test_preserves_explicit_time(venue_service):
     parser = EventParser(venue_service)
 
@@ -82,3 +89,14 @@ async def test_keeps_unknown_venue_for_address_dialogue(venue_service):
     assert parsed.artist == "ARTIST"
     assert parsed.venue is None
     assert parsed.unknown_venue_name == "Новый Клуб"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("line,address", [("ул. Новая, 5\n", "ул. Новая, 5"), ("", None), ("ул. Новая\n", None)])
+async def test_address_continuation_keeps_schedule_and_venue_separate(venue_service, line, address):
+    parsed = await EventParser(venue_service).parse(
+        f"Группа\nАдрес:\n{line}21 ноября\nКроп\nhttps://qtickets.ru/event/test",
+    )
+    assert (parsed.artist, parsed.date, parsed.venue.key) == ("Группа", "21 ноября", "krop")
+    assert parsed.venue_address == address
+    assert parsed.address_needs_confirmation == (address is None)

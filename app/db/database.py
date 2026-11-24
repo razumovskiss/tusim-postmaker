@@ -310,12 +310,34 @@ class Database:
             return cursor.rowcount == 1
 
     async def seed_venues(self, venues: list[Venue]) -> None:
+        saved = {venue.key: venue for venue in await self.list_venues()}
         now = _now().isoformat()
         for venue in venues:
+            same_key = saved.get(venue.key)
+            equivalents = [existing for existing in saved.values()
+                           if normalize_venue_key(existing.name) == normalize_venue_key(venue.name)
+                           and same_venue_address(existing.address, venue.address, DEFAULT_CITY)]
+            if equivalents and (same_key is None or same_key in equivalents):
+                keeper = same_key or equivalents[0]
+                aliases = list(dict.fromkeys([*keeper.aliases, *venue.aliases, *(
+                    alias for existing in equivalents for alias in existing.aliases
+                )]))
+                if aliases != keeper.aliases:
+                    await self.connection.execute("UPDATE venues SET aliases_json=?,updated_at=? WHERE key=?",
+                                                  (json.dumps(aliases), now, keeper.key))
+                    keeper.aliases = aliases
+                for existing in equivalents:
+                    if existing.key != keeper.key:
+                        await self.connection.execute("DELETE FROM venues WHERE key=?", (existing.key,))
+                        del saved[existing.key]
+                continue
+            if same_key is not None:
+                continue
             await self.connection.execute(
                 "INSERT OR IGNORE INTO venues (key,name,address,aliases_json,created_at,updated_at) VALUES (?,?,?,?,?,?)",
                 (venue.key, venue.name, venue.address, json.dumps(venue.aliases), now, now),
             )
+            saved[venue.key] = venue
         await self.connection.commit()
 
     async def rename_venue(self, key: str, old_name: str, new_name: str) -> None:

@@ -7,9 +7,11 @@ import urllib.error
 import urllib.request
 from collections import Counter
 from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from html import unescape
 from html.parser import HTMLParser
+from http.client import IncompleteRead
 from typing import Any
 from urllib.parse import parse_qs, urljoin, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -17,7 +19,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import aiohttp
 from pydantic import BaseModel, Field
 
-from app.services.event_address import city_key, normalize_venue_key, parse_address, street_address_key
+from app.services.event_address import city_key, is_complete_address, normalize_venue_key, parse_address, street_address_key
 
 
 AFISHA_HOSTS = {"afisha.ru", "www.afisha.ru"}
@@ -65,7 +67,8 @@ YANDEX_WORD_DATE_RE = re.compile(
     re.IGNORECASE,
 )
 SINGLE_SHOWTIME_RE = re.compile(
-    r'\\?"singleShowtime\\?"\s*:\s*\\?"(?P<value>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?)'
+    r'\\?"singleShowtime\\?"\s*:\s*\\?"(?P<value>\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}'
+    r'(?::\d{2}(?:[.,]\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)\\?"'
 )
 
 
@@ -226,11 +229,14 @@ class SourceEventClient:
                 raw = response.read(MAX_PAGE_BYTES + 1)
                 if len(raw) > MAX_PAGE_BYTES:
                     raise SourcePageError("Страница события слишком большая.")
+                # A capped urllib read can return at EOF before consuming the declared body length.
+                if response.length:
+                    raise SourcePageError("Источник вернул неполную страницу события.")
                 charset = response.headers.get_content_charset() or "utf-8"
                 return raw.decode(charset, errors="replace"), final_url
         except UnsupportedSourceError:
             raise
-        except (urllib.error.URLError, TimeoutError, OSError, LookupError):
+        except (urllib.error.URLError, TimeoutError, OSError, LookupError, IncompleteRead):
             raise SourcePageError("Не удалось загрузить страницу события.") from None
 
     async def _fetch_widget(self, url: str) -> list[SourceEvent]:
@@ -367,19 +373,134 @@ def _merge_qtickets_metadata(structured: SourceEvent, metadata: SourceEvent) -> 
     return structured.model_copy(update=fallback)
 
 
+@dataclass(frozen=True)
+class _QticketsVersion:
+    event: SourceEvent
+    identity: str | None
+    instant: datetime | None
+    local_clock: datetime | None
+
+
 def _qtickets_sessions(scripts: list[str], url: str) -> list[SourceEvent]:
-    sessions: dict[tuple[object, ...], list[SourceEvent]] = {}
-    for index, item in enumerate(_json_ld_events(scripts)):
+    versions: list[_QticketsVersion] = []
+    sessions: dict[int, list[int]] = {}
+    named: list[tuple[int, tuple[object, ...]]] = []
+    sparse: list[int] = []
+    for item in _json_ld_events(scripts):
         event = _json_ld_event(item, "qtickets", url)
         if not event.useful_fields():
             continue
-        # A raw timestamp still distinguishes records whose local clock is unresolved.
-        start = (event.date_year, event.date, event.time) if event.time else _parse_start(item.get("startDate"))
-        key = (index,)
-        if start and event.artist and event.venue_name:
-            key = (start, normalize_venue_key(event.artist), normalize_venue_key(event.venue_name))
-        sessions.setdefault(key, []).append(event)
-    return [event for variants in sessions.values() for event in _merge_session_addresses(variants)]
+        raw_start = _parse_start(item.get("startDate"))
+        start = (event.date_year, event.date, event.time) if event.time else raw_start
+        artist = normalize_venue_key(event.artist or "")
+        venue = normalize_venue_key(event.venue_name or "")
+        identity = _string(item.get("@id"))
+        location = item.get("location")
+        zone = _event_timezone(location if isinstance(location, dict) else {}, item)
+        version = _QticketsVersion(
+            event, identity, raw_start[0] if raw_start and raw_start[1] else None,
+            _local_slot(item.get("startDate"), utc_zone=zone, require_local_time=True) if identity else None,
+        )
+        index = len(versions)
+        versions.append(version)
+        if start and artist and venue:
+            named.append((index, (start, artist, venue)))
+        else:
+            sparse.append(index)
+
+    named_by_id: dict[str, list[tuple[int, _QticketsVersion]]] = {}
+    named_by_slot: dict[tuple[object, ...], list[int]] = {}
+    named_by_instant: dict[tuple[datetime, str, str, str], list[tuple[int, _QticketsVersion]]] = {}
+    ambiguous: set[int] = set()
+    # Match records with IDs first so one without an ID cannot join two explicit sessions.
+    for index, slot in sorted(named, key=lambda entry: (
+        not versions[entry[0]].identity, versions[entry[0]].event.time is None,
+    )):
+        version = versions[index]
+        matching = {key for key, peer in named_by_id.get(version.identity or "", [])
+                    if _compatible_qtickets_version(version, peer)}
+        fallback = named_by_slot.setdefault(slot, [])
+        strong_identity = _strong_session_identity(version.event, version.instant)
+        if not matching and strong_identity:
+            matching = {key for key, peer in named_by_instant.get(strong_identity, [])
+                        if (not version.identity or not peer.identity)
+                        and _compatible_session_places(version.event, peer.event)}
+        if not matching:
+            matching = {key for key in fallback if all(
+                (not version.identity or not versions[other].identity or version.identity == versions[other].identity)
+                and not _different_instants(version.instant, versions[other].instant) for other in sessions[key]
+            )}
+        key = next(iter(matching)) if len(matching) == 1 else index
+        if len(matching) > 1:
+            if version.event.event_status not in (None, "eventscheduled"):
+                ambiguous.update(matching)
+            elif not version.identity:
+                continue
+        sessions.setdefault(key, []).append(index)
+        if key not in fallback:
+            fallback.append(key)
+        if version.identity and version.instant:
+            named_by_id.setdefault(version.identity, []).append((key, version))
+        if strong_identity:
+            named_by_instant.setdefault(strong_identity, []).append((key, version))
+
+    sparse_by_id: dict[str, list[int]] = {}
+    # Establish named locations before matching sparse versions to them.
+    for index in sorted(sparse, key=lambda index: -_qtickets_identity_fields(versions[index].event)):
+        version = versions[index]
+        key = index
+        if version.identity and version.instant:
+            named = named_by_id.get(version.identity, [])
+            sparse_keys = sparse_by_id.setdefault(version.identity, [])
+            matches = {peer_key for peer_key, peer in named if _compatible_qtickets_version(version, peer)}
+            if not matches:
+                matches = {peer_key for peer_key in sparse_keys if all(
+                    _compatible_qtickets_version(version, versions[other]) for other in sessions[peer_key]
+                )}
+            if len(matches) == 1:
+                key = matches.pop()
+            else:
+                if matches and version.event.event_status not in (None, "eventscheduled"):
+                    ambiguous.update(matches)
+                sparse_keys.append(key)
+        sessions.setdefault(key, []).append(index)
+    return [event.model_copy(update={"event_status": "conflicting"}) if key in ambiguous else event
+            for key, group in sorted(sessions.items(), key=lambda entry: min(entry[1]))
+            for event in _merge_session_addresses([versions[index].event for index in sorted(group)])]
+
+
+def _compatible_qtickets_version(first: _QticketsVersion, second: _QticketsVersion) -> bool:
+    if first.instant is None or second.instant is None:
+        return False
+    if first.instant.utcoffset() is not None and second.instant.utcoffset() is not None:
+        same_slot = first.instant == second.instant
+    else:
+        same_slot = first.local_clock is not None and first.local_clock == second.local_clock
+    if not same_slot:
+        return False
+    event, peer = first.event, second.event
+    for field in ("artist", "venue_name"):
+        left, right = getattr(event, field), getattr(peer, field)
+        if left and right and normalize_venue_key(left) != normalize_venue_key(right):
+            return False
+    return _compatible_session_places(event, peer)
+
+
+def _different_instants(first: datetime | None, second: datetime | None) -> bool:
+    return bool(first and second and first.utcoffset() is not None and second.utcoffset() is not None and first != second)
+
+
+def _strong_session_identity(event: SourceEvent, instant: datetime | None) -> tuple[datetime, str, str, str] | None:
+    if instant is None or instant.utcoffset() is None or not (event.artist and event.venue_name and event.venue_address):
+        return None
+    parts = parse_address(event.venue_address, venue_name=event.venue_name)
+    if not parts.street or parts.street.casefold().startswith("ориентир:") or not is_complete_address(parts):
+        return None
+    return instant, normalize_venue_key(event.artist), normalize_venue_key(event.venue_name), street_address_key(parts.street)
+
+
+def _qtickets_identity_fields(event: SourceEvent) -> int:
+    return sum(map(bool, (event.artist, event.venue_name, *_session_location(event))))
 
 
 def _session_status(events: list[SourceEvent]) -> str | None:
@@ -395,9 +516,29 @@ def _session_location(event: SourceEvent) -> tuple[str, tuple[str, ...]]:
     return street_address_key(address.street or event.venue_address or ""), cities
 
 
+def _compatible_session_places(first: SourceEvent, second: SourceEvent) -> bool:
+    return all(not left or not right or left == right
+               for left, right in zip(_session_location(first), _session_location(second)))
+
+
 def _merge_session_addresses(variants: list[SourceEvent]) -> list[SourceEvent]:
-    return [events[0].model_copy(update={"event_status": _session_status(events)})
-            for events in _session_address_groups(variants)]
+    merged = []
+    for events in _session_address_groups(variants):
+        event = max(events, key=lambda version: (version.time is not None, version.venue_name is not None))
+        artist = event.artist or next((version.artist for version in events if version.artist), None)
+        venue_name = event.venue_name or next((version.venue_name for version in events if version.venue_name), None)
+        dates = {(version.date, version.date_year) for version in events if version.date}
+        times = {version.time for version in events if version.time}
+        schedule = {}
+        if len(dates) > 1:
+            schedule.update(date=None, date_year=None)
+        if len(dates) > 1 or len(times) > 1:
+            schedule.update(time=None, time_needs_confirmation=True)
+        merged.append(event.model_copy(update={
+            **_session_address_facts(events), **schedule,
+            "artist": artist, "venue_name": venue_name, "event_status": _session_status(events),
+        }))
+    return merged
 
 
 def _session_address_groups(variants: list[SourceEvent]) -> list[list[SourceEvent]]:
@@ -522,10 +663,12 @@ def _afisha_sessions(
         place = row.get("Place")
         if not name or not isinstance(place, dict):
             continue
-        namesakes = [(event, slot) for event, slot, _ in metadata if event.title == name]
+        namesakes = [(event, slot, _timed_start(raw_start)) for event, slot, raw_start in metadata
+                     if normalize_venue_key(event.title or "") == normalize_venue_key(name)]
         venue = _plain_text(place.get("Name"))
         address = _plain_text(place.get("Address"))
         address_fields = _address_fields(address, venue)
+        schedule_place = SourceEvent(provider="afisha", source_url=url, venue_name=venue, **address_fields)
         for session in row["Sessions"]:
             if not isinstance(session, dict):
                 continue
@@ -548,15 +691,23 @@ def _afisha_sessions(
             if not date and not needs_time:
                 continue
             slot = _local_slot(start, utc_zone=zone, require_local_time=True)
-            compatible = [(event, other_slot) for event, other_slot in namesakes
-                          if venue and venue == event.venue_name and _compatible_addresses(address, event.venue_address)]
-            matches = [event for event, other_slot in compatible if slot is not None and slot == other_slot]
-            status_records = matches + [
-                event for event, other_slot in compatible
-                if (slot is None or other_slot is None) and (
+            instant = _timed_start(start)
+            compatible = [(event, other_slot, other_instant) for event, other_slot, other_instant in namesakes
+                          if venue and normalize_venue_key(venue) == normalize_venue_key(event.venue_name or "")
+                          and _compatible_session_places(schedule_place, event)
+                          and not _different_instants(instant, other_instant)]
+            matches = []
+            status_records = []
+            for event, other_slot, other_instant in compatible:
+                same_slot = slot is not None and slot == other_slot
+                same_instant = instant is not None and instant.utcoffset() is not None and instant == other_instant
+                same_day = (slot is None or other_slot is None) and (
                     not date or not event.date or same_event_date(date, event.date, known_year=year, other_year=event.date_year)
                 )
-            ]
+                if same_slot:
+                    matches.append(event)
+                if same_slot or same_instant or same_day:
+                    status_records.append(event)
             details = matches[0] if len(matches) == 1 else None
             artist = name if not namesakes else None
             if details:
@@ -626,10 +777,7 @@ def matches_afisha_session(url: str, events: list[SourceEvent], expected: Source
     return all(
         not before or normalize_venue_key(before) == normalize_venue_key(after or "")
         for before, after in ((expected.time, current.time), (expected.venue_name, current.venue_name), (expected.title, current.title))
-    ) and (not expected.venue_address or bool(current.venue_address and (
-        _compatible_addresses(expected.venue_address, current.venue_address)
-        or _compatible_addresses(current.venue_address, expected.venue_address)
-    )))
+    ) and bool(not expected.venue_address or current.venue_address) and _compatible_session_places(expected, current)
 
 
 def _local_slot(value: Any, *, utc_zone: str | None = None, require_local_time: bool = False) -> datetime | None:
@@ -637,14 +785,6 @@ def _local_slot(value: Any, *, utc_zone: str | None = None, require_local_time: 
     if start is None or not start[1]:
         return None
     return start[0].replace(tzinfo=None)
-
-
-def _compatible_addresses(schedule: str | None, metadata: str | None) -> bool:
-    if not schedule or not metadata:
-        return True
-    # The structured address can omit the city prefix.
-    left, right = schedule.casefold(), metadata.casefold()
-    return left == right or left.endswith(", " + right)
 
 
 def _qtickets_from_meta(meta: dict[str, str], url: str) -> SourceEvent | None:
@@ -732,7 +872,15 @@ def _parse_start(value: Any) -> tuple[datetime, bool] | None:
         return None
 
 
+def _timed_start(value: Any) -> datetime | None:
+    start = _parse_start(value)
+    return start[0] if start and start[1] else None
+
+
 def _calendar_parts(date: str) -> tuple[int, int, int | None] | None:
+    iso = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", date)
+    if iso:
+        return int(iso[3]), int(iso[2]), int(iso[1])
     word_date = re.fullmatch(r"(\d{1,2})\s*([а-я]+)(?:\s+(\d{4}))?", date.casefold())
     if word_date and word_date[2] in MONTHS[1:]:
         return int(word_date[1]), MONTHS.index(word_date[2]), int(word_date[3]) if word_date[3] else None
@@ -803,53 +951,120 @@ def _local_start(value: Any, *, utc_zone: str | None, require_local_time: bool) 
     return parsed, has_time
 
 
+@dataclass(frozen=True)
+class _YandexVersion:
+    event: SourceEvent
+    slot: datetime | None
+    scoped_start: datetime | None
+    identifier: str | None
+    technical_start: datetime | None
+
+
 def _yandex_events(parser: _PageParser, html: str, url: str) -> list[SourceEvent]:
     title = parser.meta.get("og:title") or parser.meta.get("twitter:title") or ""
     published_slots = {
-        slot for match in SINGLE_SHOWTIME_RE.finditer(html) if (slot := _local_slot(match["value"])) is not None
+        slot for match in SINGLE_SHOWTIME_RE.finditer(html)
+        if (slot := _local_slot(match["value"], require_local_time=True)) is not None
     }
+    records_with_showtime = [(item, *_yandex_linked_slot(item, set())) for item in _json_ld_events(parser.json_ld)]
+    published_slots.update(slot for _, slot, scoped_start in records_with_showtime if scoped_start and slot)
     date, year, matching_slots, title_time = _yandex_schedule(title, published_slots)
-    by_event: dict[tuple[str, str], list[SourceEvent]] = {}
-    slots_by_record: dict[int, tuple[datetime | None, bool]] = {}
-    for item in _json_ld_events(parser.json_ld):
+    records = []
+    scoped_versions: dict[str, list[_YandexVersion]] = {}
+    versions_by_instant: dict[tuple[datetime, str, str, str], list[_YandexVersion]] = {}
+    for item, slot, scoped_start in records_with_showtime:
         event = _json_ld_event(item, "yandex_afisha", url)
-        identity = (normalize_venue_key(event.artist or ""), normalize_venue_key(event.venue_name or ""))
-        by_event.setdefault(identity, []).append(event)
-        slots_by_record[id(event)] = _yandex_linked_slot(item, matching_slots)
+        if scoped_start is None:
+            slot, _ = _yandex_linked_slot(item, matching_slots)
+        identifier = _string(item.get("@id"))
+        technical_start = _timed_start(item.get("startDate")) if identifier and scoped_start is None else None
+        if technical_start and technical_start.utcoffset() is None:
+            technical_start = None
+        version = _YandexVersion(event, slot, scoped_start, identifier, technical_start)
+        records.append(version)
+        if identifier and scoped_start is not None:
+            scoped_versions.setdefault(identifier, []).append(version)
+        if strong_identity := _strong_session_identity(event, scoped_start):
+            versions_by_instant.setdefault(strong_identity, []).append(version)
+    unidentified_peer_ids = {
+        id(version): {peer.identifier for peer in instant_versions
+                      if peer.identifier and _compatible_session_places(version.event, peer.event)}
+        for instant_versions in versions_by_instant.values() for version in instant_versions if not version.identifier
+    }
+    by_event: dict[tuple[str, str], list[_YandexVersion]] = {}
+    for version in records:
+        event, slot = version.event, version.slot
+        identifier = version.identifier
+        identity = _yandex_event_identity(event)
+        if version.scoped_start is not None:
+            peers = [peer for peer in scoped_versions.get(identifier or "", []) if _compatible_yandex_scope(version, peer)]
+            if strong_identity := _strong_session_identity(event, version.scoped_start):
+                peers.extend(peer for peer in versions_by_instant[strong_identity]
+                             if _compatible_session_places(event, peer.event) and (not identifier or (
+                                 not peer.identifier and len(unidentified_peer_ids[id(peer)]) <= 1
+                             )))
+            peer_ids = {peer.identifier for peer in peers if peer.identifier}
+            if not identifier and len(peer_ids) > 1:
+                if event.event_status in (None, "eventscheduled"):
+                    continue
+                event = event.model_copy(update={"event_status": "conflicting"})
+            if not identifier and len(peer_ids) == 1:
+                identifier = next(iter(peer_ids))
+            matches = {_yandex_event_identity(peer.event) for peer in peers if peer.event.artist and peer.event.venue_name}
+            if len(matches) == 1:
+                identity = matches.pop()
+            elif matches and event.event_status not in (None, "eventscheduled"):
+                event = event.model_copy(update={"event_status": "conflicting"})
+            local_slots = {peer.slot for peer in [version, *peers] if peer.slot is not None}
+            if len(local_slots) > 1:
+                local_slots &= matching_slots
+                if title_time and len(local_slots) > 1:
+                    local_slots = {local for local in local_slots if local.strftime("%H:%M") == title_time}
+            slot = next(iter(local_slots)) if len(local_slots) == 1 else None
+        elif identifier and version.technical_start is not None:
+            comparable = [peer for peer in scoped_versions.get(identifier, [])
+                          if peer.scoped_start is not None and peer.scoped_start.utcoffset() is not None
+                          and _compatible_yandex_places(event, peer.event)]
+            if comparable:
+                # An absolute technical timestamp can verify where a status belongs
+                # but cannot replace any of the linked session's display facts.
+                slot = None
+                matches = {_yandex_event_identity(peer.event) for peer in comparable
+                           if peer.scoped_start == version.technical_start and peer.event.artist and peer.event.venue_name}
+                if len(matches) == 1:
+                    identity = matches.pop()
+                elif matches and event.event_status not in (None, "eventscheduled"):
+                    event = event.model_copy(update={"event_status": "conflicting"})
+        by_event.setdefault(identity, []).append(_YandexVersion(
+            event, slot, version.scoped_start, identifier, version.technical_start,
+        ))
     candidates = []
-    for location in (group for records in by_event.values() for group in _session_address_groups(records)):
-        versions: dict[tuple[datetime | None, bool], list[tuple[SourceEvent, tuple[datetime | None, bool]]]] = {}
-        for event in location:
-            slot, scoped = slots_by_record.get(id(event), (None, False))
-            key = (slot, scoped if slot is None else False)
-            versions.setdefault(key, []).append((event, (slot, scoped)))
-        linked = [key for key in versions if key[0] is not None]
-        if linked:
-            unlinked = versions.pop((None, False), [])
-            if len(linked) == 1:
-                versions[linked[0]].extend(unlinked)
-            elif any(event.event_status not in (None, "eventscheduled") for event, _ in unlinked):
-                event, _ = unlinked[0]
-                return [event.model_copy(update={"event_status": "conflicting"})]
-        for group in versions.values():
-            event, slot = next((version for version in reversed(group) if version[1][1]), group[0])
-            # Carry address evidence if a scoped duplicate omitted it.
-            location_facts = {"venue_address": event.venue_address or location[0].venue_address}
-            city_fields = ("venue_city", "venue_city_candidate", "venue_city_conflicts")
-            if not any(getattr(event, field) for field in city_fields):
-                location_facts.update((field, getattr(location[0], field)) for field in city_fields)
+    for records in by_event.values():
+        for versions, slot, scoped in _yandex_session_groups(records):
+            event = versions[0]
+            if scoped and slot is not None and slot not in matching_slots:
+                event = event.model_copy(update={"session_key": (slot.isoformat(),)})
             candidates.append((event.model_copy(update={
-                **location_facts, "event_status": _session_status([e for e, _ in group]),
-            }), slot))
+                "artist": event.artist or next((version.artist for version in versions if version.artist), None),
+                "venue_name": event.venue_name or next((version.venue_name for version in versions if version.venue_name), None),
+                **_session_address_facts(versions), "event_status": _session_status(versions),
+            }), (slot, scoped)))
+    if any(slot in matching_slots for _, (slot, _) in candidates):
+        candidates = [(event, (slot, scoped)) for event, (slot, scoped) in candidates
+                      if not scoped or slot is None or slot in matching_slots]
     if not candidates:
         event = _yandex_from_meta(parser.meta, url)
         if event is None:
             return []
         candidates.append((event, (None, False)))
 
-    claims = Counter(slot for _, (slot, _) in candidates if slot is not None)
+    claims = Counter(slot for _, (slot, _) in candidates if slot in matching_slots)
     resolved = []
     for event, (linked, scoped) in candidates:
+        if scoped and linked is not None and linked not in matching_slots:
+            resolved.append(event.model_copy(update={"date": None, "date_year": None, "time": None,
+                                                     "time_needs_confirmation": True}))
+            continue
         if len(candidates) == 1 and linked is None and not scoped:
             slots = matching_slots
         else:
@@ -870,22 +1085,148 @@ def _yandex_events(parser: _PageParser, html: str, url: str) -> list[SourceEvent
     return _deduplicate(resolved)
 
 
-def _yandex_linked_slot(item: dict[str, Any], matching_slots: set[datetime]) -> tuple[datetime | None, bool]:
+def _yandex_event_identity(event: SourceEvent) -> tuple[str, str]:
+    return normalize_venue_key(event.artist or ""), normalize_venue_key(event.venue_name or "")
+
+
+def _compatible_yandex_scope(first: _YandexVersion, second: _YandexVersion) -> bool:
+    left, right = first.scoped_start, second.scoped_start
+    if left is None or right is None:
+        return False
+    if left.utcoffset() is not None and right.utcoffset() is not None:
+        same_slot = left == right
+    else:
+        same_slot = first.slot is not None and first.slot == second.slot
+    return same_slot and _compatible_yandex_places(first.event, second.event)
+
+
+def _compatible_yandex_places(first: SourceEvent, second: SourceEvent) -> bool:
+    return _compatible_session_places(first, second) and all(
+        not left_name or not right_name or left_name == right_name for left_name, right_name in
+        zip(_yandex_event_identity(first), _yandex_event_identity(second))
+    )
+
+
+def _yandex_session_groups(
+    records: list[_YandexVersion],
+) -> list[tuple[list[SourceEvent], datetime | None, bool]]:
+    known_instants: dict[datetime | None, set[datetime]] = {}
+    for version in records:
+        if version.scoped_start is not None and version.scoped_start.utcoffset() is not None:
+            known_instants.setdefault(version.slot, set()).add(version.scoped_start)
+    by_start: dict[tuple[datetime | None, datetime | None], list[_YandexVersion]] = {}
+    unlinked_versions = []
+    for version in records:
+        if version.slot is None or len(known_instants.get(version.slot, ())) > 1:
+            if version.scoped_start is None:
+                unlinked_versions.append(version)
+            else:
+                by_start.setdefault((version.slot, version.scoped_start), []).append(version)
+        else:
+            by_start.setdefault((version.slot, None), []).append(version)
+
+    # Split known slots before comparing locations. A club name on the same
+    # page does not establish that different showtimes share an address.
+    groups = []
+    group_members = []
+    for (slot, start), slot_versions in by_start.items():
+        explicit_ids = {version.identifier for version in slot_versions if version.identifier}
+        if len(explicit_ids) > 1:
+            partitions: dict[str | None, list[_YandexVersion]] = {}
+            for version in slot_versions:
+                if version.identifier or version.scoped_start is not None:
+                    partitions.setdefault(version.identifier, []).append(version)
+                else:
+                    unlinked_versions.append(version)
+        else:
+            partitions = {None: slot_versions}
+        for identifier, matched_versions in partitions.items():
+            scoped_events = {id(version.event) for version in matched_versions if version.scoped_start is not None}
+            for versions in _session_address_groups([version.event for version in matched_versions]):
+                scoped = any(id(event) in scoped_events for event in versions)
+                if scoped:
+                    versions.sort(key=lambda event: id(event) not in scoped_events)
+                group_members.append([version for version in matched_versions if any(
+                    version.event is event for event in versions
+                )])
+                if start or identifier:
+                    versions[0] = versions[0].model_copy(update={"session_key": (
+                        *((start.isoformat(),) if start else ()), *((identifier,) if identifier else ()),
+                    )})
+                groups.append((versions, slot, scoped))
+    unlinked: dict[tuple[str | None, datetime | None], list[SourceEvent]] = {}
+    for version in unlinked_versions:
+        unlinked.setdefault((version.identifier, version.technical_start), []).append(version.event)
+
+    status_evidence: dict[int, list[list[SourceEvent]]] = {}
+    for (identifier, technical_start), events in unlinked.items():
+        for versions in _session_address_groups(events):
+            matching = [index for index, ((linked, slot, _), members) in enumerate(zip(groups, group_members)) if (
+                _yandex_status_matches(identifier, technical_start, members, has_slot=slot is not None) and all(
+                    _compatible_session_places(known, event) for known in linked for event in versions
+                )
+            )]
+            if len(matching) == 1:
+                status_evidence.setdefault(matching[0], []).append(versions)
+            elif not matching:
+                groups.append((versions, None, False))
+            elif _session_status(versions) not in (None, "eventscheduled"):
+                return [([versions[0].model_copy(update={"event_status": "conflicting"})], None, False)]
+
+    for index, evidence in status_evidence.items():
+        linked = groups[index][0]
+        if len(evidence) == 1:
+            # An unscoped row can flag a possible cancellation. Its venue facts
+            # still lack evidence connecting them to the linked showtime.
+            status = _session_status([*linked, *evidence[0]])
+        else:
+            status = _session_status(linked)
+            if any(_session_status(versions) not in (None, "eventscheduled") for versions in evidence):
+                status = "conflicting"
+            groups.extend((versions, None, False) for versions in evidence)
+        linked[0] = linked[0].model_copy(update={"event_status": status})
+    return groups
+
+
+def _yandex_status_matches(
+    identifier: str | None, technical_start: datetime | None, members: list[_YandexVersion], *, has_slot: bool,
+) -> bool:
+    known_ids = {version.identifier for version in members if version.identifier}
+    if identifier and known_ids and identifier not in known_ids:
+        return False
+    if identifier and technical_start:
+        known_starts = {version.scoped_start for version in members if version.identifier == identifier
+                        and version.scoped_start is not None and version.scoped_start.utcoffset() is not None}
+        if known_starts:
+            return technical_start in known_starts
+    return has_slot
+
+
+def _session_address_facts(events: list[SourceEvent]) -> dict[str, Any]:
+    city_fields = ("venue_city", "venue_city_candidate", "venue_city_conflicts")
+    locality = next((event for event in events if any(getattr(event, field) for field in city_fields)), events[0])
+    return {"venue_address": next((event.venue_address for event in events if event.venue_address), None),
+            **{field: getattr(locality, field) for field in city_fields}}
+
+
+def _yandex_linked_slot(item: dict[str, Any], matching_slots: set[datetime]) -> tuple[datetime | None, datetime | None]:
     regularity = item.get("regularity")
     scoped = regularity.get("singleShowtime") if isinstance(regularity, dict) else None
-    slot = _local_slot(scoped or item.get("singleShowtime"))
-    if slot is not None:
-        return (slot if slot in matching_slots else None), True
+    showtime = scoped or item.get("singleShowtime")
+    if scoped_start := _timed_start(showtime):
+        location = item.get("location")
+        zone = _event_timezone(location if isinstance(location, dict) else {}, item)
+        return _local_slot(showtime, utc_zone=zone, require_local_time=True), scoped_start
     # A structured start is only evidence when its local clock matches a
     # published showtime. Яндекс also uses UTC and technical date ranges.
     start = _parse_start(item.get("startDate"))
     if start is None:
-        return None, False
+        return None, None
     instant, has_time = start
     if not has_time or instant.utcoffset() == timedelta(0):
-        return None, False
+        return None, None
     slot = instant.replace(tzinfo=None)
-    return (slot if slot in matching_slots else None), False
+    return (slot if slot in matching_slots else None), None
 
 
 def _yandex_schedule(title: str, published_slots: set[datetime]) -> tuple[str | None, int | None, set[datetime], str | None]:

@@ -153,6 +153,13 @@ def is_local_address(address: str, city: str, *, venue_name: str | None = None) 
     )
 
 
+def looks_like_address_line(text: str) -> bool:
+    return bool(
+        _STREET_MARKER.search(text) or _CITY_PREFIX.match(text) or text.casefold().startswith("ориентир:")
+        or (("," in text or ";" in text) and is_complete_address(parse_address(text)))
+    )
+
+
 def same_venue_address(first: str, second: str, city: str) -> bool:
     normalized = []
     for address in (first, second):

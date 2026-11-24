@@ -119,6 +119,30 @@ async def test_city_migration_merges_equivalent_venues_and_preserves_aliases(dat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("marker_exists", [False, True])
+async def test_seed_and_startup_do_not_keep_equivalent_venues_twice(database, marker_exists):
+    seed = Path(__file__).resolve().parents[1] / "config" / "venues.json"
+    service = VenueService(database, seed)
+    await database.add_venue(Venue(key="old-krop", name="Кроп Арена", address="14-я Линия, 84", aliases=["Старая афиша"]))
+    await database.add_venue(Venue(key="krop", name="Кроп Арена", address="ул. 14-я Линия, 84", aliases=["krop"]))
+    await database.add_venue(Venue(key="other-krop", name="Кроп Арена", address="14-я Линия, 86", aliases=["Другой зал"]))
+    if not marker_exists:
+        await database.connection.execute("DELETE FROM settings WHERE key='merged_venue_addresses'")
+        await database.connection.commit()
+
+    for _ in range(2):
+        await database.close()
+        await database.connect()
+        await database.initialize()
+        await service.initialize()
+        venues = [venue for venue in await service.list_venues() if venue.name == "Кроп Арена"]
+        assert len(venues) == 2
+        venue = next(venue for venue in venues if venue.key != "other-krop")
+        assert {"Старая афиша", "krop"} <= set(venue.aliases)
+        assert (await service.find("Другой зал")).key == "other-krop"
+
+
+@pytest.mark.asyncio
 async def test_concurrent_commit_can_finish_while_city_display_name_is_being_read(database, monkeypatch):
     await database.set_editor(1, "Томск")
     reading = asyncio.Event()

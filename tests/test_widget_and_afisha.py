@@ -139,6 +139,33 @@ def test_afisha_keeps_status_even_when_optional_details_are_ambiguous(duplicate_
     assert event.event_status == expected and event.artist is None
 
 
+@pytest.mark.parametrize("day,expected", [(1, "conflicting"), (2, "eventscheduled")])
+def test_afisha_status_checks_instant_even_if_cancellation_has_no_local_zone(day, expected):
+    start = "2026-12-01T19:00:00+08:00"
+    base = {"@type": "MusicEvent", "name": "Тест", "location": {"name": "Клуб"}}
+    items = [
+        {**base, "startDate": start, "eventStatus": "EventScheduled"},
+        {**base, "startDate": f"2026-12-0{day}T11:00:00Z", "eventStatus": "EventCancelled"},
+    ]
+    event, = parse_event_page(AFISHA_URL + "?priorityDates=session", afisha_session_page(start, items=items))
+    assert event.event_status == expected
+
+
+@pytest.mark.parametrize("title,venue,expected", [
+    ("ТЕСТ", "КЛУБ", "conflicting"), ("ДРУГОЙ", "КЛУБ", "eventscheduled"),
+    ("ТЕСТ", "ДРУГАЯ ПЛОЩАДКА", "eventscheduled"),
+])
+def test_afisha_status_uses_normalized_names_without_merging_different_events(title, venue, expected):
+    start = "2026-12-01T19:00:00+08:00"
+    record = {"@type": "MusicEvent", "startDate": start}
+    items = [
+        {**record, "name": "Тест", "location": {"name": "Клуб"}, "eventStatus": "EventScheduled"},
+        {**record, "name": title, "location": {"name": venue}, "eventStatus": "EventCancelled"},
+    ]
+    event, = parse_event_page(AFISHA_URL + "?priorityDates=session", afisha_session_page(start, items=items))
+    assert (event.title, event.venue_name, event.event_status) == ("Тест", "Клуб", expected)
+
+
 def test_afisha_selector_must_match_schedule_and_allowed_host():
     url = AFISHA_URL + "?priorityDates=session"
     original = afisha_session_page("2026-11-21T19:00:00+08:00")

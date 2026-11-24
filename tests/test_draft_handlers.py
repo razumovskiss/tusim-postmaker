@@ -1,6 +1,8 @@
 import asyncio
 import json
 from datetime import datetime, timezone
+from http.client import HTTPResponse
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -26,6 +28,7 @@ from app.services.event_enrichment import EventEnrichmentService
 from app.services.event_parser import EventParser
 from app.services.post_builder import PostBuilder
 from app.services.source_events import SourceEvent, SourceEventClient, SourcePageError, SourceSessionUnavailable, parse_event_page
+from test_widget_and_afisha import afisha_session_page
 
 
 class DraftChat:
@@ -300,6 +303,46 @@ async def test_stale_afisha_alternative_requires_a_matching_direct_url(chat, ven
     preview = chat.outgoing[-1][1]
     assert "Время: 21:00" in preview.caption
     assert [entity.url for entity in preview.caption_entities if entity.type == "text_link"] == [correct, correct]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recover_card", [False, True])
+async def test_afisha_reselection_survives_an_undelivered_chooser(chat, venue_service, recover_card):
+    base = "https://afisha.ru/concert/test/"
+    url = base + "?priorityDates=choice!"
+    original = SourceEvent(
+        provider="afisha", source_url=base, date="21 ноября", time="19:00", venue_name="Клуб",
+        session_key=("/concert/test", "choice!"),
+    )
+    updated = original.model_copy(update={"time": "21:00"})
+    chat.services.enrichment = EventEnrichmentService(venue_service)
+    chat.services.sources.fetch.side_effect = [SourceSessionUnavailable([original]), [updated], [updated], [updated]]
+    await chat.send_poster()
+    await chat.click(chat.outgoing[-1][0], "source:pick:0")
+    link_prompt_id = chat.outgoing[-1][0]
+
+    async def fail_chooser(method):
+        if isinstance(method, EditMessageReplyMarkup) or (
+            isinstance(method, SendMessage) and hasattr(method.reply_markup, "inline_keyboard")
+        ):
+            raise TelegramNetworkError(method, "offline")
+
+    chat.before_request.side_effect = fail_chooser
+    await chat.reply(11, url, prompt_id=link_prompt_id)
+    failed_card_id = chat.outgoing[-1][0]
+    chat.before_request.side_effect = None
+    if recover_card:
+        await chat.reply(12, "/retry_request", prompt_id=failed_card_id)
+    else:
+        await chat.reply(12, url, prompt_id=link_prompt_id)
+    choice_id, card = chat.outgoing[-1]
+    assert "сеанса изменились" in card.text
+    await chat.click(choice_id, "source:pick:0")
+    await chat.reply(13, url)
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
+    preview = chat.outgoing[-1][1]
+    assert "Время: 21:00" in preview.caption
+    assert [entity.url for entity in preview.caption_entities if entity.type == "text_link"] == [url, url]
 
 
 @pytest.mark.asyncio
@@ -669,6 +712,60 @@ async def test_city_and_country_do_not_fill_unknown_venue_address(chat, venue_se
     assert "Адрес площадки: ул. Ленина, 7" in chat.outgoing[-1][1].caption
     venue, = await city.list_venues()
     assert venue.address == "ул. Ленина, 7"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("framing", "truncated"), [
+    ("chunked", True), ("chunked", False), ("content-length", True), ("content-length", False), ("close", False),
+])
+async def test_source_page_uses_only_complete_http_body(chat, monkeypatch, venue_service, framing, truncated):
+    url = "https://qtickets.ru/event/test"
+    chat.services.parser.parse.return_value.event_url = url
+    chat.services.parser.parse.return_value.date = None
+    chat.services.sources = SourceEventClient()
+    chat.services.enrichment = EventEnrichmentService(venue_service)
+
+    html = '<meta property="og:title" content="Артист 23 ноября, Клуб">'.encode()
+    headers = b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+    declared_length = len(html) + (3 if truncated else 0)
+    if framing == "chunked":
+        headers += b"Transfer-Encoding: chunked\r\n"
+        body = f"{declared_length:x}\r\n".encode() + html
+        if not truncated:
+            body += b"\r\n0\r\n\r\n"
+    else:
+        if framing == "content-length":
+            headers += f"Content-Length: {declared_length}\r\n".encode()
+        body = html
+
+    def open_page(request, *, timeout):
+        connection = SimpleNamespace(makefile=lambda mode: BytesIO(headers + b"\r\n" + body))
+        response = HTTPResponse(connection)
+        response.begin()
+        response.url = request.full_url
+        return response
+
+    monkeypatch.setattr(
+        "app.services.source_events.urllib.request.build_opener",
+        lambda *_: SimpleNamespace(open=open_page),
+    )
+
+    await chat.send_poster()
+    date_prompt_id, date_prompt = chat.outgoing[-1]
+    chat.agent.generate_event_post.assert_not_awaited()
+    if truncated:
+        assert date_prompt.text == "Какая дата мероприятия?"
+        await chat.reply(11, "22 ноября", prompt_id=date_prompt_id)
+        expected_date = "22 ноября"
+    else:
+        assert "Дата: 23 ноября" in date_prompt.text
+        await chat.click(date_prompt_id, "source:confirm")
+        expected_date = "23 ноября"
+    _, preview = chat.outgoing[-1]
+    assert isinstance(preview, SendPhoto)
+    assert f"Дата: {expected_date}" in preview.caption
+    assert any(entity.url == url for entity in preview.caption_entities)
+    chat.agent.generate_event_post.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -1151,12 +1248,13 @@ async def test_edit_reply_updates_the_draft_named_by_its_prompt(chat, database):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ticket_line", ["Билеты 🎟 здесь", "Билеты можно купить здесь"])
-async def test_manual_edit_keeps_ticket_and_footer_links_separate(chat, ticket_line):
+@pytest.mark.parametrize("footer_end", ["", "\u00a0"])
+async def test_manual_edit_keeps_ticket_and_footer_links_separate(chat, ticket_line, footer_end):
     draft = await chat.create_draft([10, 20])
     channel_url = "https://t.me/example_channel"
     template = TemplateData(
         captured_at=datetime.now(timezone.utc),
-        footer=RichFragment(text="🙂 Канал здесь", entities=[
+        footer=RichFragment(text="🙂 Канал здесь" + footer_end, entities=[
             StoredEntity(type="custom_emoji", offset=0, length=2, custom_emoji_id="42"),
             StoredEntity(type="text_link", offset=utf16_length("🙂 Канал "), length=5, url=channel_url),
         ]),
@@ -1322,6 +1420,50 @@ async def test_long_caption_opens_actionable_manual_reply(chat):
     assert "Пост слишком длинный" in prompt.text and isinstance(prompt.reply_markup, ForceReply)
     await chat.reply(11, "Артист в Иркутске\n\nКороткое описание.\n\nБилеты здесь")
     assert any(isinstance(method, SendPhoto) for _, method in chat.outgoing)
+
+
+@pytest.mark.asyncio
+async def test_rejected_first_generated_caption_can_be_corrected_after_restart(chat, database):
+    template = chat.services.templates.load.return_value
+    emoji = "🎟"
+    template.footer = RichFragment(text=emoji + " Подписаться", entities=[
+        StoredEntity(type="custom_emoji", offset=0, length=utf16_length(emoji), custom_emoji_id="123"),
+    ])
+
+    async def reject_photo(method):
+        if isinstance(method, SendPhoto):
+            raise TelegramBadRequest(method, "can't parse entities")
+
+    chat.before_request.side_effect = reject_photo
+    await chat.send_poster()
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
+    (draft_id, _), = await database.pending_deliveries(42)
+    attempt = next(method for method in chat.requests if isinstance(method, SendPhoto))
+    draft = await database.get_draft(draft_id)
+    assert draft.pending_preview.needs_correction and not draft.pending_preview.manual
+    assert draft.pending_preview.text == attempt.caption
+    assert [entity.model_dump(exclude_none=True) for entity in draft.pending_preview.entities] == [
+        entity.model_dump(exclude_none=True) for entity in attempt.caption_entities
+    ]
+    await database.close()
+    await database.connect()
+    await database.initialize()
+    chat.before_request.side_effect = None
+    await chat.send(11, text="/retry_preview")
+    card_id, card = chat.outgoing[-1]
+    assert card.reply_markup.inline_keyboard[0][0].callback_data == f"edit:{draft_id}"
+    await chat.click(card_id, f"edit:{draft_id}")
+    await chat.reply(12, attempt.caption.replace("На сцене встретятся", "На сцене прозвучат"))
+    preview = chat.outgoing[-1][1]
+    assert isinstance(preview, SendPhoto) and preview.caption.endswith(template.footer.text)
+    assert [entity.url for entity in preview.caption_entities if entity.type == "text_link"] == [
+        "https://example.com/event", "https://example.com/event",
+    ]
+    footer_entity = next(entity for entity in preview.caption_entities if entity.type == "custom_emoji")
+    assert footer_entity.offset == utf16_length(preview.caption.removesuffix(template.footer.text))
+    assert footer_entity.custom_emoji_id == "123"
+    assert (await database.get_draft(draft_id)).status == DraftStatus.READY
+    chat.agent.generate_event_post.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -1592,11 +1734,18 @@ async def test_unavailable_event_requires_another_ticket_link(chat, venue_servic
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("active_status", ["EventScheduled", None])
-async def test_qtickets_duplicate_cannot_offer_a_cancelled_session_as_active(chat, active_status):
+@pytest.mark.parametrize("cancelled_location", [{"name": "Клуб", "address": "ул. Ленина, 1"}, None])
+@pytest.mark.parametrize("cancelled_start", ["19:00:00+08:00", "11:00:00Z"])
+async def test_qtickets_duplicate_cannot_offer_a_cancelled_session_as_active(
+    chat, active_status, cancelled_location, cancelled_start,
+):
     url = "https://qtickets.ru/event/test"
-    item = {"@type": "Event", "name": "Артист", "startDate": "2026-11-21T19:00:00+08:00",
+    item = {"@type": "Event", "@id": "#concert", "name": "Артист", "startDate": "2026-11-21T19:00:00+08:00",
             "location": {"name": "Клуб", "address": "ул. Ленина, 1"}}
-    payload = [{**item, "eventStatus": active_status}, {**item, "eventStatus": "EventCancelled"}]
+    payload = [{**item, "eventStatus": active_status}, {
+        **item, "location": cancelled_location, "eventStatus": "EventCancelled",
+        "startDate": f"2026-11-21T{cancelled_start}",
+    }]
     events = parse_event_page(url, f'<script type="application/ld+json">{json.dumps(payload)}</script>')
     event, = events
     assert event.event_status == ("conflicting" if active_status else "eventcancelled")
@@ -1609,6 +1758,30 @@ async def test_qtickets_duplicate_cannot_offer_a_cancelled_session_as_active(cha
         "source:change_url", "source:cancel",
     ]
     chat.agent.generate_event_post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_address", [False, True])
+async def test_afisha_status_checks_equivalent_street_only_for_the_same_address(chat, same_address):
+    start = "2026-11-21T19:00:00+08:00"
+    url = "https://afisha.ru/concert/test/?priorityDates=session"
+    item = {"@type": "MusicEvent", "name": "Тест", "startDate": start}
+    cancelled_address = "ул. Ленина, 1" if same_address else "ул. Ленина, 2"
+    events = parse_event_page(url, afisha_session_page(start, items=[
+        {**item, "eventStatus": "EventScheduled", "location": {"name": "Клуб", "address": "улица Ленина, 1"}},
+        {**item, "eventStatus": "EventCancelled", "location": {"name": "Клуб", "address": cancelled_address}},
+    ]))
+    chat.services.parser.parse.return_value.event_url = url
+    chat.services.parser.parse.return_value.artist = "Тест"
+    chat.services.sources.fetch.return_value = events
+    await chat.send_poster()
+    card_id, card = chat.outgoing[-1]
+    if same_address:
+        assert "противоречивые статусы" in card.text
+        chat.agent.generate_event_post.assert_not_awaited()
+    else:
+        await chat.click(card_id, "source:confirm")
+        assert isinstance(chat.outgoing[-1][1], SendPhoto)
 
 
 @pytest.mark.asyncio
@@ -1709,6 +1882,113 @@ async def test_schedule_confirmation_keeps_time_when_editor_corrects_one_of_two_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("schedule", ["с 21 по 22 ноября в 19:30", "21–22 ноября в 19:30"])
+async def test_shared_clock_for_a_date_range_does_not_require_a_second_answer(chat, venue_service, schedule):
+    chat.services.parser = EventParser(venue_service)
+    await chat.database.insert_city_venue("Иркутск", Venue(key="club", name="Клуб", address="Улица, 1"))
+    await chat.send_poster(caption=f"Артист\nКлуб\n{schedule}\nhttps://qtickets.ru/event/test")
+    assert "Пришли одну точную дату" in chat.outgoing[-1][1].text
+    await chat.reply(11, "21 ноября")
+    card = chat.outgoing[-1][1]
+    assert "Артист: Артист\n" in card.text
+    assert "Дата: 21 ноября" in card.text and "Время: 19:30" in card.text
+
+
+@pytest.mark.asyncio
+async def test_numeric_date_range_requires_a_single_date_without_inventing_a_clock(chat, venue_service):
+    chat.services.parser = EventParser(venue_service)
+    await chat.database.insert_city_venue("Иркутск", Venue(key="club", name="Клуб", address="Улица, 1"))
+    await chat.send_poster(caption="Артист\nКлуб\n21.11-22.11\nhttps://qtickets.ru/event/test")
+    assert "Пришли одну точную дату" in chat.outgoing[-1][1].text
+    await chat.reply(11, "22.11")
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
+    assert "Дата: 22.11" in chat.outgoing[-1][1].caption
+    assert "Время: 19:00" in chat.outgoing[-1][1].caption
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer,date,time", [
+    ("19.05", "21 ноября", "19:05"), ("19.05.", "21 ноября", "19:05"), ("19:05", "21 ноября", "19:05"),
+    ("21 ноября, 20:00", "21 ноября", "20:00"), ("22 ноября, 20:00", "22 ноября", "20:00"),
+    ("22.11 в 19:00", "22.11", "19:00"), ("22.11 в 22:11", "22.11", "22:11"),
+])
+async def test_time_prompt_preserves_date_when_editor_supplies_a_clock(chat, venue_service, answer, date, time):
+    chat.services.parser = EventParser(venue_service)
+    await chat.database.insert_city_venue("Иркутск", Venue(key="club", name="Клуб", address="Улица, 1"))
+    await chat.send_poster(caption="Артист\nКлуб\n21 ноября, 18:30 или 20:30\nhttps://qtickets.ru/event/test")
+    assert "Пришли точное время" in chat.outgoing[-1][1].text
+    await chat.reply(11, answer)
+    card = chat.outgoing[-1][1]
+    assert f"Дата: {date}" in card.text and f"Время: {time}" in card.text
+
+
+@pytest.mark.asyncio
+async def test_time_prompt_cannot_bind_a_date_ranges_clock_to_the_previous_date(chat, venue_service):
+    chat.services.parser = EventParser(venue_service)
+    await chat.database.insert_city_venue("Иркутск", Venue(key="club", name="Клуб", address="Улица, 1"))
+    await chat.send_poster(caption="Артист\nКлуб\n21 ноября, 18:30 или 20:30\nhttps://qtickets.ru/event/test")
+    assert "Пришли точное время" in chat.outgoing[-1][1].text
+    await chat.reply(11, "с 22 по 23 ноября в 19:45")
+    assert "Пришли одну точную дату" in chat.outgoing[-1][1].text
+    await chat.reply(12, "22 ноября")
+    card = chat.outgoing[-1][1]
+    assert "Дата: 22 ноября" in card.text and "Время: 19:45" in card.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", ["32 ноября", "2026-02-30", "Дата: 22.13"])
+async def test_invalid_explicit_date_is_reasked_then_iso_date_keeps_the_whole_value(chat, venue_service, invalid):
+    chat.services.parser = EventParser(venue_service)
+    await chat.database.insert_city_venue("Иркутск", Venue(key="club", name="Клуб", address="Улица, 1"))
+    await chat.send_poster(caption=f"Артист\nКлуб\n{invalid}\nhttps://qtickets.ru/event/test")
+    assert "Такой даты в календаре нет" in chat.outgoing[-1][1].text
+    await chat.reply(11, "2026-04-05")
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
+    assert "Дата: 2026-04-05" in chat.outgoing[-1][1].caption
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode, schedule", [
+    ("intake", "21/11 в 25:00"), ("correction", "21/11 в 19:75"),
+    ("intake", "21/11, начало 19:600"), ("intake", "21/11, начало 19:"),
+])
+async def test_invalid_editor_clock_requires_time_but_keeps_valid_date(chat, venue_service, mode, schedule):
+    chat.services.parser = EventParser(venue_service)
+    await chat.database.insert_city_venue("Иркутск", Venue(key="club", name="Клуб", address="Улица, 1"))
+    if mode == "intake":
+        await chat.send_poster(caption=f"Артист\nКлуб\n{schedule}\nhttps://qtickets.ru/event/test")
+    else:
+        await chat.send_poster(caption="Артист\nКлуб\n20.11 в 18:30\nhttps://qtickets.ru/event/test")
+        await chat.click(chat.outgoing[-1][0], "source:edit:date")
+        await chat.reply(11, schedule)
+    assert "Пришли точное время" in chat.outgoing[-1][1].text
+    await chat.reply(12, "20:00")
+    assert "Артист: Артист\n" in chat.outgoing[-1][1].text
+    assert "Дата: 21/11" in chat.outgoing[-1][1].text
+    assert "Время: 20:00" in chat.outgoing[-1][1].text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("schedule,chosen_date", [
+    ("21 ноября в 19:00 или 22 ноября", "22 ноября"),
+    ("В 19:00 21 ноября или 22 ноября", "22 ноября"),
+    ("21 ноября или 22 ноября в 19:00", "21 ноября"),
+])
+async def test_alternative_date_does_not_inherit_another_dates_time(chat, venue_service, schedule, chosen_date):
+    chat.services.parser = EventParser(venue_service)
+    await chat.database.insert_city_venue("Иркутск", Venue(key="club", name="Клуб", address="Улица, 1"))
+    await chat.send_poster(caption="Артист\nКлуб\n20 ноября в 18:30\nhttps://qtickets.ru/event/test")
+    await chat.click(chat.outgoing[-1][0], "source:edit:date")
+    await chat.reply(11, schedule)
+    assert "Пришли одну точную дату" in chat.outgoing[-1][1].text
+    await chat.reply(12, chosen_date)
+    assert "Пришли точное время" in chat.outgoing[-1][1].text
+    await chat.reply(13, "20:30")
+    assert f"Дата: {chosen_date}" in chat.outgoing[-1][1].text
+    assert "Время: 20:30" in chat.outgoing[-1][1].text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("explicit_address", ["ул. Новая, 5", "Иркутская обл. Ангарск; ул. Новая, 5", ""])
 async def test_labeled_editor_address_has_priority_or_requires_correction(chat, venue_service, explicit_address):
     await chat.database.insert_city_venue("Иркутск", Venue(key="club", name="Клуб", address="ул. Ленина, 7"))
@@ -1732,6 +2012,22 @@ async def test_labeled_editor_address_has_priority_or_requires_correction(chat, 
         await chat.click(chat.outgoing[-1][0], "venue:once")
     assert "Адрес площадки: ул. Новая, 5" in chat.outgoing[-1][1].caption
     assert [venue.address for venue in await venue_service.for_city("Иркутск").list_venues()] == ["ул. Ленина, 7"]
+
+
+@pytest.mark.asyncio
+async def test_saving_equivalent_venue_keeps_editor_address_in_preview(chat, venue_service):
+    city_venues = venue_service.for_city("Иркутск")
+    chat.services.parser = EventParser(venue_service)
+    chat.services.venues = venue_service
+    explicit = "г. Иркутск, улица Новая, 5"
+    await chat.send_poster(caption=f"Артист\nКлуб\n21 ноября\nАдрес: {explicit}\nhttps://qtickets.ru/event/test")
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
+    save_id, card = chat.outgoing[-1]
+    assert explicit in card.text
+    saved = await city_venues.add_custom_venue("Клуб", "ул. Новая, 5")
+    await chat.click(save_id, "venue:save")
+    assert f"Адрес площадки: {explicit}" in chat.outgoing[-1][1].caption
+    assert await city_venues.list_venues() == [saved]
 
 
 @pytest.mark.asyncio

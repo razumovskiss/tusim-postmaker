@@ -7,7 +7,7 @@ from aiogram.types import MessageEntity
 
 from app.models import DEFAULT_CITY, ParsedCaption
 from app.services.entities import utf16_offset_to_python_index
-from app.services.event_address import is_local_address, same_venue_address
+from app.services.event_address import is_local_address, looks_like_address_line, same_venue_address
 from app.services.source_events import (
     QTICKETS_DOORS, QTICKETS_DOORS_AFTER_TIME, is_calendar_date, is_event_source_url, is_supported_source_url,
     same_event_date,
@@ -27,18 +27,29 @@ ADDRESS_LINE_RE = re.compile(
 )
 TIME_RE = re.compile(r"(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d(?!\d)")
 MONTHS = "января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря"
+WORD_DATE = rf"\d{{1,2}}\s*(?:{MONTHS})(?:\s+\d{{4}})?(?!\w)"
+NUMERIC_DATE = r"(?:\d{4}-\d{2}-\d{2}|\d{1,2}(?:[./-]\d{1,2}[./-]\d{2,4}|[/-]\d{1,2}|\.(?:0?[1-9]|1[0-2])))"
 DATE_RE = re.compile(
-    rf"(?<!\d)(?:0?[1-9]|[12]\d|3[01])\s*(?:{MONTHS})(?:\s+\d{{4}})?(?!\w)"
-    r"|(?<!\d)(?:0?[1-9]|[12]\d|3[01])[./-](?:0?[1-9]|1[0-2])(?:[./-]\d{2,4})?(?!\d)",
+    rf"(?<!\d){WORD_DATE}|(?<![\d:./-]){NUMERIC_DATE}(?![\d:]|[./-]\d)",
     re.IGNORECASE,
 )
-EDITOR_CLOCK_RE = re.compile(r"(?<![\d.])(?P<hour>[01]?\d|2[0-3])(?P<separator>[:.])(?P<minute>[0-5]\d)(?!\d|[./-]\d)")
+DATE_LABEL_RE = re.compile(r"\bдата(?:[ \t]+мероприятия)?[ \t]*[:—–-]?[ \t]*", re.IGNORECASE)
+LABELED_DATE_RE = re.compile(rf"(?:{WORD_DATE}|{NUMERIC_DATE}|\d{{1,2}}\.\d{{1,2}})(?![\d:]|[./-]\d)", re.IGNORECASE)
+DATE_RANGE_RE = re.compile(
+    rf"(?<![\d.:/-])(?:{DATE_LABEL_RE.pattern})?(?:\bс[ \t]+)?"
+    rf"(?:{NUMERIC_DATE}|{WORD_DATE})\s*(?:[-‐‑‒–—−]|\bпо\b)\s*"
+    rf"(?:{NUMERIC_DATE}|{WORD_DATE})(?![\d:]|[./-]\d)", re.IGNORECASE,
+)
+EDITOR_CLOCK_RE = re.compile(
+    r"(?<![\d.])(?P<hour>\d{1,2})(?:\.(?P<dotted>\d{1,2})(?!\d|[./-]\d)|:(?P<minute>\d*))",
+)
 COMPACT_DATES_RE = re.compile(
-    rf"(?<![\d:./-])(?:(?:0?[1-9]|[12]\d|3[01])\s*(?:[-–—,]|\b(?:и|или)\b)\s*)+"
+    rf"(?<![\d:./-])(?:\bс[ \t]+)?(?:(?:0?[1-9]|[12]\d|3[01])\s*(?:[-–—,]|\b(?:и|или|по)\b)\s*)+"
     rf"(?:0?[1-9]|[12]\d|3[01])(?:\s*(?:{MONTHS})(?:\s+\d{{4}})?(?!\w)|[./](?:0?[1-9]|1[0-2])(?:[./]\d{{2,4}})?(?![\d:]))",
     re.IGNORECASE,
 )
 DOOR_RANGE_END_RE = re.compile(rf"[ \t]*(?:до\b|[-–—])[ \t]*{EDITOR_CLOCK_RE.pattern}", re.IGNORECASE)
+CLOCK_PREPOSITION_RE = re.compile(r"\bв[ \t]+$", re.IGNORECASE)
 CLOCK_ROLE_RE = re.compile(
     rf"\b(?:(?P<door>{QTICKETS_DOORS})|время(?:\s+начала)?|начало(?:\s+концерта)?|старт)"
     r"[ \t]*[:—–-]?[ \t]*(?:(?:в|с)[ \t]+)?$", re.IGNORECASE,
@@ -54,54 +65,91 @@ class EditorSchedule:
     needs_date: bool = False
 
 
-def parse_editor_schedule(text: str) -> EditorSchedule:
-    dates = list(DATE_RE.finditer(text))
-    compact_dates = list(COMPACT_DATES_RE.finditer(text))
+def parse_editor_schedule(text: str, *, time_reply: bool = False) -> EditorSchedule:
+    date_ranges = list(DATE_RANGE_RE.finditer(text))
+    date_ranges.extend(match for match in COMPACT_DATES_RE.finditer(text) if not any(
+        match.start() < interval.end() and interval.start() < match.end() for interval in date_ranges
+    ))
+    matches = {date.span(): date for date in DATE_RE.finditer(text)}
+    labels = {}
+    for label in DATE_LABEL_RE.finditer(text):
+        if date := LABELED_DATE_RE.match(text, label.end()):
+            matches[date.span()] = date
+            labels[date.span()] = (label.start(), date.end())
+    dates = [date for date in sorted(matches.values(), key=lambda match: match.start()) if not any(
+        date.start() < interval.end() and interval.start() < date.end() for interval in date_ranges
+    )]
     consumed_dates = set()
     times = set()
+    showtime_positions = []
+    invalid_clock = False
     spans = []
-    for clock in EDITOR_CLOCK_RE.finditer(text):
-        if (spans and clock.start() < spans[-1][1]) or any(
-            date.start() <= clock.start() < date.end() for date in compact_dates
+    clocks = list(EDITOR_CLOCK_RE.finditer(text))
+    for index, clock in enumerate(clocks):
+        if clock.span() in labels or (spans and clock.start() < spans[-1][1]) or any(
+            interval.start() < clock.end() and clock.start() < interval.end() for interval in date_ranges
         ):
             continue
         role = CLOCK_ROLE_RE.search(text[:clock.start()])
+        preposition = CLOCK_PREPOSITION_RE.search(text[:role.start() if role else clock.start()])
+        minute = clock["dotted"] or clock["minute"]
+        if not clock["dotted"] and (not minute or len(minute) > 2) and not (role or preposition):
+            continue
         matching_date = next((date for date in dates if date.span() == clock.span()), None)
-        if matching_date and not role:
+        valid_clock = int(clock["hour"]) < 24 and len(minute) == 2 and int(minute) < 60
+        prefer_clock = time_reply
+        if matching_date and time_reply and index + 1 < len(clocks):
+            following = clocks[index + 1]
+            separator = text[clock.end():following.start()]
+            prefer_clock = not (
+                re.fullmatch(r"[\s,;]*(?:в[ \t]+)?", separator, re.IGNORECASE)
+                and (following["minute"] is not None or CLOCK_PREPOSITION_RE.search(separator))
+            )
+        if clock["dotted"] and (matching_date or not valid_clock) and not (role or preposition or prefer_clock):
             # A dotted clock that also looks like a date needs a preceding date or a time label.
             earlier_date = any(date not in consumed_dates and date.end() <= clock.start()
-                               and re.fullmatch(r"[\s,;]*(?:в\s+)?", text[date.end():clock.start()], re.IGNORECASE)
-                               for date in dates)
+                               and re.fullmatch(r"[\s,;]*", text[date.end():clock.start()])
+                               and (not matching_date or "." not in date[0])
+                               for date in [*dates, *date_ranges])
             if not earlier_date:
                 continue
         if matching_date:
             consumed_dates.add(matching_date)
         suffix = QTICKETS_DOORS_AFTER_TIME.match(text, clock.start())
-        time = f"{int(clock['hour']):02d}:{clock['minute']}"
+        time = f"{int(clock['hour']):02d}:{minute}"
         door = (role and role["door"]) or (suffix and (not suffix["entry"] or suffix["entry"].zfill(5) == time))
         if not door:
-            times.add(time)
+            showtime_positions.append(clock.start())
+            if valid_clock:
+                times.add(time)
+            else:
+                invalid_clock = True
         start = role.start() if role else clock.start()
-        preposition = re.search(r"\b(?:в|с)[ \t]+$", text[:start], re.IGNORECASE)
         end = suffix.end() if suffix else clock.end()
         if door and (range_end := DOOR_RANGE_END_RE.match(text, end)):
             end = range_end.end()
         spans.append((preposition.start() if preposition else start, end))
 
-    needs_time = bool(spans) and len(times) != 1
     dates = [date for date in dates if date not in consumed_dates and not any(
         start <= date.start() and date.end() <= end for start, end in spans
     )]
-    needs_date = bool(compact_dates) or any(
+    needs_date = bool(date_ranges) or any(
         not same_event_date(first[0], second[0]) for index, first in enumerate(dates) for second in dates[index + 1:]
     )
-    spans.extend(match.span() for match in [*dates, *compact_dates])
+    date_matches = [*dates, *date_ranges]
+    # A clock following one date range can apply to every date in that range.
+    # Clocks in a list of separate dates cannot be assigned to a chosen day.
+    time_tied_to_option = needs_date and bool(showtime_positions) and (
+        len(date_matches) > 1 or min(showtime_positions) < date_matches[0].end()
+    )
+    needs_time = bool(spans) and (len(times) != 1 or invalid_clock or time_tied_to_option)
+    spans.extend(labels.get(match.span(), match.span()) for match in date_matches)
     # Conjunctions between two removed clocks belong to the schedule, too.
     ordered = sorted(spans)
     spans.extend((left[1], right[0]) for left, right in zip(ordered, ordered[1:])
                  if re.fullmatch(r"[\s,;—–-]*(?:и|или)[\s,;—–-]*", text[left[1]:right[0]], re.IGNORECASE))
     date = dates[0][0] if dates and not needs_date else None
-    return EditorSchedule(date, next(iter(times)) if len(times) == 1 else None, needs_time, spans, needs_date)
+    return EditorSchedule(date, next(iter(times)) if times and not needs_time else None, needs_time, spans, needs_date)
 
 
 def caption_links(
@@ -169,7 +217,21 @@ class EventParser:
         spans.extend(empty_link_lines)
         caption_text = self._remove_spans(caption_text, empty_link_lines)
         address_lines = list(ADDRESS_LINE_RE.finditer(caption_text))
-        address_spans = [match.span() for match in address_lines]
+        address_spans = []
+        explicit_addresses = []
+        for line in address_lines:
+            address = (line["address"] or "").strip()
+            start, end = line.span()
+            if not address:
+                continuation_start = caption_text.find("\n", end) + 1
+                if continuation_start:
+                    continuation, _, _ = caption_text[continuation_start:].partition("\n")
+                    candidate = continuation.strip()
+                    if not DATE_RE.fullmatch(candidate) and looks_like_address_line(candidate):
+                        address = candidate
+                        end = continuation_start + len(continuation)
+            address_spans.append((start, end))
+            explicit_addresses.append(address)
         spans.extend(address_spans)
         caption_text = self._remove_spans(caption_text, address_spans)
         schedule = parse_editor_schedule(caption_text)
@@ -200,7 +262,6 @@ class EventParser:
 
         city = city or self._venues.city or DEFAULT_CITY
         venue_name = venue.name if venue else unknown_venue_name
-        explicit_addresses = [(line["address"] or "").strip() for line in address_lines]
         address = explicit_addresses[0] if explicit_addresses else None
         address_needs_confirmation = address is not None and (
             not is_local_address(address, city, venue_name=venue_name)

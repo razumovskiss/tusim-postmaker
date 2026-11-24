@@ -96,6 +96,10 @@ def test_region_does_not_hide_city_evidence(address, cities, street):
     ("21 ноября, 20.30", "21 ноября", "20:30", False),
     ("Время 19.05", None, "19:05", False),
     ("21 ноября, 20.05", "21 ноября", "20:05", False),
+    ("21.11 в 22.11", "21.11", "22:11", False),
+    ("21/11 в 25:3", "21/11", None, True),
+    ("21/11 в 25:00 или 20:00", "21/11", None, True),
+    ("21.11 в 20:30-22:00", "21.11", None, True),
     ("19.05.2026, 20:30", "19.05.2026", "20:30", False),
     ("19.05", "19.05", None, False),
 ])
@@ -105,12 +109,22 @@ def test_editor_schedule_distinguishes_dates_start_and_door_clocks(text, date, t
 
 
 @pytest.mark.parametrize("text", [
-    "21 ноября или 22 ноября в 19:00", "21–22 ноября в 19:00", "21 и 22 ноября 19:00", "21–22.11 в 19:00",
+    "с 21 по 22 ноября в 19:00", "21–22 ноября в 19:00", "21 и 22 ноября 19:00", "21–22.11 в 19:00",
 ])
 def test_editor_schedule_keeps_clock_while_asking_for_one_date(text):
     schedule = parse_editor_schedule(text)
     assert schedule.date is None and schedule.needs_date
     assert schedule.time == "19:00" and not schedule.needs_time
+
+
+@pytest.mark.parametrize("text", [
+    "21.11-22.11", "21.11-22.11.", "21.11–22.11", "с 21.11 по 22.11", "21.11, 22.11", "21-11-22-11",
+    "2026-11-21–2026-11-22.", "Дата:21.11-22.11.", "Дата: 21.11-22.11.",
+])
+def test_editor_numeric_dates_cannot_supply_a_clock(text):
+    schedule = parse_editor_schedule(text)
+    assert schedule.date is None and schedule.needs_date
+    assert schedule.time is None and not schedule.needs_time
 
 
 @pytest.mark.parametrize("provider", ["qtickets", "yandex"])
@@ -220,6 +234,22 @@ def test_source_choices_explain_collisions_by_address_and_artist():
 ])
 def test_equivalent_schedule_is_rejected_in_description(description, date, time):
     assert description_repeats_schedule(description, date, time)
+
+
+@pytest.mark.parametrize(("description", "repeats"), [
+    ("Приходите на концерт 2026-11-21", True),
+    ("Концерт начнётся в 19 часов ровно", True),
+    ("Начало в 19 ч. 00 мин.", True),
+    ("Фестиваль откроется 2026-11-22", False),
+    ("Прошлый концерт прошёл 2025-11-21", False),
+    ("22 ноября, в 19 ч. 30 мин.", False),
+    ("Подготовка заняла 19 часов ровно.", False),
+    ("Встречаемся в час ровно", False),
+    ("Начало в 7 ч. 00 мин. вечера", True),
+    ("Начало в 19 ч. 00 мин. утра", False),
+])
+def test_exact_iso_dates_and_abbreviated_clocks_in_description(description, repeats):
+    assert description_repeats_schedule(description, "21 ноября 2026", "19:00") == repeats
 
 
 def test_model_contract_rejects_english_prose_and_links(valid_description):

@@ -193,6 +193,280 @@ def test_yandex_discards_incomplete_duplicate_and_keeps_distinct_scoped_slots():
     assert [(event.time, event.time_needs_confirmation) for event in events] == [("18:00", False), ("21:00", False)]
 
 
+@pytest.mark.parametrize("same_slot", [False, True])
+def test_yandex_only_merges_address_information_within_a_session(same_slot):
+    bound = {"name": "Клуб", "address": {"streetAddress": "ул. Ленина, 7", "addressLocality": "Иркутск"}}
+    items = [
+        {"@type": "MusicEvent", "name": "Артист", "location": venue,
+         "regularity": {"singleShowtime": f"2026-12-01T{hour}:00:00"}}
+        for venue, hour in [(bound, 19), ({"name": "Клуб"}, 19 if same_slot else 21)]
+    ]
+    html = ('<meta property="og:title" content="Концерт 1 декабря 2026">'
+            f'<script type="application/ld+json">{json.dumps(items)}</script>')
+    by_time = {event.time: event for event in parse_event_page("https://afisha.yandex.ru/event/test", html)}
+    assert (by_time["19:00"].venue_address, by_time["19:00"].venue_city) == ("ул. Ленина, 7", "Иркутск")
+    if same_slot:
+        assert list(by_time) == ["19:00"]
+    else:
+        assert (by_time["21:00"].venue_address, by_time["21:00"].venue_city) == (None, None)
+
+
+@pytest.mark.parametrize("sparse_first", [False, True])
+def test_yandex_keeps_known_slot_address_separate_from_a_conflicting_unlinked_place(sparse_first):
+    base = {"@type": "MusicEvent", "name": "Артист"}
+    sparse = {**base, "location": {"name": "Клуб"}, "regularity": {"singleShowtime": "2026-12-01T19:00:00"}}
+    irkutsk = {**base, "startDate": "2026-12-01T19:00:00+08:00", "eventStatus": "EventScheduled",
+               "location": {"name": "Клуб", "address": {"streetAddress": "Ленина, 7", "addressLocality": "Иркутск"}}}
+    angarsk = {**base, "eventStatus": "EventCancelled",
+               "location": {"name": "Клуб", "address": {"streetAddress": "Мира, 1", "addressLocality": "Ангарск"}}}
+    items = [sparse, irkutsk, angarsk] if sparse_first else [irkutsk, angarsk, sparse]
+    html = ('<meta property="og:title" content="Концерт 1 декабря 2026">'
+            f'<script type="application/ld+json">{json.dumps(items)}</script>')
+    options = parse_event_page("https://afisha.yandex.ru/event/test", html)
+    assert {(event.time, event.venue_city, event.event_status) for event in options} == {
+        ("19:00", "Иркутск", "eventscheduled"), (None, "Ангарск", "eventcancelled"),
+    }
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_yandex_unlinked_places_cannot_assign_location_or_choose_status_for_sparse_slot(reverse):
+    base = {"@type": "MusicEvent", "name": "Артист"}
+    items = [{**base, "location": {"name": "Клуб"}, "regularity": {"singleShowtime": "2026-12-01T19:00:00"}}]
+    items.extend({**base, "eventStatus": status, "location": {"name": "Клуб", "address": {
+        "streetAddress": street, "addressLocality": city,
+    }}} for status, street, city in [
+        ("EventScheduled", "Ленина, 7", "Иркутск"), ("EventCancelled", "Мира, 1", "Ангарск"),
+    ])
+    if reverse:
+        items.reverse()
+    html = ('<meta property="og:title" content="Концерт 1 декабря 2026">'
+            f'<script type="application/ld+json">{json.dumps(items)}</script>')
+    options = parse_event_page("https://afisha.yandex.ru/event/test", html)
+    assert {(event.time, event.venue_city, event.event_status) for event in options} == {
+        ("19:00", None, "conflicting"), (None, "Иркутск", "eventscheduled"), (None, "Ангарск", "eventcancelled"),
+    }
+
+
+def test_yandex_unmatched_scoped_slots_do_not_share_status_or_address():
+    base = {"@type": "MusicEvent", "name": "Артист"}
+    items = [
+        {**base, "location": {"name": "Клуб", "address": "Ленина, 7"}, "eventStatus": "EventCancelled",
+         "regularity": {"singleShowtime": "2026-12-02T19:00:00"}},
+        {**base, "location": {"name": "Клуб"}, "eventStatus": "EventScheduled",
+         "regularity": {"singleShowtime": "2026-12-03T21:00:00"}},
+    ]
+    html = ('<meta property="og:title" content="Концерт 1 декабря 2026">'
+            f'<script type="application/ld+json">{json.dumps(items)}</script>')
+    options = parse_event_page("https://afisha.yandex.ru/event/test", html)
+    assert {(event.time, event.venue_address, event.event_status) for event in options} == {
+        (None, "Ленина, 7", "eventcancelled"), (None, None, "eventscheduled"),
+    }
+    assert all(event.date is None and event.date_year is None for event in options)
+
+
+def test_yandex_other_scoped_date_cannot_be_offered_as_the_public_session():
+    base = {"@type": "MusicEvent", "name": "Артист"}
+    items = [
+        {**base, "location": {"name": "Зал А", "address": "Ленина, 1"},
+         "regularity": {"singleShowtime": "2026-12-01T19:00:00"}},
+        {**base, "location": {"name": "Зал Б", "address": "Ленина, 2"}, "eventStatus": "EventCancelled",
+         "regularity": {"singleShowtime": "2026-12-02T21:00:00"}},
+    ]
+    html = ('<meta property="og:title" content="Концерт 1 декабря 2026">'
+            f'<script type="application/ld+json">{json.dumps(items)}</script>')
+    event, = parse_event_page("https://afisha.yandex.ru/event/test", html)
+    assert (event.date, event.date_year, event.time, event.venue_name, event.event_status) == (
+        "1 декабря", 2026, "19:00", "Зал А", None,
+    )
+
+
+@pytest.mark.parametrize("metadata_id,expected", [
+    ("#cancelled", {("19:00", "eventscheduled"), (None, "eventcancelled")}),
+    ("#active", {("19:00", "conflicting")}), (None, {("19:00", "conflicting")}),
+])
+def test_yandex_unscoped_status_keeps_explicit_identity_without_using_technical_date(metadata_id, expected):
+    base = {"@type": "MusicEvent", "name": "Артист", "location": {"name": "Клуб", "address": "Ленина, 7"}}
+    items = [
+        {**base, "@id": "#active", "eventStatus": "EventScheduled",
+         "regularity": {"singleShowtime": "2026-12-01T19:00:00"}},
+        {**base, "@id": metadata_id, "eventStatus": "EventCancelled", "startDate": "2026-12-03T19:00:00+08:00"},
+        {**base, "@id": "#earlier", "eventStatus": "EventCancelled",
+         "regularity": {"singleShowtime": "2026-11-30T19:00:00"}},
+    ]
+    html = ('<meta property="og:title" content="Концерт 1 декабря 2026">'
+            f'<script type="application/ld+json">{json.dumps(items)}</script>')
+    events = parse_event_page("https://afisha.yandex.ru/event/test", html)
+    assert {(event.time, event.event_status) for event in events} == expected
+
+
+@pytest.mark.parametrize("technical_clock,metadata_id,metadata_address,expected", [
+    ("11:00:00Z", "#active", None, {("19:00", "conflicting")}),
+    ("10:00:00Z", "#active", "Ленина, 7", {("19:00", "eventscheduled"), (None, "eventcancelled")}),
+    ("11:00:00Z", "#cancelled", "Ленина, 7", {("19:00", "eventscheduled"), (None, "eventcancelled")}),
+])
+def test_yandex_technical_instant_can_only_reconcile_status_for_the_same_scoped_id(
+    technical_clock, metadata_id, metadata_address, expected,
+):
+    base = {"@type": "MusicEvent", "name": "Артист"}
+    items = [
+        {**base, "@id": "#active", "eventStatus": "EventScheduled", "description": "Описание сеанса",
+         "location": {"name": "Клуб", "address": "Ленина, 7"}, "regularity": {"singleShowtime": "2026-12-01T19:00:00+08:00"}},
+        {**base, "@id": metadata_id, "eventStatus": "EventCancelled", "description": "Описание технической записи",
+         "startDate": f"2026-12-01T{technical_clock}",
+         "location": {"name": "Клуб", "address": metadata_address} if metadata_address else None},
+    ]
+    html = ('<meta property="og:title" content="Концерт 1 декабря 2026">'
+            f'<script type="application/ld+json">{json.dumps(items)}</script>')
+    events = parse_event_page("https://afisha.yandex.ru/event/test", html)
+    assert {(event.time, event.event_status) for event in events} == expected
+    active = next(event for event in events if event.time == "19:00")
+    assert (active.date, active.venue_address, active.description) == ("1 декабря", "Ленина, 7", "Описание сеанса")
+
+
+@pytest.mark.parametrize("cancelled_identity,cancelled_hour,expected_statuses", [
+    ("#concert", 19, {"conflicting"}),
+    ("#another", 19, {"eventcancelled", "eventscheduled"}),
+    ("#concert", 21, {"eventcancelled", "eventscheduled"}),
+])
+def test_yandex_reconciles_sparse_versions_only_with_the_same_scoped_identity_and_slot(
+    cancelled_identity, cancelled_hour, expected_statuses,
+):
+    base = {"@type": "MusicEvent", "name": "Артист"}
+    items = [
+        {**base, "@id": cancelled_identity, "eventStatus": "EventCancelled",
+         "regularity": {"singleShowtime": f"2026-12-01T{cancelled_hour}:00:00"}},
+        {**base, "@id": "#concert", "eventStatus": "EventScheduled",
+         "location": {"name": "Клуб", "address": "ул. Ленина, 7"},
+         "regularity": {"singleShowtime": "2026-12-01T19:00:00"}},
+    ]
+    html = ('<meta property="og:title" content="Концерт 1 декабря 2026">'
+            f'<script type="application/ld+json">{json.dumps(items)}</script>')
+    events = parse_event_page("https://afisha.yandex.ru/event/test", html)
+    assert len(events) == len(expected_statuses)
+    assert {event.event_status for event in events} == expected_statuses
+    if len(events) == 1:
+        assert (events[0].venue_name, events[0].venue_address, events[0].time) == ("Клуб", "ул. Ленина, 7", "19:00")
+
+
+@pytest.mark.parametrize("cancelled,active,address,expected", [
+    ("2026-12-01T11:00:00Z", "2026-12-01T19:00:00+08:00", None, {("19:00", "conflicting")}),
+    ("2026-12-01T11:00:00Z", "2026-12-01T19:00:00+08:00", "Ленина, 7", {("19:00", "conflicting")}),
+    ("2026-11-30T16:30:00Z", "2026-12-01T00:30:00+08:00", None, {("00:30", "conflicting")}),
+    ("2026-12-01T19:00:00+03:00", "2026-12-01T19:00:00+08:00", "Ленина, 7",
+     {("19:00", "eventcancelled"), ("19:00", "eventscheduled")}),
+])
+def test_yandex_scoped_status_uses_aware_instant_before_public_date_filtering(cancelled, active, address, expected):
+    base = {"@type": "MusicEvent", "name": "Артист", "@id": "#concert"}
+    items = [
+        {**base, "eventStatus": "EventCancelled", "regularity": {"singleShowtime": cancelled},
+         "location": {"name": "Клуб", "address": address} if address else None},
+        {**base, "eventStatus": "EventScheduled", "regularity": {"singleShowtime": active},
+         "location": {"name": "Клуб", "address": "Ленина, 7"}},
+    ]
+    html = ('<meta property="og:title" content="Концерт 1 декабря 2026">'
+            f'<script type="application/ld+json">{json.dumps(items)}</script>')
+    events = parse_event_page("https://afisha.yandex.ru/event/test", html)
+    assert {(event.time, event.event_status) for event in events} == expected
+
+
+@pytest.mark.parametrize("slot,zone,expected", [
+    ("2026-12-01T11:00:00Z", None, None), ("2026-12-01T19:00:00+08:00", None, "19:00"),
+    ("2026-12-01T19:00:00", None, "19:00"), ("2026-12-01T11:00:00.000Z", "Asia/Irkutsk", "19:00"),
+])
+def test_yandex_scoped_clock_requires_local_evidence(slot, zone, expected):
+    item = {"@type": "MusicEvent", "name": "Артист", "regularity": {"singleShowtime": slot}, "timeZone": zone}
+    html = ('<meta property="og:title" content="Концерт 1 декабря 2026">'
+            f'<script type="application/ld+json">{json.dumps(item)}</script>')
+    event, = parse_event_page("https://afisha.yandex.ru/event/test", html)
+    assert (event.date, event.time, event.time_needs_confirmation) == ("1 декабря", expected, expected is None)
+
+
+@pytest.mark.parametrize("cancelled_time,active_location,expected_statuses", [
+    ("19:00:00+08:00", None, {"conflicting"}),
+    ("19:00:00", {"name": "Клуб"}, {"conflicting"}),
+    ("18:00:00+08:00", {"name": "Клуб"}, {"eventcancelled", "eventscheduled"}),
+])
+def test_qtickets_stable_identity_requires_same_slot_even_for_sparse_records(cancelled_time, active_location, expected_statuses):
+    base = {"@type": "MusicEvent", "@id": "#concert", "name": "Артист"}
+    items = [
+        {**base, "eventStatus": "EventCancelled", "startDate": f"2026-12-01T{cancelled_time}"},
+        {**base, "eventStatus": "EventScheduled", "startDate": "2026-12-01T19:00:00+08:00", "location": active_location},
+    ]
+    events = parse_event_page("https://qtickets.ru/event/test", f'<script type="application/ld+json">{json.dumps(items)}</script>')
+    assert len(events) == len(expected_statuses)
+    assert {event.event_status for event in events} == expected_statuses
+
+
+@pytest.mark.parametrize("cancelled_time,cancelled_city,expected", [
+    ("11:00:00Z", "Иркутск", {("19:00", "conflicting")}),
+    ("14:00:00+03:00", "Иркутск", {(None, "conflicting")}),
+    ("19:00:00+03:00", "Иркутск", {("19:00", "eventcancelled"), ("19:00", "eventscheduled")}),
+    ("11:00:00Z", "Ангарск", {(None, "eventcancelled"), ("19:00", "eventscheduled")}),
+])
+def test_qtickets_complete_versions_require_the_same_instant_and_compatible_location(cancelled_time, cancelled_city, expected):
+    base = {"@type": "MusicEvent", "@id": "#concert", "name": "Артист"}
+
+    def record(time, city, status):
+        return {**base, "eventStatus": status, "startDate": f"2026-12-01T{time}", "location": {
+            "name": "Клуб", "address": {"streetAddress": "ул. Ленина, 7", "addressLocality": city},
+        }}
+
+    items = [record(cancelled_time, cancelled_city, "EventCancelled"), record("19:00:00+08:00", "Иркутск", "EventScheduled")]
+    events = parse_event_page("https://qtickets.ru/event/test", f'<script type="application/ld+json">{json.dumps(items)}</script>')
+    assert {(event.time, event.event_status) for event in events} == expected
+
+
+@pytest.mark.parametrize("provider", ["qtickets", "yandex"])
+@pytest.mark.parametrize("cancelled_id,active_id,cancelled_time,address,expected", [
+    (None, "#current", "11:00:00Z", "улица Ленина, 7", {("19:00", "conflicting")}),
+    (None, None, "11:00:00Z", "улица Ленина, 7", {("19:00", "conflicting")}),
+    ("#earlier", "#current", "19:00:00+08:00", "улица Ленина, 7",
+     {("19:00", "eventcancelled"), ("19:00", "eventscheduled")}),
+    (None, "#current", "11:00:00Z", "улица Ленина, 8", {(None, "eventcancelled"), ("19:00", "eventscheduled")}),
+    (None, "#current", "11:00:00Z", None, {(None, "eventcancelled"), ("19:00", "eventscheduled")}),
+    (None, "#current", "10:00:00Z", "улица Ленина, 7", {(None, "eventcancelled"), ("19:00", "eventscheduled")}),
+])
+def test_absolute_start_requires_complete_identity_when_a_provider_record_has_no_id(
+    provider, cancelled_id, active_id, cancelled_time, address, expected,
+):
+    def item(identifier, clock, address, status):
+        instant = f"2026-12-01T{clock}"
+        schedule = {"startDate": instant} if provider == "qtickets" else {"regularity": {"singleShowtime": instant}}
+        return {"@type": "MusicEvent", "@id": identifier, "name": "Артист", **schedule,
+                "eventStatus": status, "location": {"name": "Клуб", "address": address}}
+
+    items = [item(cancelled_id, cancelled_time, address, "EventCancelled"),
+             item(active_id, "19:00:00+08:00", "ул. Ленина, 7", "EventScheduled")]
+    html = ('<meta property="og:title" content="Концерт 1 декабря 2026">'
+            f'<script type="application/ld+json">{json.dumps(items)}</script>')
+    url = "https://qtickets.ru/event/test" if provider == "qtickets" else "https://afisha.yandex.ru/event/test"
+    events = parse_event_page(url, html)
+    assert {(event.time, event.event_status) for event in events} == expected
+
+
+@pytest.mark.parametrize("provider", ["qtickets", "yandex"])
+@pytest.mark.parametrize("unknown_status,expected", [
+    ("EventScheduled", {"eventcancelled", "eventscheduled"}), ("EventCancelled", None),
+])
+def test_status_without_an_id_cannot_bridge_explicit_provider_sessions(provider, unknown_status, expected):
+    def item(identifier, clock, status):
+        instant = f"2026-12-01T{clock}"
+        schedule = {"startDate": instant} if provider == "qtickets" else {"regularity": {"singleShowtime": instant}}
+        return {"@type": "MusicEvent", "@id": identifier, "name": "Артист", **schedule,
+                "eventStatus": status, "location": {"name": "Клуб", "address": "Ленина, 7"}}
+
+    items = [item(None, "11:00:00Z", unknown_status), item("#cancelled", "19:00:00+08:00", "EventCancelled"),
+             item("#active", "19:00:00+08:00", "EventScheduled")]
+    html = ('<meta property="og:title" content="Концерт 1 декабря 2026">'
+            f'<script type="application/ld+json">{json.dumps(items)}</script>')
+    url = "https://qtickets.ru/event/test" if provider == "qtickets" else "https://afisha.yandex.ru/event/test"
+    events = parse_event_page(url, html)
+    if expected is None:
+        assert any(event.event_status == "conflicting" for event in events)
+    else:
+        assert len(events) == 2 and {event.event_status for event in events} == expected
+
+
 def test_yandex_title_time_wins_when_published_alongside_technical_start():
     html = """
     <meta property="og:title" content="Концерт 1 декабря 2026 в 21:00">

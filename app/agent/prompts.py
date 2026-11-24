@@ -14,6 +14,7 @@ DESCRIPTION_STYLE = (
 
 MODEL_LINK_RE = re.compile(r"(?:https?://|(?<![\w.])(?://)?(?:www\.)?ticketscloud\.com/)\S+", re.IGNORECASE)
 DISPLAY_TIME_RE = re.compile(r"(?<!\d)([01]?\d|2[0-3])\s*[:.]\s*([0-5]\d)(?!\d)")
+ISO_DATE_RE = re.compile(r"(?<!\d)(?P<year>\d{4})-(?P<month>0[1-9]|1[0-2])-(?P<day>0[1-9]|[12]\d|3[01])(?!\d)")
 
 
 RUSSIAN_MONTH_NUMBERS = {
@@ -66,13 +67,24 @@ def _word_clock_matches(text: str, hour: int, minute: int) -> bool:
     period = "вечера" if hour >= 18 else "дня" if hour >= 12 else "утра" if hour >= 5 else "ночи"
     period = {4: r"(?:ночи|утра)", 17: r"(?:дня|вечера)", 23: r"(?:вечера|ночи)"}.get(hour, period)
     hour_unit = r"час(?:а|ов)?"
+    short_hour_unit = rf"(?:{hour_unit}|ч\.?)"
     period_word = r"(?:утра|дня|вечера|ночи)"
     optional_period = rf"(?:\s+{period}\b|(?!\s+{period_word}\b))"
+    numeric_minute = rf"0?{minute}" if minute < 10 else str(minute)
+    abbreviated_clock = rf"\s+{short_hour_unit}\s+{numeric_minute}\s+мин(?:ут(?:а|у|ы)?)?\.?(?![.\w])"
+    if re.search(rf"\bв\s+(?:{hours}{abbreviated_clock}{optional_period}|"
+                 rf"{short_hours}{abbreviated_clock}\s+{period}\b)", text):
+        return True
     if minute == 0:
         forms = rf"(?:{short_hours}(?:\s+{hour_unit})?|{DATIVE_CLOCK[clock]}(?:\s+часам)?|{GENITIVE_CLOCK[clock]}(?:\s+часов?)?)"
         if clock == 1:
             forms = rf"(?:{forms}|час(?:а|у)?)"
         if re.search(rf"\b{forms}\s+{period}\b", text):
+            return True
+        exact_hour = rf"{hours}(?:\s+{short_hour_unit})?"
+        if hour == 1:
+            exact_hour = rf"(?:{exact_hour}|час)"
+        if re.search(rf"\bв\s+{exact_hour}\s+ровно\b{optional_period}", text):
             return True
         hour_marker = r"час" if hour == 1 else rf"{hours}\s+{hour_unit}"
         clock_context = r"(?=\s*(?:[,.;!?…]|$|(?:начн|старт|откро|собер|выступ)\w*\b))"
@@ -121,21 +133,31 @@ def description_repeats_schedule(description: str, date: str | None, time: str |
         raw_date,
     )
     day = month = None
+    year = None
     if word_date:
         day = int(word_date.group("day"))
         month = RUSSIAN_MONTH_NUMBERS[word_date.group("month")]
+        year = word_date["year"]
         variants.update({f"{day} {word_date.group('month')}", f"{day:02d}.{month:02d}", f"{day}.{month}"})
         if word_date.group("year"):
             variants.add(f"{day:02d}.{month:02d}.{word_date.group('year')}")
-    numeric_date = re.search(
+    iso_date = ISO_DATE_RE.fullmatch(raw_date)
+    numeric_date = iso_date or re.search(
         r"(?<!\d)(?P<day>0?[1-9]|[12]\d|3[01])[./-](?P<month>0?[1-9]|1[0-2])(?:[./-](?P<year>\d{2,4}))?(?!\d)",
         raw_date,
     )
     if numeric_date:
         day, month = int(numeric_date.group("day")), int(numeric_date.group("month"))
+        year = numeric_date["year"]
         month_name = next(name for name, number in RUSSIAN_MONTH_NUMBERS.items() if number == month)
         variants.update({f"{day} {month_name}", f"{day:02d}.{month:02d}", f"{day}.{month}"})
     if day is not None and month is not None:
+        if year and len(year) == 2:
+            year = "20" + year
+        if any(int(match["day"]) == day and int(match["month"]) == month and (not year or match["year"] == year)
+               for match in ISO_DATE_RE.finditer(text)):
+            return True
+        text = ISO_DATE_RE.sub(" ", text)
         if re.search(rf"(?<!\d)0?{day}\s*[./-]\s*0?{month}(?!\d)", text):
             return True
         month_name = next(name for name, number in RUSSIAN_MONTH_NUMBERS.items() if number == month)
