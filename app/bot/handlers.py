@@ -991,7 +991,8 @@ async def _enrich_or_advance(
         events = error.alternatives
         unavailable = True
     except SourcePageError as error:
-        if expected or source_state.get("needs_city_check") or source_state.get("needs_schedule_check"):
+        if (expected or source_state.get("needs_city_check") or source_state.get("needs_schedule_check")
+                or source_state.get("artist_check_url") == pending.event_url):
             await _ask_for_source_url(
                 message, state, pending, services.database,
                 "Не удалось проверить событие по ссылке. Пришли рабочую ссылку на нужный сеанс.",
@@ -1018,6 +1019,10 @@ async def _enrich_or_advance(
                 )
                 return
     blocked = [event for event in events if event.event_status in BLOCKED_SESSION_STATUSES]
+    if blocked:
+        await state.update_data(blocked_source_sessions={
+            "url": pending.event_url, "events": [event.model_dump(mode="json") for event in blocked],
+        })
     if blocked and len(blocked) == len(events):
         await _apply_source_or_ask(message, state, pending, blocked[0], services)
         return
@@ -1090,9 +1095,47 @@ def _artist_pair(pending: PendingEvent, source: SourceEvent) -> list[str | None]
     return [pending.event_url, normalize_venue_key(pending.artist or ""), source_artist]
 
 
+def _matches_effective_session(pending: PendingEvent, source: SourceEvent, *, require_time: bool = True) -> bool:
+    if not pending.date or not source.date or (require_time and not source.time):
+        return False
+    if source.time and pending.time != source.time:
+        return False
+    if not same_event_date(pending.date, source.date, other_year=source.date_year):
+        return False
+    cities = {city_key(city) for city in (source.venue_city, source.venue_city_candidate, *source.venue_city_conflicts) if city}
+    if cities and cities != {city_key(pending.city)}:
+        return False
+    _, editor_artist, source_artist = _artist_pair(pending, source)
+    if editor_artist and source_artist and editor_artist != source_artist:
+        return False
+    venue = normalize_venue_key(pending.venue_name or pending.unknown_venue_name or "")
+    source_venue = normalize_venue_key(source.venue_name or "")
+    if venue and source_venue and venue != source_venue:
+        return False
+    if pending.venue_address and source.venue_address:
+        return same_venue_address(pending.venue_address, source.venue_address, pending.city)
+    return bool(venue and venue == source_venue)
+
+
+def _matches_blocked_source_session(pending: PendingEvent, data: dict[str, Any], state_updates: dict[str, Any] | None) -> bool:
+    evidence = data.get("blocked_source_sessions")
+    if not evidence or evidence["url"] != pending.event_url:
+        return False
+    accepted = (state_updates or {}).get("accepted_source", data.get("accepted_source"))
+    if accepted:
+        selected = SourceEvent.model_validate(accepted)
+        if (selected.source_url == pending.event_url and selected.event_status in {"eventscheduled", "eventrescheduled"}
+                and _matches_effective_session(pending, selected)):
+            return False
+    return any(_matches_effective_session(pending, SourceEvent.model_validate(event), require_time=False)
+               for event in evidence["events"])
+
+
 async def _ask_for_city_address(
     message: Message, state: FSMContext, pending: PendingEvent, source: SourceEvent, database: Database,
 ) -> None:
+    if source.venue_city_candidate and city_key(source.venue_city_candidate) != city_key(pending.city):
+        await state.update_data(needs_city_check=True, city_address_check_url=pending.event_url)
     await _answer_for_pending(
         message, database, state, pending,
         f"Уточни город площадки. На странице указан адрес «{(source.venue_address or '')[:180]}». "
@@ -1154,9 +1197,10 @@ async def _apply_source_or_ask(
     candidate_matches = city_key(source.venue_city_candidate) == city
     data = await state.get_data()
     needs_city_check = data.get("needs_city_check")
+    repeated_city_candidate = source.venue_city_candidate and data.get("city_address_check_url") == pending.event_url
     if (
         source.venue_city_conflicts or (source_city and source_city != city)
-        or (needs_city_check and not source_city and not candidate_matches)
+        or (needs_city_check and not source_city and not candidate_matches and not repeated_city_candidate)
     ):
         if source.venue_city_conflicts:
             cities = ", ".join(source.venue_city_conflicts)[:180]
@@ -1167,7 +1211,7 @@ async def _apply_source_or_ask(
             reason = f"В адресе указан возможный город «{source.venue_city_candidate[:100]}» вместо «{pending.city}»."
         else:
             reason = f"По этой ссылке не удалось подтвердить город «{pending.city}»."
-        await state.update_data(needs_city_check=True)
+        await state.update_data(needs_city_check=True, city_address_check_url=None)
         await _answer_for_pending(
             message, services.database, state, pending,
             reason + " Нажми «Уточнить ссылку», чтобы прислать событие в своём городе, или отмени заявку.",
@@ -1179,10 +1223,17 @@ async def _apply_source_or_ask(
         await _ask_for_city_address(message, state, pending, source, services.database)
         return
     pair = _artist_pair(pending, source)
+    if data.get("artist_check_url") == pending.event_url and not pair[2]:
+        await _ask_for_source_url(
+            message, state, pending, services.database,
+            "Не удалось подтвердить артиста на странице. Пришли рабочую ссылку на нужный сеанс.", allow_reset=True,
+        )
+        return
     if (
         "artist" in pending.user_fields and pair[1] and pair[2] and pair[1] != pair[2]
         and data.get("confirmed_artist_pair") != pair
     ):
+        await state.update_data(artist_check_url=pending.event_url)
         await _answer_for_pending(
             message, services.database, state, pending,
             f"На афише указан артист «{pending.artist[:150]}», а по ссылке — «{source.artist[:150]}». "
@@ -1212,8 +1263,10 @@ async def _apply_source_or_ask(
         pending.date,
         pending.time,
     )
-    await _advance_or_generate(message, state, services, pending=pending,
-                               state_updates={"accepted_source": source.model_dump(mode="json")})
+    await _advance_or_generate(
+        message, state, services, pending=pending,
+        state_updates={"accepted_source": source.model_dump(mode="json"), "artist_check_url": None},
+    )
 
 
 async def _advance_or_generate(
@@ -1283,6 +1336,13 @@ async def _advance_or_generate(
             f"Не могу подтвердить время сеанса на площадке «{pending.venue_name}». Пришли точное время.",
             next_state=EventStates.waiting_time,
             state_updates=state_updates,
+        )
+        return
+    if _matches_blocked_source_session(pending, await state.get_data(), state_updates):
+        await _answer_for_pending(
+            message, services.database, state, pending,
+            "Дата, время и площадка совпадают с недоступным сеансом. Уточни дату и время действующего сеанса.",
+            next_state=EventStates.waiting_date, state_updates=state_updates,
         )
         return
     if pending.source_enriched and not pending.source_confirmed:
@@ -1572,7 +1632,20 @@ async def _answer_for_pending(
         # Telegram can reject adding inline buttons to a message sent with ReplyKeyboardRemove.
         sent = await _answer_for_event(message, pending, text, **kwargs)
     except TelegramAPIError:
-        if not offer_retry or not isinstance(keyboard, InlineKeyboardMarkup):
+        if not offer_retry:
+            raise
+        snapshot = {
+            "next_state": next_state.state if isinstance(next_state, State) else next_state,
+            "pending": pending.model_dump(mode="json"),
+            "text": text,
+            "keyboard": keyboard.model_dump(mode="json") if keyboard is not None else None,
+            "state_updates": state_updates,
+        }
+        current_data = await state.get_data()
+        current_retry = current_data.get("card_retry")
+        if current_retry and _retry_card_evidence({key: current_retry.get(key) for key in snapshot}) != _retry_card_evidence(snapshot):
+            await state.update_data(card_retry=None)
+        if not isinstance(keyboard, InlineKeyboardMarkup):
             raise
         notice = await _answer_for_event(
             message, pending,
@@ -1580,17 +1653,14 @@ async def _answer_for_pending(
             reply_markup=ForceReply(selective=False),
         )
         await database.remember_prompt(pending.telegram_user_id, notice.message_id, pending.telegram_message_id)
-        previous_data = (await state.get_data()).get("pending")
+        previous_data = current_data.get("pending")
         previous = PendingEvent.model_validate(previous_data) if previous_data else pending
         for message_id in pending.workflow_message_ids:
             _remember_message(previous, message_id)
         await state.update_data(pending=previous.model_dump(mode="json"), card_retry={
+            **snapshot,
             "message_id": notice.message_id,
-            "next_state": next_state.state if isinstance(next_state, State) else next_state,
             "pending": pending.model_dump(mode="json"),
-            "text": text,
-            "keyboard": keyboard.model_dump(mode="json"),
-            "state_updates": state_updates,
         })
         return None
     await database.remember_prompt(pending.telegram_user_id, sent.message_id, pending.telegram_message_id)
@@ -1599,6 +1669,16 @@ async def _answer_for_pending(
     if next_state is not None:
         await state.set_state(next_state)
     return sent
+
+
+def _retry_card_evidence(value: Any) -> Any:
+    # A new fetch timestamp or an additional tracked message does not change the proposed card.
+    if isinstance(value, dict):
+        return {key: _retry_card_evidence(item) for key, item in value.items()
+                if key not in {"fetched_at", "source_fetched_at", "workflow_message_ids"}}
+    if isinstance(value, list):
+        return [_retry_card_evidence(item) for item in value]
+    return value
 
 
 def _markup_unchanged(error: TelegramAPIError) -> bool:
