@@ -1,6 +1,6 @@
+from app.agent.aikeys_client import AiKeysClient
 from app.agent.client import AgentClient
 from app.agent.codex_client import CodexExecClient
-from app.agent.deepseek_client import DeepSeekClient
 from app.config import Settings
 
 
@@ -14,4 +14,4 @@ def create_agent(settings: Settings) -> AgentClient:
             reasoning_effort=settings.codex_reasoning_effort,
             verbosity=settings.codex_verbosity,
         )
-    return DeepSeekClient(settings)
+    return AiKeysClient(settings)

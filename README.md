@@ -36,20 +36,22 @@
 ## Первичная установка в Windows
 
 1. Установите Python 3.12 или новее.
-2. Для GPT‑6 Luna установите Codex CLI и войдите через ChatGPT командой `codex login`.
+2. Получите API-ключ в API Keys For You и проверьте доступ к GPT‑6 Luna.
 3. Создайте Telegram-бота в BotFather и узнайте свой Telegram numeric ID (например, через @userinfobot).
 4. Создайте в папке проекта файл `.env` и заполните:
 
    ```env
    TELEGRAM_BOT_TOKEN=...
    ALLOWED_TELEGRAM_USER_ID=123456789
-   AGENT_PROVIDER=codex
-   CODEX_MODEL=gpt-6-luna
+   AGENT_PROVIDER=api
+   AIKEYS_API_KEY=...
+   AIKEYS_MODEL=gpt-6-luna
    ```
 
-   Для DeepSeek задайте `AGENT_PROVIDER=deepseek` и `DEEPSEEK_API_KEY`.
-   При необходимости задайте `DEEPSEEK_MODEL` и `DEEPSEEK_TIMEOUT_SECONDS`.
-   Конфигурации без `AGENT_PROVIDER` используют DeepSeek.
+   Для другой модели API Keys For You измените `AIKEYS_MODEL`. Существующие
+   переменные `DEEPSEEK_API_KEY`, `DEEPSEEK_MODEL` и `DEEPSEEK_TIMEOUT_SECONDS`
+   поддерживаются как прежние имена. При наличии обоих имён используются
+   значения `AIKEYS_*`.
 
 5. Откройте PowerShell в каталоге проекта и выполните:
 

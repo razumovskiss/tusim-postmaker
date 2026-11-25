@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from pydantic import SecretStr
 
-from app.agent.deepseek_client import DeepSeekClient
+from app.agent.aikeys_client import AiKeysClient
 from app.agent.prompts import description_repeats_schedule
 from app.agent.schemas import AgentRequest
 from app.models import PendingEvent
@@ -16,15 +16,16 @@ from app.models import PendingEvent
     "   ", "слово " * 29, "слово " * 61, "Начало в 19.00. ", "Начало в 19 : 00. ",
     "Начало в семь вечера. ", "Начало двадцать первого ноября. ",
 ])
-async def test_deepseek_retries_invalid_description(monkeypatch, tmp_path, valid_description, invalid):
+@pytest.mark.parametrize("model", ["gpt-6-luna", "deepseek-v4.1-flash-1017"])
+async def test_aikeys_retries_invalid_description(monkeypatch, tmp_path, valid_description, invalid, model):
     path = tmp_path / "poster.jpg"
     path.write_bytes(b"image")
     event = PendingEvent(
         telegram_user_id=1, telegram_message_id=2, photo_file_id="file", local_image_path=str(path),
         date="21 ноября", time="19:00",
     )
-    client = DeepSeekClient(SimpleNamespace(
-        deepseek_api_key=SecretStr("test"), deepseek_model="test", deepseek_timeout_seconds=5,
+    client = AiKeysClient(SimpleNamespace(
+        aikeys_api_key=SecretStr("test"), aikeys_model=model, aikeys_timeout_seconds=5,
     ))
     if invalid.startswith("Начало"):
         invalid += valid_description
@@ -43,12 +44,21 @@ async def test_deepseek_retries_invalid_description(monkeypatch, tmp_path, valid
         })
         responses.append(response)
     session.post.side_effect = responses
-    monkeypatch.setattr("app.agent.deepseek_client.aiohttp.ClientSession", lambda **kwargs: session)
+    monkeypatch.setattr("app.agent.aikeys_client.aiohttp.ClientSession", lambda **kwargs: session)
 
     result = await client.generate_event_post(AgentRequest(event=event, image_path=path))
 
     assert result.description == valid_description
     assert session.post.call_count == 2
+    payload = session.post.call_args.kwargs["json"]
+    assert payload["model"] == model
+    assert payload["messages"][1]["content"][1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    if model == "gpt-6-luna":
+        assert payload["max_completion_tokens"] == 1024
+        assert "thinking" not in payload and "max_tokens" not in payload
+    else:
+        assert payload["max_tokens"] == 1024
+        assert payload["thinking"] == {"type": "disabled"}
 
 
 @pytest.mark.parametrize(("text", "date", "time", "expected"), [

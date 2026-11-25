@@ -3,10 +3,11 @@ import json
 from pathlib import Path
 
 import pytest
+from pydantic import SecretStr
 
 from app.agent.codex_client import CodexExecClient, _failure_reason, _find_codex_executable
 from app.agent.client import AgentResponseError, AgentUnavailableError, agent_error_message
-from app.agent.deepseek_client import DeepSeekClient
+from app.agent.aikeys_client import AiKeysClient
 from app.agent.provider import create_agent
 from app.agent.schemas import AgentRequest, AgentResult
 from app.agent.prompts import build_prompt, description_repeats_schedule
@@ -14,13 +15,28 @@ from app.config import Settings
 from app.models import PendingEvent
 
 
-@pytest.mark.parametrize(("provider", "client_type"), [(None, DeepSeekClient), ("codex", CodexExecClient)])
+@pytest.mark.parametrize(("provider", "client_type"), [(None, AiKeysClient), ("codex", CodexExecClient)])
 def test_provider_selected_from_env(monkeypatch, tmp_path, provider, client_type):
     monkeypatch.delenv("AGENT_PROVIDER", raising=False)
     env_file = tmp_path / ".env"
     env_file.write_text("AGENT_PROVIDER=codex\nCODEX_MODEL=gpt-6-luna\n" if provider else "", encoding="utf-8")
     settings = Settings(_env_file=env_file, TELEGRAM_BOT_TOKEN="test", ALLOWED_TELEGRAM_USER_ID=1)
     assert isinstance(create_agent(settings), client_type)
+
+
+def test_aikeys_model_can_use_an_existing_key(monkeypatch, tmp_path):
+    for name in ("AGENT_PROVIDER", "AIKEYS_API_KEY", "AIKEYS_MODEL", "DEEPSEEK_API_KEY", "DEEPSEEK_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "AGENT_PROVIDER=api\nDEEPSEEK_API_KEY=test\nDEEPSEEK_MODEL=legacy\nAIKEYS_MODEL=gpt-6-luna\n",
+        encoding="utf-8",
+    )
+    settings = Settings(_env_file=env_file, TELEGRAM_BOT_TOKEN="test", ALLOWED_TELEGRAM_USER_ID=1)
+    client = create_agent(settings)
+    assert isinstance(client, AiKeysClient)
+    assert client.model == "gpt-6-luna"
+    assert client.api_key == SecretStr("test")
 
 
 def test_finds_versioned_codex_desktop_executable_without_path(monkeypatch, tmp_path: Path):

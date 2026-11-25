@@ -34,7 +34,9 @@ def _test_image() -> bytes:
 
 async def check() -> None:
     settings = Settings(TELEGRAM_BOT_TOKEN="diagnostic-only", ALLOWED_TELEGRAM_USER_ID=1)
-    model = (settings.codex_model or "CLI default") if settings.agent_provider == "codex" else settings.deepseek_model
+    model = settings.aikeys_model
+    if settings.agent_provider == "codex":
+        model = settings.codex_model or "CLI default"
     print(f"Provider: {settings.agent_provider}; model: {model}", flush=True)
     schema = AgentResult.model_json_schema()
     assert schema["additionalProperties"] is False
