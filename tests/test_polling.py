@@ -78,7 +78,7 @@ async def test_startup_installs_polling_retry_and_closes_resources(monkeypatch, 
     monkeypatch.setattr(main, "VenueService", lambda *args: SimpleNamespace(initialize=AsyncMock()))
     monkeypatch.setattr(main, "Dispatcher", lambda **kwargs: dispatcher)
     monkeypatch.setattr(main, "build_router", Mock())
-    monkeypatch.setattr(main, "DeepSeekClient", Mock())
+    monkeypatch.setattr(main, "create_agent", Mock())
 
     if polling_fails:
         with pytest.raises(RuntimeError, match="polling failed"):

@@ -36,17 +36,20 @@
 ## Первичная установка в Windows
 
 1. Установите Python 3.12 или новее.
-2. Получите API-ключ для API Keys For You.
+2. Для GPT‑6 Luna установите Codex CLI и войдите через ChatGPT командой `codex login`.
 3. Создайте Telegram-бота в BotFather и узнайте свой Telegram numeric ID (например, через @userinfobot).
 4. Создайте в папке проекта файл `.env` и заполните:
 
    ```env
    TELEGRAM_BOT_TOKEN=...
    ALLOWED_TELEGRAM_USER_ID=123456789
-   DEEPSEEK_API_KEY=...
-   DEEPSEEK_MODEL=deepseek-v4.1-flash-1017
-   DEEPSEEK_TIMEOUT_SECONDS=75
+   AGENT_PROVIDER=codex
+   CODEX_MODEL=gpt-6-luna
    ```
+
+   Для DeepSeek задайте `AGENT_PROVIDER=deepseek` и `DEEPSEEK_API_KEY`.
+   При необходимости задайте `DEEPSEEK_MODEL` и `DEEPSEEK_TIMEOUT_SECONDS`.
+   Конфигурации без `AGENT_PROVIDER` используют DeepSeek.
 
 5. Откройте PowerShell в каталоге проекта и выполните:
 
@@ -111,7 +114,7 @@
 заявки обрабатываются по одной в очереди и возвращаются автору в личный чат.
 Очередь и незавершённые диалоги хранятся в памяти процесса до перезапуска.
 
-## Проверка DeepSeek без отправки поста
+## Проверка модели без отправки поста
 
 В PowerShell из папки проекта:
 
@@ -119,7 +122,7 @@
 .\.venv\Scripts\python.exe -m app.diagnostics --live
 ```
 
-Это реальный запрос к https://api.aikeysforyou.com: он расходует лимит API
-аккаунта, проверяет JSON, передачу тестового изображения и сборку caption с
-сохранённым шаблоном. Диагностика не отправляет сообщения в Telegram и не
-создаёт тестовые черновики в базе. Успешный результат — `LIVE_SMOKE_OK`.
+Команда расходует лимит настроенного провайдера. Она проверяет JSON, передачу
+тестового изображения и сборку подписи с сохранённым шаблоном. Диагностика не
+отправляет сообщения в Telegram и не создаёт тестовые черновики в базе.
+Успешный результат — `LIVE_SMOKE_OK`.

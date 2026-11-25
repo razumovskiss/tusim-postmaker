@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from functools import cached_property
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -20,6 +21,7 @@ class Settings(BaseSettings):
 
     telegram_bot_token: SecretStr = Field(alias="TELEGRAM_BOT_TOKEN")
     allowed_telegram_user_id: int = Field(alias="ALLOWED_TELEGRAM_USER_ID")
+    agent_provider: Literal["deepseek", "codex"] = Field(default="deepseek", alias="AGENT_PROVIDER")
     deepseek_api_key: SecretStr | None = Field(default=None, alias="DEEPSEEK_API_KEY")
     deepseek_model: str = Field(default="deepseek-v4.1-flash-1017", alias="DEEPSEEK_MODEL")
     deepseek_timeout_seconds: int = Field(default=75, ge=15, le=300, alias="DEEPSEEK_TIMEOUT_SECONDS")

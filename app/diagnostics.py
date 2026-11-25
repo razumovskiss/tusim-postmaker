@@ -1,4 +1,4 @@
-r"""Opt-in real DeepSeek smoke test. No Telegram sends or persistent test drafts.
+r"""Opt-in live model smoke test. No Telegram sends or persistent test drafts.
 
 Run: .venv\Scripts\python.exe -m app.diagnostics --live
 Uses the configured model/account and the exact production AgentClient.
@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.agent.client import AgentResponseError, AgentUnavailableError
-from app.agent.deepseek_client import DeepSeekClient
+from app.agent.provider import create_agent
 from app.agent.schemas import AgentRequest, AgentResult
 from app.config import Settings
 from app.models import EventDraft, PendingEvent, TemplateData
@@ -34,7 +34,8 @@ def _test_image() -> bytes:
 
 async def check() -> None:
     settings = Settings(TELEGRAM_BOT_TOKEN="diagnostic-only", ALLOWED_TELEGRAM_USER_ID=1)
-    print("Model:", settings.deepseek_model, flush=True)
+    model = (settings.codex_model or "CLI default") if settings.agent_provider == "codex" else settings.deepseek_model
+    print(f"Provider: {settings.agent_provider}; model: {model}", flush=True)
     schema = AgentResult.model_json_schema()
     assert schema["additionalProperties"] is False
     assert set(schema["required"]) == set(schema["properties"])
@@ -51,9 +52,9 @@ async def check() -> None:
             source_caption="Трио играет камерную акустическую программу. В составе гитара, бас и ударные.",
         )
         request = AgentRequest(event=event, image_path=image)
-        client = DeepSeekClient(settings)
+        client = create_agent(settings)
         result = await client.generate_event_post(request)
-        print("Live DeepSeek: valid JSON; image request accepted; description chars:", len(result.description), flush=True)
+        print("Live model: valid JSON; image request accepted; description chars:", len(result.description), flush=True)
         template = (TemplateData.model_validate_json(settings.template_path.read_text(encoding="utf-8"))
                     if settings.template_path.exists() else TemplateData(captured_at=datetime.now(timezone.utc)))
         now = datetime.now(timezone.utc)
@@ -76,7 +77,7 @@ async def check() -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--live", action="store_true", required=True, help="Make a real request using DeepSeek API credits")
+    parser.add_argument("--live", action="store_true", required=True, help="Make a real request using the configured account")
     parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     try:

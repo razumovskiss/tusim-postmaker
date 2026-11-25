@@ -6,9 +6,21 @@ import pytest
 
 from app.agent.codex_client import CodexExecClient, _failure_reason, _find_codex_executable
 from app.agent.client import AgentResponseError, AgentUnavailableError, agent_error_message
+from app.agent.deepseek_client import DeepSeekClient
+from app.agent.provider import create_agent
 from app.agent.schemas import AgentRequest, AgentResult
 from app.agent.prompts import build_prompt, description_repeats_schedule
+from app.config import Settings
 from app.models import PendingEvent
+
+
+@pytest.mark.parametrize(("provider", "client_type"), [(None, DeepSeekClient), ("codex", CodexExecClient)])
+def test_provider_selected_from_env(monkeypatch, tmp_path, provider, client_type):
+    monkeypatch.delenv("AGENT_PROVIDER", raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text("AGENT_PROVIDER=codex\nCODEX_MODEL=gpt-6-luna\n" if provider else "", encoding="utf-8")
+    settings = Settings(_env_file=env_file, TELEGRAM_BOT_TOKEN="test", ALLOWED_TELEGRAM_USER_ID=1)
+    assert isinstance(create_agent(settings), client_type)
 
 
 def test_finds_versioned_codex_desktop_executable_without_path(monkeypatch, tmp_path: Path):
@@ -53,18 +65,22 @@ async def test_codex_client_pipes_unicode_prompt_to_stdin(monkeypatch, tmp_path:
         venue_address="ул. 14-я Линия, 84",
         event_url="https://example.com/event",
     )
-    client = CodexExecClient(project_dir=tmp_path, runtime_dir=tmp_path, model=None, timeout_seconds=10)
+    client = CodexExecClient(project_dir=tmp_path, runtime_dir=tmp_path, model="gpt-6-luna", timeout_seconds=10)
 
-    result = await client.generate_event_post(AgentRequest(event=event, image_path=tmp_path / "poster.jpg"))
+    result = await client.generate_event_post(AgentRequest(
+        event=event, image_path=tmp_path / "poster.jpg", allow_external_research=True,
+    ))
 
     assert result.description == valid_description
     assert captured["command"][-1] == "-"
     assert captured["command"][-2] == "--"
+    assert captured["command"][captured["command"].index("--model") + 1] == "gpt-6-luna"
     schema = captured["schema"]
     assert schema["additionalProperties"] is False
     assert set(schema["required"]) == set(schema["properties"])
     assert captured["kwargs"]["stdin"] == asyncio.subprocess.PIPE
     assert "Ты — редактор Telegram-канала ТУСИМ" in captured["stdin"].decode("utf-8")
+    assert "не открывай URL, не ищи в интернете" in captured["stdin"].decode("utf-8")
     assert 'model_reasoning_effort="low"' in captured["command"]
     assert 'model_verbosity="low"' in captured["command"]
 

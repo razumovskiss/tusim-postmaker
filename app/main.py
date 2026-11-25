@@ -10,7 +10,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.utils.token import TokenValidationError
 from pydantic import ValidationError
 
-from app.agent.deepseek_client import DeepSeekClient
+from app.agent.provider import create_agent
 from app.bot.handlers import build_router
 from app.bot.polling import PollingRetryAfterMiddleware
 from app.config import Settings
@@ -40,7 +40,7 @@ async def run() -> None:
     try:
         settings = Settings()
     except ValidationError:
-        print("Fill TELEGRAM_BOT_TOKEN and ALLOWED_TELEGRAM_USER_ID in .env.")
+        print("Check TELEGRAM_BOT_TOKEN, ALLOWED_TELEGRAM_USER_ID and model settings in .env.")
         raise SystemExit(2)
     configure_logging(settings)
     logger = logging.getLogger(__name__)
@@ -68,7 +68,7 @@ async def run() -> None:
             builder=PostBuilder(settings.caption_limit),
             images=ImageService(settings.images_dir),
             queue=GenerationQueue(),
-            agent=DeepSeekClient(settings),
+            agent=create_agent(settings),
         )
         dispatcher = Dispatcher(storage=MemoryStorage())
         dispatcher.include_router(build_router(services))
