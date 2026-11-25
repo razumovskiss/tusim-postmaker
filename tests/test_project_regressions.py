@@ -12,7 +12,7 @@ from app.agent.schemas import AgentResult
 from app.bot.keyboards import source_choice
 from app.models import DraftStatus, PendingEvent
 from app.services.entities import utf16_length
-from app.services.event_address import is_complete_address, parse_address
+from app.services.event_address import is_complete_address, parse_address, same_venue_address
 from app.services.event_parser import caption_links, choose_event_url, parse_editor_schedule
 from app.services.post_builder import _description_with_exclamation
 from app.services.source_events import SourceEvent, is_event_source_url, parse_event_page
@@ -43,6 +43,28 @@ def test_qtickets_distinguishes_showtime_from_a_different_parenthesized_door_clo
     )
     assert event.time == "19:00" and event.venue_name == "Клуб"
     assert not event.time_needs_confirmation
+
+
+@pytest.mark.parametrize("clocks,expected_time", [
+    ("в 25:00", None), ("20:000", None), ("в 20:00", "20:00"),
+    ("начало 20:00, вход 25:00", "20:00"), ("начало 20:00, вход 18:30", "20:00"),
+])
+def test_qtickets_title_rejects_invalid_showtime_without_merging_it_into_venue(clocks, expected_time):
+    html = f'<meta property="og:title" content="Артист 21 ноября, {clocks}, Клуб">'
+    event, = parse_event_page("https://qtickets.ru/event/test", html)
+    assert (event.artist, event.date, event.time, event.venue_name) == ("Артист", "21 ноября", expected_time, "Клуб")
+    assert event.time_needs_confirmation == (expected_time is None)
+
+
+@pytest.mark.parametrize("first,second,equivalent", [
+    ("проспект Мира, 1", "Мира проспект 1", True), ("Садовый переулок, 3", "пер. Садовый, 3", True),
+    ("пр. Мира, 1", "г. Иркутск, проспект Мира, 1", True),
+    ("проезд Мира, 1", "пр. Мира, 1", False), ("ул. Мира, 1", "пр. Мира, 1", False),
+    ("г. Ангарск, пр. Мира, 1", "г. Иркутск, проспект Мира, 1", False),
+    ("пр. Мира, 1, зал 2", "проспект Мира, 1, зал 3", False),
+])
+def test_street_type_aliases_keep_distinct_roads_cities_and_units(first, second, equivalent):
+    assert same_venue_address(first, second, "Иркутск") == equivalent
 
 
 @pytest.mark.parametrize(("address", "street"), [
@@ -106,6 +128,12 @@ def test_region_does_not_hide_city_evidence(address, cities, street):
 def test_editor_schedule_distinguishes_dates_start_and_door_clocks(text, date, time, needs_time):
     parsed = parse_editor_schedule(text)
     assert (parsed.date, parsed.time, parsed.needs_time) == (date, time, needs_time)
+
+
+@pytest.mark.parametrize("text", ["Репетиция до полудня", "Музыка до полуночи", "Встреча перенесена с полудня"])
+def test_named_clock_does_not_infer_a_showtime_from_a_duration(text):
+    parsed = parse_editor_schedule(text)
+    assert parsed.time is None and not parsed.needs_time and not parsed.spans
 
 
 @pytest.mark.parametrize("text", [
@@ -250,6 +278,18 @@ def test_equivalent_schedule_is_rejected_in_description(description, date, time)
 ])
 def test_exact_iso_dates_and_abbreviated_clocks_in_description(description, repeats):
     assert description_repeats_schedule(description, "21 ноября 2026", "19:00") == repeats
+
+
+@pytest.mark.parametrize("description,repeats", [
+    ("Концерт начнётся в 20 часов по местному времени", True),
+    ("Концерт начнётся в двадцать часов по местному времени", True),
+    ("Концерт начнётся в 20:00 по местному времени", True),
+    ("Подготовка заняла 20 часов по местному времени", False),
+    ("Концерт начнётся в 21 час по местному времени", False),
+    ("В афише вписали 20 часов работы команды", False),
+])
+def test_description_detects_spoken_clock_with_local_time_qualifier(description, repeats):
+    assert description_repeats_schedule(description, None, "20:00") == repeats
 
 
 def test_model_contract_rejects_english_prose_and_links(valid_description):

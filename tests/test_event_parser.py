@@ -100,3 +100,21 @@ async def test_address_continuation_keeps_schedule_and_venue_separate(venue_serv
     assert (parsed.artist, parsed.date, parsed.venue.key) == ("Группа", "21 ноября", "krop")
     assert parsed.venue_address == address
     assert parsed.address_needs_confirmation == (address is None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("date_line", ["Дата:21 ноября 2026", "21 ноября 2026.", "21 ноября 2026, в 20:00"])
+async def test_missing_address_continuation_does_not_swallow_a_date(venue_service, date_line):
+    parsed = await EventParser(venue_service).parse(f"Группа\nАдрес:\n{date_line}\nКроп\nhttps://qtickets.ru/event/test")
+    assert (parsed.artist, parsed.date, parsed.venue.key) == ("Группа", "21 ноября 2026", "krop")
+    assert parsed.address_needs_confirmation and parsed.venue_address is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("address", ["8 Марта, 1", "8 Марта 1"])
+async def test_calendar_named_street_on_labelled_line_keeps_actual_date_and_clock(venue_service, address):
+    parsed = await EventParser(venue_service).parse(
+        f"Группа\nАдрес:\n{address}\n21 ноября 2026, в 20:00\nКроп\nhttps://qtickets.ru/event/test",
+    )
+    assert (parsed.artist, parsed.date, parsed.time, parsed.venue_address) == ("Группа", "21 ноября 2026", "20:00", address)
+    assert not parsed.address_needs_confirmation

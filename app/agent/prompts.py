@@ -87,7 +87,7 @@ def _word_clock_matches(text: str, hour: int, minute: int) -> bool:
         if re.search(rf"\bв\s+{exact_hour}\s+ровно\b{optional_period}", text):
             return True
         hour_marker = r"час" if hour == 1 else rf"{hours}\s+{hour_unit}"
-        clock_context = r"(?=\s*(?:[,.;!?…]|$|(?:начн|старт|откро|собер|выступ)\w*\b))"
+        clock_context = r"(?=\s*(?:[,.;!?…]|$|по\s+местному\s+времени\b|(?:начн|старт|откро|собер|выступ)\w*\b))"
         return bool(re.search(
             rf"\bв\s+(?:{hour_marker}|{hours})\b{clock_context}",
             text,

@@ -25,6 +25,7 @@ ADDRESS_LINE_RE = re.compile(
     r"^[ \t]*адрес(?:[ \t]+площадки)?[ \t]*(?:[:—–-][ \t]*(?P<address>[^\r\n]*)|(?=\r?$))",
     re.IGNORECASE | re.MULTILINE,
 )
+CAPTION_FIELD_RE = re.compile(r"^(?:артист|дата|время|начало|место|площадка)(?:\s+[^:—–-]+)?\s*[:—–-]", re.IGNORECASE)
 TIME_RE = re.compile(r"(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d(?!\d)")
 MONTHS = "января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря"
 WORD_DATE = rf"\d{{1,2}}\s*(?:{MONTHS})(?:\s+\d{{4}})?(?!\w)"
@@ -43,12 +44,36 @@ DATE_RANGE_RE = re.compile(
 EDITOR_CLOCK_RE = re.compile(
     r"(?<![\d.])(?P<hour>\d{1,2})(?:\.(?P<dotted>\d{1,2})(?!\d|[./-]\d)|:(?P<minute>\d*))",
 )
+_SPOKEN_HOURS = {word: hour for hour, word in enumerate((
+    "ноль", "один", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять", "десять",
+    "одиннадцать", "двенадцать", "тринадцать", "четырнадцать", "пятнадцать", "шестнадцать", "семнадцать",
+    "восемнадцать", "девятнадцать", "двадцать", "двадцать один", "двадцать два", "двадцать три",
+))}
+_SPOKEN_HOUR = r"\d{1,2}|час|" + "|".join(sorted(_SPOKEN_HOURS, key=len, reverse=True))
+_SPOKEN_MINUTES = {**_SPOKEN_HOURS, "одна": 1, "одну": 1, "две": 2}
+for tens, word in enumerate(("двадцать", "тридцать", "сорок", "пятьдесят"), start=2):
+    _SPOKEN_MINUTES[word] = tens * 10
+    for unit, value in _SPOKEN_HOURS.items():
+        if 0 < value < 10:
+            _SPOKEN_MINUTES[f"{word} {unit}"] = tens * 10 + value
+    _SPOKEN_MINUTES.update({f"{word} одна": tens * 10 + 1, f"{word} одну": tens * 10 + 1, f"{word} две": tens * 10 + 2})
+_SPOKEN_MINUTE = r"\d+|" + "|".join(sorted(_SPOKEN_MINUTES, key=len, reverse=True))
+_DAY_PERIOD = r"утра|дня|вечера|ночи"
+_NAMED_CLOCKS = {"полдень": "12:00", "полночь": "00:00"}
+SPOKEN_CLOCK_RE = re.compile(
+    rf"(?<![\w.])(?:(?P<hour>{_SPOKEN_HOUR})(?:[ \t]+(?:час(?:а|ов)?|ч\.?)"
+    rf"(?:[ \t]+(?P<minutes>{_SPOKEN_MINUTE})[ \t]+(?:минут(?:а|у|ы)?|мин\.?))?(?:[ \t]+(?P<listed_period>{_DAY_PERIOD}))?"
+    rf"|[ \t]+(?P<bare_period>{_DAY_PERIOD}))"
+    rf"|(?P<named>{'|'.join(_NAMED_CLOCKS)})|половине[ \t]+[а-яё]+(?:[ \t]+(?:{_DAY_PERIOD}))?)"
+    rf"(?!\w)(?:[ \t]+по[ \t]+местному[ \t]+времени\b)?",
+    re.IGNORECASE,
+)
 COMPACT_DATES_RE = re.compile(
     rf"(?<![\d:./-])(?:\bс[ \t]+)?(?:(?:0?[1-9]|[12]\d|3[01])\s*(?:[-–—,]|\b(?:и|или|по)\b)\s*)+"
     rf"(?:0?[1-9]|[12]\d|3[01])(?:\s*(?:{MONTHS})(?:\s+\d{{4}})?(?!\w)|[./](?:0?[1-9]|1[0-2])(?:[./]\d{{2,4}})?(?![\d:]))",
     re.IGNORECASE,
 )
-DOOR_RANGE_END_RE = re.compile(rf"[ \t]*(?:до\b|[-–—])[ \t]*{EDITOR_CLOCK_RE.pattern}", re.IGNORECASE)
+DOOR_RANGE_CONNECTOR_RE = re.compile(r"[ \t]*(?:до\b|[-–—])[ \t]*", re.IGNORECASE)
 CLOCK_PREPOSITION_RE = re.compile(r"\bв[ \t]+$", re.IGNORECASE)
 CLOCK_ROLE_RE = re.compile(
     rf"\b(?:(?P<door>{QTICKETS_DOORS})|время(?:\s+начала)?|начало(?:\s+концерта)?|старт)"
@@ -63,6 +88,29 @@ class EditorSchedule:
     needs_time: bool
     spans: list[tuple[int, int]]
     needs_date: bool = False
+
+
+def _spoken_clock_value(clock: re.Match[str]) -> str | None:
+    if named := clock["named"]:
+        return _NAMED_CLOCKS[named.casefold()]
+    raw = clock["hour"]
+    if raw is None:
+        return None
+    raw = raw.casefold()
+    hour = int(raw) if raw.isdecimal() else _SPOKEN_HOURS.get(raw, 1)
+    raw_minutes = (clock["minutes"] or "ноль").casefold()
+    minute = int(raw_minutes) if raw_minutes.isdecimal() and len(raw_minutes) <= 2 else _SPOKEN_MINUTES.get(raw_minutes)
+    if minute is None or minute >= 60:
+        return None
+    period = (clock["listed_period"] or clock["bare_period"] or "").casefold()
+    if period == "ночи" and hour == 12:
+        hour = 0
+    elif (period == "дня" and 1 <= hour <= 5) or (period == "вечера" and 5 <= hour < 12):
+        hour += 12
+    elif not ((period == "утра" and 1 <= hour < 12) or (period == "ночи" and 1 <= hour <= 5)
+              or (period == "дня" and hour == 12) or (not period and (hour == 0 or 13 <= hour <= 23))):
+        return None
+    return f"{hour:02d}:{minute:02d}"
 
 
 def parse_editor_schedule(text: str, *, time_reply: bool = False) -> EditorSchedule:
@@ -84,7 +132,7 @@ def parse_editor_schedule(text: str, *, time_reply: bool = False) -> EditorSched
     showtime_positions = []
     invalid_clock = False
     spans = []
-    clocks = list(EDITOR_CLOCK_RE.finditer(text))
+    clocks = sorted([*EDITOR_CLOCK_RE.finditer(text), *SPOKEN_CLOCK_RE.finditer(text)], key=lambda match: match.start())
     for index, clock in enumerate(clocks):
         if clock.span() in labels or (spans and clock.start() < spans[-1][1]) or any(
             interval.start() < clock.end() and clock.start() < interval.end() for interval in date_ranges
@@ -92,20 +140,30 @@ def parse_editor_schedule(text: str, *, time_reply: bool = False) -> EditorSched
             continue
         role = CLOCK_ROLE_RE.search(text[:clock.start()])
         preposition = CLOCK_PREPOSITION_RE.search(text[:role.start() if role else clock.start()])
-        minute = clock["dotted"] or clock["minute"]
-        if not clock["dotted"] and (not minute or len(minute) > 2) and not (role or preposition):
-            continue
+        spoken = clock.re is SPOKEN_CLOCK_RE
+        groups = clock.groupdict()
+        dotted = groups.get("dotted")
+        minute = dotted or groups.get("minute") or ""
+        if not (role or preposition or time_reply) and (spoken or not minute):
+            after_date = any(date.end() <= clock.start() and re.fullmatch(r"[\s,;]*", text[date.end():clock.start()])
+                             for date in [*dates, *date_ranges])
+            if not after_date:
+                continue
         matching_date = next((date for date in dates if date.span() == clock.span()), None)
-        valid_clock = int(clock["hour"]) < 24 and len(minute) == 2 and int(minute) < 60
+        hour = None if spoken else int(clock["hour"])
+        if spoken:
+            time = _spoken_clock_value(clock)
+        else:
+            time = f"{hour:02d}:{minute}" if hour < 24 and len(minute) == 2 and int(minute) < 60 else None
         prefer_clock = time_reply
         if matching_date and time_reply and index + 1 < len(clocks):
             following = clocks[index + 1]
             separator = text[clock.end():following.start()]
             prefer_clock = not (
                 re.fullmatch(r"[\s,;]*(?:в[ \t]+)?", separator, re.IGNORECASE)
-                and (following["minute"] is not None or CLOCK_PREPOSITION_RE.search(separator))
+                and (following.groupdict().get("minute") is not None or CLOCK_PREPOSITION_RE.search(separator))
             )
-        if clock["dotted"] and (matching_date or not valid_clock) and not (role or preposition or prefer_clock):
+        if dotted and (matching_date or time is None) and not (role or preposition or prefer_clock):
             # A dotted clock that also looks like a date needs a preceding date or a time label.
             earlier_date = any(date not in consumed_dates and date.end() <= clock.start()
                                and re.fullmatch(r"[\s,;]*", text[date.end():clock.start()])
@@ -116,18 +174,19 @@ def parse_editor_schedule(text: str, *, time_reply: bool = False) -> EditorSched
         if matching_date:
             consumed_dates.add(matching_date)
         suffix = QTICKETS_DOORS_AFTER_TIME.match(text, clock.start())
-        time = f"{int(clock['hour']):02d}:{minute}"
         door = (role and role["door"]) or (suffix and (not suffix["entry"] or suffix["entry"].zfill(5) == time))
         if not door:
             showtime_positions.append(clock.start())
-            if valid_clock:
+            if time is not None:
                 times.add(time)
             else:
                 invalid_clock = True
         start = role.start() if role else clock.start()
         end = suffix.end() if suffix else clock.end()
-        if door and (range_end := DOOR_RANGE_END_RE.match(text, end)):
-            end = range_end.end()
+        if door and (connector := DOOR_RANGE_CONNECTOR_RE.match(text, end)) and index + 1 < len(clocks):
+            following = clocks[index + 1]
+            if connector.end() == following.start():
+                end = following.end()
         spans.append((preposition.start() if preposition else start, end))
 
     dates = [date for date in dates if date not in consumed_dates and not any(
@@ -227,7 +286,13 @@ class EventParser:
                 if continuation_start:
                     continuation, _, _ = caption_text[continuation_start:].partition("\n")
                     candidate = continuation.strip()
-                    if not DATE_RE.fullmatch(candidate) and looks_like_address_line(candidate):
+                    if CAPTION_FIELD_RE.match(candidate):
+                        candidate = ""
+                    elif DATE_RE.match(candidate) and not self._remove_spans(
+                        candidate, parse_editor_schedule(candidate).spans,
+                    ).strip(" \t,.;:!?…"):
+                        candidate = ""
+                    if looks_like_address_line(candidate):
                         address = candidate
                         end = continuation_start + len(continuation)
             address_spans.append((start, end))

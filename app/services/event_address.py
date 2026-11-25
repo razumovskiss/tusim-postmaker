@@ -6,10 +6,19 @@ from dataclasses import dataclass
 
 
 _CITY_PREFIX = re.compile(r"^(?:г(?:ор)?\s*\.\s*|г\s+|город\s+)", re.IGNORECASE)
+_STREET_TYPE_ALIASES = {
+    "ул": "", "улица": "",
+    "пр": "проспект", "пр-т": "проспект", "просп": "проспект", "проспект": "проспект",
+    "пр-д": "проезд", "проезд": "проезд", "пер": "переулок", "переулок": "переулок",
+    "наб": "набережная", "набережная": "набережная", "б-р": "бульвар", "бул": "бульвар", "бульвар": "бульвар",
+    "пл": "площадь", "площадь": "площадь", "ш": "шоссе", "шоссе": "шоссе",
+}
+_STREET_TYPES = "|".join(re.escape(alias) for alias in sorted(_STREET_TYPE_ALIASES, key=len, reverse=True))
 _STREET_MARKER = re.compile(
-    r"(?:^|\s)(?:(?:ул|пер|пр|просп|наб)\.|(?:ул|улица|пер|переулок|проспект|пр-т|проезд|бульвар"
-    r"|площадь|наб|набережная|шоссе)(?=\s|$))", re.IGNORECASE,
+    rf"(?:^|\s)(?:{_STREET_TYPES})(?:\.|(?=\s|$))", re.IGNORECASE,
 )
+_STREET_TYPE_PREFIX = re.compile(rf"^(?P<kind>{_STREET_TYPES})-")
+_STREET_TYPE_SUFFIX = re.compile(rf"-(?P<kind>{_STREET_TYPES})$")
 _ADMIN_AREA = re.compile(
     r"\b(?:район\w*|р[-‐‑–]н|микрорайон\w*|мкр|квартал\w*|округ\w*|область|обл|край|республика"
     r"|жилмассив|жилой\s+массив|жилой\s+комплекс)\b", re.IGNORECASE,
@@ -156,7 +165,7 @@ def is_local_address(address: str, city: str, *, venue_name: str | None = None) 
 def looks_like_address_line(text: str) -> bool:
     return bool(
         _STREET_MARKER.search(text) or _CITY_PREFIX.match(text) or text.casefold().startswith("ориентир:")
-        or (("," in text or ";" in text) and is_complete_address(parse_address(text)))
+        or is_complete_address(parse_address(text))
     )
 
 
@@ -172,4 +181,17 @@ def same_venue_address(first: str, second: str, city: str) -> bool:
 
 
 def street_address_key(street: str) -> str:
-    return re.sub(r"^ул(?:ица)?-", "", normalize_venue_key(street))
+    first, _, rest = street.partition(",")
+    first = first.strip()
+    key = normalize_venue_key(first)
+    if prefix := _STREET_TYPE_PREFIX.match(key):
+        parts = (_STREET_TYPE_ALIASES[prefix["kind"]], key[prefix.end():], normalize_venue_key(rest))
+    else:
+        house = _HOUSE_AT_END.search(first)
+        name = normalize_venue_key(first[:house.start()] if house else first)
+        if suffix := _STREET_TYPE_SUFFIX.search(name):
+            parts = (_STREET_TYPE_ALIASES[suffix["kind"]], name[:suffix.start()],
+                     normalize_venue_key(house[0]) if house else "", normalize_venue_key(rest))
+        else:
+            parts = (key, normalize_venue_key(rest))
+    return "-".join(part for part in parts if part)

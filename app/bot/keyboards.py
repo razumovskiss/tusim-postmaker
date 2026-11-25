@@ -2,7 +2,7 @@ from collections import Counter
 
 from aiogram.types import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup
 
-from app.services.source_events import SourceEvent
+from app.services.source_events import BLOCKED_SESSION_STATUSES, SourceEvent
 
 
 def poster_input() -> ForceReply:
@@ -64,7 +64,8 @@ def venue_save_keyboard() -> InlineKeyboardMarkup:
 
 def source_choice(events: list[SourceEvent], *, unavailable: bool = False) -> tuple[InlineKeyboardMarkup, str]:
     labels = [
-        " · ".join(value for value in (event.date, event.time, event.venue_name) if value)[:60]
+        (("⚠️ " if event.event_status in BLOCKED_SESSION_STATUSES else "")
+         + " · ".join(value for value in (event.date, event.time, event.venue_name) if value))[:60]
         for event in events
     ]
     counts = Counter(labels)
@@ -76,7 +77,7 @@ def source_choice(events: list[SourceEvent], *, unavailable: bool = False) -> tu
             info = " · ".join(part for part in parts if part)
             details.append(f"{index + 1}. {info[:220] or 'Страница не указала дополнительных данных'}")
         rows.append([InlineKeyboardButton(text=label or f"Вариант {index + 1}", callback_data=f"source:pick:{index}")])
-    if unavailable:
+    if unavailable or any(event.event_status in BLOCKED_SESSION_STATUSES for event in events):
         rows.append([InlineKeyboardButton(text="🔗 Уточнить ссылку", callback_data="source:change_url")])
         rows.append([InlineKeyboardButton(text="❌ Отмена", callback_data="source:cancel")])
     return InlineKeyboardMarkup(inline_keyboard=rows), "\n".join(details)

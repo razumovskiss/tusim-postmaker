@@ -47,7 +47,8 @@ from app.services.event_enrichment import require_local_time, source_confirmatio
 from app.services.event_parser import caption_links, choose_event_url, parse_editor_schedule
 from app.services.post_builder import CaptionTooLongError, TicketLineError
 from app.services.source_events import (
-    SourceEvent, SourcePageError, SourceSessionUnavailable, is_calendar_date, matches_afisha_session, same_event_date,
+    BLOCKED_SESSION_STATUSES, SourceEvent, SourcePageError, SourceSessionUnavailable, is_calendar_date,
+    matches_afisha_session, same_event_date,
 )
 from app.services.template_service import TemplateCaptureError, TemplateService
 from app.services.venue_service import normalize_venue_key
@@ -547,6 +548,9 @@ def build_router(services: AppServices) -> Router:
         except (KeyError, IndexError, TypeError, ValueError):
             await callback.answer("Вариант события потерялся", show_alert=True)
             return
+        if source.event_status in BLOCKED_SESSION_STATUSES:
+            await callback.answer("Этот сеанс нельзя подтвердить. Выбери другой вариант или уточни ссылку.", show_alert=True)
+            return
         pending = await _pending(state)
         try:
             if data.get("source_unavailable"):
@@ -995,13 +999,9 @@ async def _enrich_or_advance(
                     allow_reset=True,
                 )
                 return
-    if any(event.event_status == "conflicting" for event in events):
-        await state.update_data(needs_schedule_check=True)
-        await _ask_for_source_url(
-            message, state, pending, services.database,
-            "На странице указаны противоречивые статусы одного сеанса. Пришли ссылку на действующий сеанс.",
-            allow_reset=True,
-        )
+    blocked = [event for event in events if event.event_status in BLOCKED_SESSION_STATUSES]
+    if blocked and len(blocked) == len(events):
+        await _apply_source_or_ask(message, state, pending, blocked[0], services)
         return
     if unavailable or len(events) > 1:
         text = "На странице несколько сеансов. Выбери нужный:"
@@ -1025,6 +1025,7 @@ async def _enrich_or_advance(
                 "source_candidates": [event.model_dump(mode="json") for event in events],
                 "source_unavailable": unavailable,
                 "expected_source": None,
+                "needs_schedule_check": bool(blocked) or bool(source_state.get("needs_schedule_check")),
             },
             reply_markup=keyboard,
         )
@@ -1106,6 +1107,14 @@ async def _apply_source_or_ask(
     message: Message, state: FSMContext, pending: PendingEvent, source: SourceEvent, services: AppServices,
     *, selected: bool = False,
 ) -> None:
+    if source.event_status == "conflicting":
+        await state.update_data(needs_schedule_check=True)
+        await _ask_for_source_url(
+            message, state, pending, services.database,
+            "На странице указаны противоречивые статусы одного сеанса. Пришли ссылку на действующий сеанс.",
+            allow_reset=True,
+        )
+        return
     unavailable_status = {
         "eventcancelled": "отменённым",
         "eventpostponed": "отложенным без подтверждённого нового сеанса",
