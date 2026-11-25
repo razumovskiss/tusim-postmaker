@@ -6,7 +6,7 @@ import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 from aiogram.methods import AnswerCallbackQuery, DeleteMessages, EditMessageReplyMarkup, EditMessageText, SendMessage
-from aiogram.types import ForceReply, Message, ReplyKeyboardRemove, Update
+from aiogram.types import ForceReply, InlineKeyboardMarkup, Message, ReplyKeyboardRemove, Update
 
 from app.bot.handlers import _answer_for_event, _answer_for_pending, _store_pending, build_router
 from app.bot.keyboards import source_confirmation_keyboard
@@ -27,9 +27,9 @@ async def test_reply_ui_and_prompt_routing(kind):
     async def send(text, **kwargs):
         calls.append(("send", kwargs["reply_markup"]))
         return sent
-    async def edit(**kwargs):
-        calls.append(("edit", kwargs["reply_markup"]))
-    sent = SimpleNamespace(message_id=20, edit_reply_markup=AsyncMock(side_effect=edit))
+    sent = SimpleNamespace(message_id=20, edit_reply_markup=AsyncMock(
+        side_effect=AssertionError("Buttons must be included in the initial send")
+    ))
     message = SimpleNamespace(answer=AsyncMock(side_effect=send))
     database = SimpleNamespace(remember_prompt=AsyncMock())
     state = SimpleNamespace(update_data=AsyncMock())
@@ -41,11 +41,11 @@ async def test_reply_ui_and_prompt_routing(kind):
         await _answer_for_pending(message, database, state, pending, "Проверка", **kwargs)
         database.remember_prompt.assert_awaited_once_with(1, 20, 10)
     assert pending.workflow_message_ids == [20]
-    assert isinstance(calls[0][1], ForceReply if kind == "question" else ReplyKeyboardRemove)
     if kind == "confirmation":
-        assert calls[1] == ("edit", keyboard)
+        assert calls == [("send", keyboard)]
     else:
-        sent.edit_reply_markup.assert_not_awaited()
+        assert isinstance(calls[0][1], ForceReply if kind == "question" else ReplyKeyboardRemove)
+    sent.edit_reply_markup.assert_not_awaited()
     message.answer.assert_awaited_once()
 
 
@@ -186,17 +186,21 @@ async def test_stale_session_waits_for_an_explicit_choice(database, monkeypatch,
     }))
     enrich.assert_not_awaited()
     advance.assert_not_awaited()
-    card, = [method for method in sent_methods if isinstance(method, EditMessageReplyMarkup)]
+    card, = [method for method in sent_methods
+             if isinstance(method, SendMessage) and isinstance(method.reply_markup, InlineKeyboardMarkup)]
+    assert not any(isinstance(method, EditMessageReplyMarkup) for method in sent_methods)
+    state = dispatcher.fsm.get_context(bot, chat_id=1, user_id=1, destiny="poster:10")
+    card_id = (await state.get_data())["prompt_message_id"]
+    assert await database.request_for_prompt(1, card_id) == 10
     assert [button.callback_data for row in card.reply_markup.inline_keyboard for button in row][:2] == [
         "source:pick:0", "source:change_url",
     ]
     await dispatcher.feed_update(bot, Update.model_validate({
         "update_id": 2, "callback_query": {"id": "cb", "from": user, "chat_instance": "private",
-                                           "message": {**chat_message, "message_id": card.message_id}, "data": click},
+                                           "message": {**chat_message, "message_id": card_id}, "data": click},
     }))
     enrich.assert_not_awaited()
     advance.assert_not_awaited()
-    state = dispatcher.fsm.get_context(bot, chat_id=1, user_id=1, destiny="poster:10")
     assert await state.get_state() == EventStates.waiting_url.state
     prompt = [method for method in sent_methods if isinstance(method, SendMessage)][-1]
     assert "Пришли ссылку" in prompt.text

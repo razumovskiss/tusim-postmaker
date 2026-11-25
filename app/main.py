@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from app.agent.deepseek_client import DeepSeekClient
 from app.bot.handlers import build_router
+from app.bot.polling import PollingRetryAfterMiddleware
 from app.config import Settings
 from app.container import AppServices
 from app.db.database import Database
@@ -50,6 +51,7 @@ async def run() -> None:
         print("Check the format of TELEGRAM_BOT_TOKEN in .env.")
         raise SystemExit(2) from None
     try:
+        bot.session.middleware(PollingRetryAfterMiddleware())
         await database.connect()
         await database.initialize()
         await database.clear_request_prompts()

@@ -140,7 +140,7 @@ def build_router(services: AppServices) -> Router:
             "/retry_preview показывает черновики, для которых можно повторить генерацию или отправку.\n"
             "/retry_verification позволяет завершить прерванную проверку.\n"
             "/retry_delete позволяет закончить удаление черновика.\n"
-            "Если карточка заявки осталась без кнопок, ответь на неё командой /retry_request."
+            "Если карточка заявки не появилась, ответь на сообщение о сбое командой /retry_request."
         )
 
     @router.message(Command("retry_preview"))
@@ -205,21 +205,31 @@ def build_router(services: AppServices) -> Router:
 
     @router.message(Command("retry_request"))
     async def retry_request(message: Message, state: FSMContext) -> None:
-        card = (await state.get_data()).get("card_retry")
+        data = await state.get_data()
+        card = data.get("card_retry")
         if not card or not message.reply_to_message or message.reply_to_message.message_id != card["message_id"]:
-            await message.answer("Ответь командой /retry_request на карточку заявки, у которой пропали кнопки.")
+            await message.answer("Ответь командой /retry_request на сообщение о сбое карточки заявки.")
             return
         pending = PendingEvent.model_validate(card["pending"])
+        previous = PendingEvent.model_validate(data["pending"])
+        for message_id in previous.workflow_message_ids:
+            _remember_message(pending, message_id)
         _remember_message(pending, message.message_id)
         try:
             await _answer_for_pending(
                 message, services.database, state, pending, card["text"],
-                next_state=card["next_state"], inline_direct=True,
+                next_state=card["next_state"], offer_retry=False,
                 state_updates=card.get("state_updates"),
                 reply_markup=InlineKeyboardMarkup.model_validate(card["keyboard"]),
             )
         except TelegramAPIError:
-            await message.answer("Telegram не вернул карточку. Повтори /retry_request в ответ на неё чуть позже.")
+            with suppress(TelegramAPIError):
+                await _answer_for_event(
+                    message, pending, "Telegram не отправил карточку. Повтори /retry_request в ответ на то же сообщение.",
+                )
+            previous.workflow_message_ids = pending.workflow_message_ids.copy()
+            await state.update_data(pending=previous.model_dump(mode="json"),
+                                    card_retry={**card, "pending": pending.model_dump(mode="json")})
             return
         with suppress(TelegramAPIError):
             await message.reply_to_message.delete()
@@ -555,8 +565,10 @@ def build_router(services: AppServices) -> Router:
         try:
             if data.get("source_unavailable"):
                 prompt = "Пришли ссылку именно на выбранный сеанс, чтобы дата, время и билеты совпали."
-                await _ask_for_source_url(callback.message, state, pending, services.database, prompt)
-                await state.update_data(expected_source=source.model_dump(mode="json"))
+                await _ask_for_source_url(
+                    callback.message, state, pending, services.database, prompt,
+                    state_updates={"expected_source": source.model_dump(mode="json")},
+                )
             else:
                 await _apply_source_or_ask(callback.message, state, pending, source, services, selected=True)
         except TelegramAPIError:
@@ -580,12 +592,17 @@ def build_router(services: AppServices) -> Router:
         if callback.message is None:
             return
         pending = await _pending(state)
+        try:
+            await _ask_for_source_url(
+                callback.message, state, pending, services.database, "Пришли ссылку на нужный сеанс.",
+                state_updates={"expected_source": None},
+            )
+        except TelegramAPIError:
+            with suppress(TelegramAPIError):
+                await callback.answer("Не удалось показать запрос ссылки. Нажми кнопку ещё раз.", show_alert=True)
+            return
         with suppress(TelegramAPIError):
             await callback.answer()
-        await _ask_for_source_url(
-            callback.message, state, pending, services.database, "Пришли ссылку на нужный сеанс.",
-        )
-        await state.update_data(expected_source=None)
         await _remove_card_buttons(callback.message)
 
     @router.callback_query(EventStates.waiting_source_artist, F.data == "source:confirm_artist")
@@ -628,6 +645,7 @@ def build_router(services: AppServices) -> Router:
         pending = await _pending(state)
         # Lock out generation before accessing the filesystem or Telegram.
         await state.set_state(EventStates.cancelling)
+        await state.update_data(card_retry=None)
         data = await state.get_data()
         ids = data.get("cancel_remaining_messages")
         if ids is None:
@@ -1004,6 +1022,9 @@ async def _enrich_or_advance(
         await _apply_source_or_ask(message, state, pending, blocked[0], services)
         return
     if unavailable or len(events) > 1:
+        if blocked or unavailable:
+            # Remember unavailable sessions even if the chooser cannot be delivered.
+            await state.update_data(needs_schedule_check=True)
         text = "На странице несколько сеансов. Выбери нужный:"
         if unavailable:
             text = "Сеанс из ссылки не удалось подтвердить. Уточни ссылку на нужный сеанс."
@@ -1025,7 +1046,6 @@ async def _enrich_or_advance(
                 "source_candidates": [event.model_dump(mode="json") for event in events],
                 "source_unavailable": unavailable,
                 "expected_source": None,
-                "needs_schedule_check": bool(blocked) or bool(source_state.get("needs_schedule_check")),
             },
             reply_markup=keyboard,
         )
@@ -1073,20 +1093,20 @@ def _artist_pair(pending: PendingEvent, source: SourceEvent) -> list[str | None]
 async def _ask_for_city_address(
     message: Message, state: FSMContext, pending: PendingEvent, source: SourceEvent, database: Database,
 ) -> None:
-    await state.update_data(source_city_event=source.model_dump(mode="json"))
     await _answer_for_pending(
         message, database, state, pending,
         f"Уточни город площадки. На странице указан адрес «{(source.venue_address or '')[:180]}». "
         f"Если событие в городе «{pending.city}», ответь полным адресом с названием города. "
         "Можно также уточнить ссылку или отменить заявку.",
         next_state=EventStates.waiting_source_city,
+        state_updates={"source_city_event": source.model_dump(mode="json")},
         reply_markup=source_choice_keyboard([], unavailable=True),
     )
 
 
 async def _ask_for_source_url(
     message: Message, state: FSMContext, pending: PendingEvent, database: Database, text: str,
-    *, allow_reset: bool = False,
+    *, allow_reset: bool = False, state_updates: dict[str, Any] | None = None,
 ) -> None:
     if allow_reset:
         text += "\n\nЧтобы выбрать другой сеанс, нажми «Уточнить ссылку». Можно отменить заявку."
@@ -1094,7 +1114,8 @@ async def _ask_for_source_url(
     else:
         keyboard = ForceReply(selective=False)
     await _answer_for_pending(
-        message, database, state, pending, text, next_state=EventStates.waiting_url, reply_markup=keyboard,
+        message, database, state, pending, text, next_state=EventStates.waiting_url,
+        state_updates=state_updates, reply_markup=keyboard,
     )
 
 
@@ -1162,16 +1183,15 @@ async def _apply_source_or_ask(
         "artist" in pending.user_fields and pair[1] and pair[2] and pair[1] != pair[2]
         and data.get("confirmed_artist_pair") != pair
     ):
-        await state.update_data(source_artist_event=source.model_dump(mode="json"))
         await _answer_for_pending(
             message, services.database, state, pending,
             f"На афише указан артист «{pending.artist[:150]}», а по ссылке — «{source.artist[:150]}». "
             "Подтверди, что это одно событие, или пришли другую билетную ссылку.",
             next_state=EventStates.waiting_source_artist,
+            state_updates={"source_artist_event": source.model_dump(mode="json")},
             reply_markup=source_artist_keyboard(),
         )
         return
-    await state.update_data(accepted_source=source.model_dump(mode="json"))
     pending = await services.enrichment.apply(pending, source)
     if source.event_status == "eventrescheduled":
         schedule = " · ".join(value for value in (source.date, source.time) if value)
@@ -1192,11 +1212,13 @@ async def _apply_source_or_ask(
         pending.date,
         pending.time,
     )
-    await _advance_or_generate(message, state, services, pending=pending)
+    await _advance_or_generate(message, state, services, pending=pending,
+                               state_updates={"accepted_source": source.model_dump(mode="json")})
 
 
 async def _advance_or_generate(
     message: Message, state: FSMContext, services: AppServices, *, pending: PendingEvent | None = None,
+    state_updates: dict[str, Any] | None = None,
 ) -> None:
     pending = pending or await _pending(state)
     if not pending.event_url:
@@ -1206,18 +1228,21 @@ async def _advance_or_generate(
             pending,
             URL_REQUEST_TEXT,
             next_state=EventStates.waiting_url,
+            state_updates=state_updates,
         )
         return
     if not pending.artist:
         await _answer_for_pending(
             message, services.database, state, pending, "Кто выступает? Пришли название артиста.",
             next_state=EventStates.waiting_artist,
+            state_updates=state_updates,
         )
         return
     if pending.date_needs_confirmation:
         await _answer_for_pending(
             message, services.database, state, pending,
             "Вижу несколько возможных дат. Пришли одну точную дату.", next_state=EventStates.waiting_date,
+            state_updates=state_updates,
         )
         return
     if pending.invalid_date or not pending.date:
@@ -1225,6 +1250,7 @@ async def _advance_or_generate(
             message, services.database, state, pending,
             "Такой даты в календаре нет. Пришли правильную дату." if pending.invalid_date else "Какая дата мероприятия?",
             next_state=EventStates.waiting_date,
+            state_updates=state_updates,
         )
         return
     if pending.unknown_venue_name and not pending.venue_address:
@@ -1234,12 +1260,14 @@ async def _advance_or_generate(
             pending,
             f"Не знаю эту площадку.\n\nПлощадка: «{pending.unknown_venue_name}»\n\nПришли её адрес.",
             next_state=EventStates.waiting_venue_address,
+            state_updates=state_updates,
         )
         return
     if not pending.venue_name:
         await _answer_for_pending(
             message, services.database, state, pending, "На какой площадке будет мероприятие?",
             next_state=EventStates.waiting_venue_name,
+            state_updates=state_updates,
         )
         return
     if "time" in pending.source_fields and "time" not in pending.user_fields and (
@@ -1254,6 +1282,7 @@ async def _advance_or_generate(
             message, services.database, state, pending,
             f"Не могу подтвердить время сеанса на площадке «{pending.venue_name}». Пришли точное время.",
             next_state=EventStates.waiting_time,
+            state_updates=state_updates,
         )
         return
     if pending.source_enriched and not pending.source_confirmed:
@@ -1263,6 +1292,7 @@ async def _advance_or_generate(
             pending,
             source_confirmation_text(pending),
             next_state=EventStates.waiting_source_confirmation,
+            state_updates=state_updates,
             reply_markup=source_confirmation_keyboard(),
         )
         return
@@ -1274,6 +1304,7 @@ async def _advance_or_generate(
             f"Сохранить площадку для будущих постов?\n\n"
             f"{pending.venue_name} — {pending.venue_address}",
             next_state=EventStates.waiting_venue_save,
+            state_updates=state_updates,
             reply_markup=venue_save_keyboard(),
         )
         return
@@ -1531,50 +1562,42 @@ async def _answer_for_pending(
     text: str,
     *,
     next_state: State | str | None = None,
-    inline_direct: bool = False,
+    offer_retry: bool = True,
     state_updates: dict[str, Any] | None = None,
     **kwargs: Any,
 ) -> Message | None:
     kwargs.setdefault("reply_markup", ForceReply(selective=False))
     keyboard = kwargs["reply_markup"]
-    reset_card = None
-    if isinstance(keyboard, InlineKeyboardMarkup) and not inline_direct:
-        sent = await _answer_for_event(message, pending, text, **{**kwargs, "reply_markup": ReplyKeyboardRemove()})
-        reset_card = sent
-        await database.remember_prompt(pending.telegram_user_id, sent.message_id, pending.telegram_message_id)
-        try:
-            await sent.edit_reply_markup(reply_markup=keyboard)
-        except TelegramAPIError as error:
-            if not _markup_unchanged(error):
-                try:
-                    replacement = await _answer_for_event(message, pending, text, **kwargs)
-                except TelegramAPIError:
-                    old = await _pending(state)
-                    _remember_message(old, sent.message_id)
-                    await _store_pending(state, old)
-                    await state.update_data(card_retry={
-                        "message_id": sent.message_id,
-                        "next_state": next_state.state if isinstance(next_state, State) else next_state,
-                        "pending": pending.model_dump(mode="json"),
-                        "text": text,
-                        "keyboard": keyboard.model_dump(mode="json"),
-                        "state_updates": state_updates,
-                    })
-                    with suppress(TelegramAPIError):
-                        await sent.edit_text(text + "\n\nЧтобы вернуть кнопки, ответь на эту карточку командой /retry_request.")
-                    return None
-                sent = replacement
-    else:
+    try:
+        # Telegram can reject adding inline buttons to a message sent with ReplyKeyboardRemove.
         sent = await _answer_for_event(message, pending, text, **kwargs)
-    if reset_card is not sent:
-        await database.remember_prompt(pending.telegram_user_id, sent.message_id, pending.telegram_message_id)
-    await _store_pending(state, pending)
-    await state.update_data(prompt_message_id=sent.message_id, card_retry=None, **(state_updates or {}))
+    except TelegramAPIError:
+        if not offer_retry or not isinstance(keyboard, InlineKeyboardMarkup):
+            raise
+        notice = await _answer_for_event(
+            message, pending,
+            "Telegram не отправил карточку. Чтобы повторить отправку, ответь на это сообщение командой /retry_request.",
+            reply_markup=ForceReply(selective=False),
+        )
+        await database.remember_prompt(pending.telegram_user_id, notice.message_id, pending.telegram_message_id)
+        previous_data = (await state.get_data()).get("pending")
+        previous = PendingEvent.model_validate(previous_data) if previous_data else pending
+        for message_id in pending.workflow_message_ids:
+            _remember_message(previous, message_id)
+        await state.update_data(pending=previous.model_dump(mode="json"), card_retry={
+            "message_id": notice.message_id,
+            "next_state": next_state.state if isinstance(next_state, State) else next_state,
+            "pending": pending.model_dump(mode="json"),
+            "text": text,
+            "keyboard": keyboard.model_dump(mode="json"),
+            "state_updates": state_updates,
+        })
+        return None
+    await database.remember_prompt(pending.telegram_user_id, sent.message_id, pending.telegram_message_id)
+    await state.update_data(pending=pending.model_dump(mode="json"), prompt_message_id=sent.message_id,
+                            card_retry=None, **(state_updates or {}))
     if next_state is not None:
         await state.set_state(next_state)
-    if reset_card is not None and reset_card is not sent:
-        with suppress(TelegramAPIError):
-            await reset_card.delete()
     return sent
 
 

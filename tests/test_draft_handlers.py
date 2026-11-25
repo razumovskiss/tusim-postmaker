@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from http.client import HTTPResponse
 from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
@@ -13,7 +13,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.methods import (
     AnswerCallbackQuery, DeleteMessages, EditMessageCaption, EditMessageReplyMarkup, EditMessageText, SendMessage, SendPhoto,
 )
-from aiogram.types import FSInputFile, ForceReply, Message, Update
+from aiogram.types import FSInputFile, ForceReply, InlineKeyboardMarkup, Message, Update
 from aiohttp import ClientResponseError, RequestInfo
 from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
@@ -21,6 +21,7 @@ from yarl import URL
 from app.agent.schemas import AgentResult
 from app.agent.client import AgentResponseError
 from app.bot.handlers import DELIVERY_RETRY_TEXT, build_router
+from app.bot.states import EventStates
 from app.models import DraftStatus, ParsedCaption, PendingEvent, RichFragment, StoredEntity, TemplateData, Venue
 from app.services.entities import utf16_length
 from app.services.generation_queue import GenerationQueue
@@ -108,6 +109,9 @@ class DraftChat:
         )
 
     def preview_keyboard(self, preview_id):
+        for message_id, method in self.outgoing:
+            if message_id == preview_id and isinstance(method.reply_markup, InlineKeyboardMarkup):
+                return method.reply_markup
         return next(
             method.reply_markup for method in self.requests
             if isinstance(method, EditMessageReplyMarkup) and method.message_id == preview_id and method.reply_markup
@@ -324,14 +328,19 @@ async def test_afisha_reselection_survives_an_undelivered_chooser(chat, venue_se
     link_prompt_id = chat.outgoing[-1][0]
 
     async def fail_chooser(method):
-        if isinstance(method, EditMessageReplyMarkup) or (
-            isinstance(method, SendMessage) and hasattr(method.reply_markup, "inline_keyboard")
-        ):
+        if isinstance(method, SendMessage) and isinstance(method.reply_markup, InlineKeyboardMarkup):
             raise TelegramNetworkError(method, "offline")
 
     chat.before_request.side_effect = fail_chooser
     await chat.reply(11, url, prompt_id=link_prompt_id)
-    failed_card_id = chat.outgoing[-1][0]
+    failed_card_id, failure_notice = chat.outgoing[-1]
+    assert "/retry_request" in failure_notice.text
+    state = chat.dispatcher.fsm.get_context(chat.bot, chat_id=42, user_id=42, destiny="poster:10")
+    assert await state.get_state() == EventStates.waiting_url.state
+    staged = await state.get_data()
+    assert staged["prompt_message_id"] == link_prompt_id
+    assert staged["expected_source"]["time"] == "19:00"
+    assert staged["source_candidates"][0]["time"] == "19:00"
     chat.before_request.side_effect = None
     if recover_card:
         await chat.reply(12, "/retry_request", prompt_id=failed_card_id)
@@ -339,6 +348,7 @@ async def test_afisha_reselection_survives_an_undelivered_chooser(chat, venue_se
         await chat.reply(12, url, prompt_id=link_prompt_id)
     choice_id, card = chat.outgoing[-1]
     assert "сеанса изменились" in card.text
+    assert (await state.get_data())["source_candidates"][0]["time"] == "21:00"
     await chat.click(choice_id, "source:pick:0")
     await chat.reply(13, url)
     await chat.click(chat.outgoing[-1][0], "source:confirm")
@@ -786,7 +796,7 @@ async def test_link_prompt_survives_failed_confirmation_card_after_lookup(chat):
     await chat.reply(11, url, prompt_id=link_prompt_id)
     lookup_id = next(mid for mid, method in chat.outgoing if method.text.startswith("🔎 Читаю страницу"))
     assert await chat.database.request_for_prompt(42, lookup_id) is None
-    assert "Ответь на запрос билетной ссылки ещё раз" in chat.outgoing[-1][1].text
+    assert "/retry_request" in chat.outgoing[-1][1].text
     await chat.reply(12, url, prompt_id=link_prompt_id)
     assert "Проверь перед генерацией" in chat.outgoing[-1][1].text
     await chat.click(chat.outgoing[-1][0], "source:confirm")
@@ -794,6 +804,68 @@ async def test_link_prompt_survives_failed_confirmation_card_after_lookup(chat):
     draft_id = chat.preview_keyboard(preview_id).inline_keyboard[0][0].callback_data.split(":", 1)[1]
     assert lookup_id in (await chat.database.get_draft(draft_id)).workflow_message_ids
     assert isinstance(preview, SendPhoto) and chat.services.sources.fetch.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", [False, True])
+async def test_undelivered_chooser_preserves_observed_status_check_in_link_retry(chat, blocked):
+    url = "https://qtickets.ru/event/test"
+    chat.services.parser.parse.return_value.event_url = None
+    active = SourceEvent(provider="qtickets", source_url=url, date="22 ноября", time="19:00",
+                         venue_name="Клуб", event_status="eventscheduled")
+    selected = active.model_copy(update={"date": "21 ноября", "event_status": "eventcancelled" if blocked else "eventscheduled"})
+    chat.services.sources.fetch.side_effect = [[active, selected], SourcePageError("offline")]
+    await chat.send_poster()
+    link_prompt_id = chat.outgoing[-1][0]
+
+    async def fail_chooser(method):
+        if isinstance(method, SendMessage) and isinstance(method.reply_markup, InlineKeyboardMarkup):
+            raise TelegramNetworkError(method, "chooser not delivered")
+
+    chat.before_request.side_effect = fail_chooser
+    await chat.reply(11, url, prompt_id=link_prompt_id)
+    assert "/retry_request" in chat.outgoing[-1][1].text
+    chat.before_request.side_effect = None
+    await chat.reply(12, url, prompt_id=link_prompt_id)
+    result = chat.outgoing[-1][1]
+    if blocked:
+        assert isinstance(result, SendMessage) and "Не удалось проверить событие" in result.text
+        chat.agent.generate_event_post.assert_not_awaited()
+    else:
+        assert isinstance(result, SendPhoto) and "Дата: 21 ноября" in result.caption
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alternatives_available", [False, True])
+async def test_failed_stale_afisha_chooser_does_not_make_unverified_ticket_link_usable(chat, alternatives_available):
+    base = "https://afisha.ru/concert/test/"
+    stale, valid_url = (base + f"?priorityDates={key}" for key in ("stale", "verified!"))
+    alternative = SourceEvent(provider="afisha", source_url=base, date="21 ноября", time="19:00",
+                              venue_name="Клуб", session_key=("/concert/test", "verified!"))
+    chat.services.parser.parse.return_value.event_url = None
+    chat.services.sources.fetch.side_effect = [
+        SourceSessionUnavailable([alternative] if alternatives_available else []), SourcePageError("offline"), [alternative],
+    ]
+    await chat.send_poster()
+    link_prompt_id = chat.outgoing[-1][0]
+
+    async def fail_chooser(method):
+        if isinstance(method, SendMessage) and isinstance(method.reply_markup, InlineKeyboardMarkup):
+            raise TelegramNetworkError(method, "chooser not delivered")
+
+    chat.before_request.side_effect = fail_chooser
+    await chat.reply(11, stale, prompt_id=link_prompt_id)
+    assert "/retry_request" in chat.outgoing[-1][1].text
+    chat.before_request.side_effect = None
+    await chat.reply(12, stale, prompt_id=link_prompt_id)
+    result = chat.outgoing[-1][1]
+    assert isinstance(result, SendMessage) and "Не удалось проверить событие" in result.text
+    chat.agent.generate_event_post.assert_not_awaited()
+
+    await chat.reply(13, valid_url)
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
+    preview = chat.outgoing[-1][1]
+    assert [entity.url for entity in preview.caption_entities if entity.type == "text_link"] == [valid_url, valid_url]
 
 
 @pytest.mark.asyncio
@@ -916,23 +988,25 @@ async def test_address_answer_to_superseded_prompt_cannot_set_new_venue_address(
 
 
 @pytest.mark.asyncio
-async def test_source_card_buttons_fall_back_to_a_routed_inline_card(chat):
-    async def reject_first_markup(method):
+async def test_source_card_buttons_are_sent_inline_and_routed_before_generation(chat):
+    async def reject_markup_attachment(method):
         if isinstance(method, EditMessageReplyMarkup) and method.reply_markup:
-            chat.before_request.side_effect = None
-            raise TelegramNetworkError(method, "offline")
+            raise TelegramBadRequest(method, "message can't be edited")
 
-    chat.before_request.side_effect = reject_first_markup
+    chat.before_request.side_effect = reject_markup_attachment
     await chat.send_poster()
     card_id, card = chat.outgoing[-1]
     assert card.reply_markup.inline_keyboard[0][0].callback_data == "source:confirm"
+    assert not any(isinstance(method, EditMessageReplyMarkup) for method in chat.requests)
     assert await chat.database.request_for_prompt(42, card_id) == 10
+    chat.before_request.side_effect = None
     await chat.click(card_id, "source:confirm")
     assert isinstance(chat.outgoing[-1][1], SendPhoto)
 
 
 @pytest.mark.asyncio
-async def test_failed_confirmation_send_keeps_original_session_choice_active(chat, venue_service):
+@pytest.mark.parametrize("notice_fails", [False, True])
+async def test_failed_confirmation_send_keeps_original_session_choice_active(chat, venue_service, notice_fails):
     source = SourceEvent(
         provider="yandex_afisha", source_url="https://afisha.yandex.ru/event/test",
         date="21 ноября", time="18:00", venue_name="Клуб",
@@ -943,8 +1017,9 @@ async def test_failed_confirmation_send_keeps_original_session_choice_active(cha
     choice_id = chat.outgoing[-1][0]
 
     async def fail_confirmation_once(method):
-        if isinstance(method, SendMessage) and method.text.startswith("Нашёл данные"):
-            chat.before_request.side_effect = None
+        if isinstance(method, SendMessage) and (
+            method.text.startswith("Нашёл данные") or (notice_fails and "/retry_request" in method.text)
+        ):
             raise TelegramNetworkError(method, "offline")
 
     chat.before_request.side_effect = fail_confirmation_once
@@ -952,6 +1027,7 @@ async def test_failed_confirmation_send_keeps_original_session_choice_active(cha
     assert isinstance(chat.requests[-1], AnswerCallbackQuery) and chat.requests[-1].show_alert
     assert not any(isinstance(method, EditMessageReplyMarkup) and method.message_id == choice_id
                    and method.reply_markup is None for method in chat.requests)
+    chat.before_request.side_effect = None
     await chat.click(choice_id, "source:pick:1")
     assert "Время: 21:00" in chat.outgoing[-1][1].text
     await chat.click(chat.outgoing[-1][0], "source:confirm")
@@ -959,23 +1035,65 @@ async def test_failed_confirmation_send_keeps_original_session_choice_active(cha
 
 
 @pytest.mark.asyncio
-async def test_reply_retry_restores_card_when_both_button_attachment_and_replacement_failed(chat):
-    async def fail_both(method):
-        if isinstance(method, EditMessageReplyMarkup) or (
-            isinstance(method, SendMessage) and hasattr(method.reply_markup, "inline_keyboard")
-        ):
+async def test_reply_retry_restores_card_after_failed_initial_inline_send(chat):
+    async def fail_inline_send(method):
+        if isinstance(method, SendMessage) and isinstance(method.reply_markup, InlineKeyboardMarkup):
             raise TelegramNetworkError(method, "offline")
 
-    chat.before_request.side_effect = fail_both
+    chat.before_request.side_effect = fail_inline_send
     await chat.send_poster()
-    failed_card_id = chat.outgoing[-1][0]
-    assert isinstance(chat.requests[-1], EditMessageText) and "/retry_request" in chat.requests[-1].text
-    chat.before_request.side_effect = None
+    failed_card_id, notice = chat.outgoing[-1]
+    assert isinstance(notice.reply_markup, ForceReply) and "/retry_request" in notice.text
     await chat.reply(11, "/retry_request", prompt_id=failed_card_id)
+    second_failure_id, second_notice = chat.outgoing[-1]
+    assert "то же сообщение" in second_notice.text
+    chat.before_request.side_effect = None
+    await chat.reply(12, "/retry_request", prompt_id=failed_card_id)
     card_id, card = chat.outgoing[-1]
     assert card.reply_markup.inline_keyboard[0][0].callback_data == "source:confirm"
     await chat.click(card_id, "source:confirm")
     assert isinstance(chat.outgoing[-1][1], SendPhoto)
+    draft_id = chat.preview_keyboard(chat.outgoing[-1][0]).inline_keyboard[0][0].callback_data.split(":", 1)[1]
+    draft = await chat.database.get_draft(draft_id)
+    assert {11, 12, failed_card_id, second_failure_id} <= set(draft.workflow_message_ids)
+
+
+@pytest.mark.asyncio
+async def test_retry_card_cannot_resume_request_during_interrupted_cancellation(chat):
+    active = SourceEvent(
+        provider="qtickets", source_url="https://qtickets.ru/event/test",
+        date="21 ноября", time="18:00", venue_name="Клуб", event_status="eventscheduled",
+    )
+    chat.services.images.delete_photo = Mock()
+    chat.services.sources.fetch.return_value = [active, active.model_copy(update={"event_status": "conflicting"})]
+    await chat.send_poster()
+    choice_id, _ = chat.outgoing[-1]
+
+    async def fail_inline(method):
+        if isinstance(method, SendMessage) and isinstance(method.reply_markup, InlineKeyboardMarkup):
+            raise TelegramNetworkError(method, "confirmation not delivered")
+
+    chat.before_request.side_effect = fail_inline
+    await chat.click(choice_id, "source:pick:0")
+    retry_id, notice = chat.outgoing[-1]
+    assert "/retry_request" in notice.text and await chat.database.request_for_prompt(42, retry_id) == 10
+
+    async def fail_cleanup(method):
+        if isinstance(method, DeleteMessages):
+            raise TelegramNetworkError(method, "could not delete")
+
+    chat.before_request.side_effect = fail_cleanup
+    await chat.click(choice_id, "source:cancel")
+    chat.services.images.delete_photo.assert_called_once()
+    chat.before_request.side_effect = None
+    await chat.reply(11, "/retry_request", prompt_id=retry_id)
+    state = chat.dispatcher.fsm.get_context(chat.bot, chat_id=42, user_id=42, destiny="poster:10")
+    assert await state.get_state() == EventStates.cancelling.state
+    assert (await state.get_data())["card_retry"] is None
+    assert not any(isinstance(method, SendPhoto) for _, method in chat.outgoing)
+    chat.agent.generate_event_post.assert_not_awaited()
+    await chat.click(choice_id, "source:cancel")
+    assert await state.get_state() is None
 
 
 @pytest.mark.asyncio
@@ -997,7 +1115,7 @@ async def test_yandex_public_schedule_routes_to_choice_or_manual_date(chat, venu
     photo = [{"file_id": "file", "file_unique_id": "unique", "width": 1, "height": 1}]
     await chat.send(10, photo=photo)
     if title_date:
-        markup = next(method.reply_markup for method in chat.requests if isinstance(method, EditMessageReplyMarkup))
+        markup = chat.preview_keyboard(chat.outgoing[-1][0])
         assert [row[0].text for row in markup.inline_keyboard] == ["1 декабря · 18:00", "1 декабря · 21:00"]
     else:
         assert chat.outgoing[-1][1].text == "Какая дата мероприятия?"
@@ -1021,7 +1139,7 @@ async def test_yandex_asks_for_time_after_selecting_venue_without_linked_showtim
     chat.services.parser.parse.return_value = parsed.model_copy(update={"date": None, "venue": None, "event_url": url})
     photo = [{"file_id": "file", "file_unique_id": "unique", "width": 1, "height": 1}]
     await chat.send(10, photo=photo)
-    markup = next(method.reply_markup for method in chat.requests if isinstance(method, EditMessageReplyMarkup))
+    markup = chat.preview_keyboard(chat.outgoing[-1][0])
     assert [row[0].text for row in markup.inline_keyboard] == ["1 декабря · Зал А", "1 декабря · Зал Б"]
     card_id = chat.outgoing[-1][0]
 
