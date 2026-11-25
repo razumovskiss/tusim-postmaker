@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from app.agent.deepseek_client import DeepSeekClient
 from app.bot.handlers import build_router
+from app.bot.polling import PollingRetryAfterMiddleware
 from app.config import Settings
 from app.container import AppServices
 from app.db.database import Database
@@ -61,6 +62,7 @@ async def run() -> None:
         agent=DeepSeekClient(settings),
     )
     bot = Bot(token=settings.telegram_bot_token.get_secret_value(), default=DefaultBotProperties())
+    bot.session.middleware(PollingRetryAfterMiddleware())
     dispatcher = Dispatcher(storage=MemoryStorage())
     dispatcher.include_router(build_router(services))
     try:

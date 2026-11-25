@@ -9,7 +9,7 @@ from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardMarkup, Message, ReplyKeyboardRemove
+from aiogram.types import CallbackQuery, ForceReply, Message, ReplyKeyboardRemove
 
 from app.agent.client import AgentResponseError, AgentUnavailableError, agent_error_message
 from app.agent.schemas import AgentRequest
@@ -694,18 +694,11 @@ async def _answer_for_event(
     text: str,
     **kwargs: Any,
 ) -> Message:
-    # Reset the previous reply UI before attaching inline buttons: Telegram
-    # accepts only one reply_markup type when sending a message.
-    inline_keyboard = kwargs.get("reply_markup")
-    if isinstance(inline_keyboard, InlineKeyboardMarkup):
-        kwargs["reply_markup"] = ReplyKeyboardRemove()
-    else:
-        inline_keyboard = None
-        kwargs.setdefault("reply_markup", ReplyKeyboardRemove())
+    # Send inline buttons with the message. Telegram can reject editing a
+    # message originally sent with ReplyKeyboardRemove.
+    kwargs.setdefault("reply_markup", ReplyKeyboardRemove())
     sent = await message.answer(text, **kwargs)
     _remember_message(pending, sent.message_id)
-    if inline_keyboard is not None:
-        await sent.edit_reply_markup(reply_markup=inline_keyboard)
     return sent
 
 

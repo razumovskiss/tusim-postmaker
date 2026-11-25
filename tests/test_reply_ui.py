@@ -20,9 +20,9 @@ async def test_reply_ui_and_prompt_routing(kind):
     async def send(text, **kwargs):
         calls.append(("send", kwargs["reply_markup"]))
         return sent
-    async def edit(**kwargs):
-        calls.append(("edit", kwargs["reply_markup"]))
-    sent = SimpleNamespace(message_id=20, edit_reply_markup=AsyncMock(side_effect=edit))
+    sent = SimpleNamespace(message_id=20, edit_reply_markup=AsyncMock(
+        side_effect=AssertionError("Buttons must be included in the initial send")
+    ))
     message = SimpleNamespace(answer=AsyncMock(side_effect=send))
     database = SimpleNamespace(remember_prompt=AsyncMock())
     state = SimpleNamespace(update_data=AsyncMock())
@@ -34,9 +34,9 @@ async def test_reply_ui_and_prompt_routing(kind):
         await _answer_for_pending(message, database, state, pending, "Проверка", **kwargs)
         database.remember_prompt.assert_awaited_once_with(1, 20, 10)
     assert pending.workflow_message_ids == [20]
-    assert isinstance(calls[0][1], ForceReply if kind == "question" else ReplyKeyboardRemove)
     if kind == "confirmation":
-        assert calls[1] == ("edit", keyboard)
+        assert calls == [("send", keyboard)]
     else:
-        sent.edit_reply_markup.assert_not_awaited()
+        assert isinstance(calls[0][1], ForceReply if kind == "question" else ReplyKeyboardRemove)
+    sent.edit_reply_markup.assert_not_awaited()
     message.answer.assert_awaited_once()
