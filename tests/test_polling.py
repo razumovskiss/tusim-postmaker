@@ -1,10 +1,13 @@
 import asyncio
-from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from aiogram.exceptions import TelegramRetryAfter, TelegramServerError
 from aiogram.methods import GetUpdates, SendMessage
+from pydantic import SecretStr
 
+from app import main
 from app.bot.polling import PollingRetryAfterMiddleware
 
 
@@ -53,3 +56,39 @@ async def test_other_errors_and_methods_keep_existing_handling(method, error_typ
             await PollingRetryAfterMiddleware()(request, None, method)
     sleep.assert_not_awaited()
     assert request.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("polling_fails", [False, True])
+async def test_startup_installs_polling_retry_and_closes_resources(monkeypatch, tmp_path, polling_fails):
+    settings = SimpleNamespace(
+        telegram_bot_token=SecretStr("123:test"), database_path=tmp_path / "drafts.db",
+        venues_seed_path=tmp_path / "venues.json", template_path=tmp_path / "template.json",
+        images_dir=tmp_path / "images", default_time="19:00", caption_limit=1024,
+    )
+    bot = SimpleNamespace(session=SimpleNamespace(middleware=Mock(), close=AsyncMock()), delete_webhook=AsyncMock())
+    database = SimpleNamespace(connect=AsyncMock(), initialize=AsyncMock(), clear_request_prompts=AsyncMock(), close=AsyncMock())
+    dispatcher = SimpleNamespace(include_router=Mock(), resolve_used_update_types=lambda: ["message"], start_polling=AsyncMock())
+    if polling_fails:
+        dispatcher.start_polling.side_effect = RuntimeError("polling failed")
+    monkeypatch.setattr(main, "Settings", lambda: settings)
+    monkeypatch.setattr(main, "configure_logging", lambda _: None)
+    monkeypatch.setattr(main, "Bot", lambda **kwargs: bot)
+    monkeypatch.setattr(main, "Database", lambda _: database)
+    monkeypatch.setattr(main, "VenueService", lambda *args: SimpleNamespace(initialize=AsyncMock()))
+    monkeypatch.setattr(main, "Dispatcher", lambda **kwargs: dispatcher)
+    monkeypatch.setattr(main, "build_router", Mock())
+    monkeypatch.setattr(main, "create_agent", Mock())
+
+    if polling_fails:
+        with pytest.raises(RuntimeError, match="polling failed"):
+            await main.run()
+    else:
+        await main.run()
+
+    bot.session.middleware.assert_called_once()
+    assert isinstance(bot.session.middleware.call_args.args[0], PollingRetryAfterMiddleware)
+    database.clear_request_prompts.assert_awaited_once()
+    dispatcher.start_polling.assert_awaited_once_with(bot, allowed_updates=["message"])
+    database.close.assert_awaited_once()
+    bot.session.close.assert_awaited_once()

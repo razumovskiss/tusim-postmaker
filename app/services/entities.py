@@ -41,14 +41,25 @@ def telegram_entities(entities: Iterable[StoredEntity]) -> list[MessageEntity]:
     return [MessageEntity(**entity.model_dump(exclude_none=True)) for entity in entities]
 
 
-def fragment_from_range(text: str, entities: Iterable[StoredEntity], start: int, end: int) -> RichFragment:
+def fragment_from_range(
+    text: str, entities: Iterable[StoredEntity], start: int, end: int, *, preserve_boundary: bool = False,
+) -> RichFragment:
     """Copy entities fully contained in a Python-index text range."""
     start_offset = python_index_to_utf16_offset(text, start)
     end_offset = python_index_to_utf16_offset(text, end)
     copied: list[StoredEntity] = []
     for entity in entities:
-        if entity.offset >= start_offset and entity.offset + entity.length <= end_offset:
+        entity_end = entity.offset + entity.length
+        if entity.offset >= start_offset and entity_end <= end_offset:
             copied.append(entity.model_copy(update={"offset": entity.offset - start_offset}))
+        elif preserve_boundary and entity.offset < end_offset and entity_end > start_offset:
+            if entity.type not in {"bold", "italic", "underline", "strikethrough", "spoiler"}:
+                raise ValueError("Entity crosses a fragment boundary")
+            overlap_start = max(start_offset, entity.offset)
+            overlap_end = min(end_offset, entity_end)
+            copied.append(entity.model_copy(update={
+                "offset": overlap_start - start_offset, "length": overlap_end - overlap_start,
+            }))
     return RichFragment(text=text[start:end], entities=copied)
 
 

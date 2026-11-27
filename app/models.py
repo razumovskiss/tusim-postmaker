@@ -9,10 +9,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 class DraftStatus(str, Enum):
     CREATING = "CREATING"
+    PENDING_GENERATION = "PENDING_GENERATION"
+    PENDING_DELIVERY = "PENDING_DELIVERY"
     READY = "READY"
     EDITING = "EDITING"
     ERROR = "ERROR"
     VERIFIED = "VERIFIED"
+    DELETING = "DELETING"
 
 
 class Venue(BaseModel):
@@ -26,10 +29,15 @@ class ParsedCaption(BaseModel):
     raw_caption: str
     artist: str | None = None
     date: str | None = None
+    invalid_date: bool = False
+    date_needs_confirmation: bool = False
     time: str = "19:00"
     time_explicit: bool = False
+    time_needs_confirmation: bool = False
     event_url: str | None = None
     venue: Venue | None = None
+    venue_address: str | None = None
+    address_needs_confirmation: bool = False
     unknown_venue_name: str | None = None
 
 
@@ -47,10 +55,15 @@ class PendingEvent(BaseModel):
     source_caption: str = ""
     artist: str | None = None
     date: str | None = None
+    invalid_date: bool = False
+    date_needs_confirmation: bool = False
+    time_needs_confirmation: bool = False
+    source_notice: str | None = None
     time: str = "19:00"
     venue_key: str | None = None
     venue_name: str | None = None
     venue_address: str | None = None
+    address_needs_confirmation: bool = False
     unknown_venue_name: str | None = None
     event_url: str | None = None
     source_url: str | None = None
@@ -61,12 +74,21 @@ class PendingEvent(BaseModel):
     user_fields: list[str] = Field(default_factory=list)
     source_enriched: bool = False
     source_confirmed: bool = False
+    source_time_needs_confirmation: bool = False
+    source_time_venue_name: str | None = None
+    source_time_venue_address: str | None = None
+    source_time_year: int | None = None
     venue_save_decided: bool = True
     age_restriction: str | None = None
     workflow_message_ids: list[int] = Field(default_factory=list)
 
     def is_ready(self) -> bool:
         return all((self.artist, self.date, self.venue_name, self.venue_address, self.event_url))
+
+
+class VerificationCleanup(BaseModel):
+    remaining_message_ids: list[int]
+    has_undeletable_messages: bool
 
 
 class EventDraft(BaseModel):
@@ -93,10 +115,21 @@ class EventDraft(BaseModel):
     image_file_id: str
     local_image_path: str
     status: DraftStatus = DraftStatus.CREATING
+    pending_preview: PreparedPreview | None = None
+    generation_request: PendingEvent | None = None
+    template: TemplateData | None = None
+    verified_message_id: int | None = None
+    verification_caption_text: str | None = None
+    verification_cleanup: VerificationCleanup | None = None
+    unconfirmed_preview_edits: dict[int, str] = Field(default_factory=dict)
     caption_text: str | None = None
     workflow_message_ids: list[int] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
+
+    @property
+    def verification_started(self) -> bool:
+        return self.verified_message_id is not None or self.status == DraftStatus.VERIFIED
 
 
 class StoredEntity(BaseModel):
@@ -111,6 +144,16 @@ class StoredEntity(BaseModel):
     user: dict[str, Any] | None = None
     language: str | None = None
     custom_emoji_id: str | None = None
+
+
+class PreparedPreview(BaseModel):
+    text: str
+    entities: list[StoredEntity]
+    message_id: int | None = None
+    manual: bool = False
+    allow_regeneration: bool = True
+    needs_correction: bool = False
+    needs_photo: bool = False
 
 
 class RichFragment(BaseModel):

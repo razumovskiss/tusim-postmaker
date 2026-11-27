@@ -69,7 +69,7 @@ class CodexExecClient(AgentClient):
         return await self._request(request, regenerate=True)
 
     async def _request(self, request: AgentRequest, *, regenerate: bool) -> AgentResult:
-        working_request = request
+        working_request = request.model_copy(update={"allow_external_research": False})
         retry_as_regeneration = regenerate
         for attempt in range(2):
             try:
@@ -79,7 +79,7 @@ class CodexExecClient(AgentClient):
                     result = result.model_copy(update={"artist": request.event.artist})
                 if description_repeats_schedule(result.description, request.event.date, request.event.time):
                     logger.warning("Codex description repeated schedule facts (attempt %s)", attempt + 1)
-                    working_request = request.model_copy(update={"previous_description": result.description})
+                    working_request = working_request.model_copy(update={"previous_description": result.description})
                     retry_as_regeneration = True
                     continue
                 return result

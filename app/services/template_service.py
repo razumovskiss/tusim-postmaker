@@ -16,6 +16,7 @@ from app.models import (
 )
 from app.services.entities import fragment_from_range, stored_entities
 from app.services.event_parser import DATE_RE, TIME_RE
+from app.services.post_builder import PostBuilder
 
 
 class TemplateCaptureError(ValueError):
@@ -40,7 +41,17 @@ class TemplateService:
     async def is_configured(self) -> bool:
         return await self.load() is not None
 
-    async def capture(self, text: str, entities: list[MessageEntity] | None) -> TemplateData:
+    async def capture(self, text: str, entities: list[MessageEntity] | None, *, caption_limit: int = 1024) -> TemplateData:
+        template = self.parse(text, entities)
+        if PostBuilder.minimum_caption_length(template) > caption_limit:
+            raise TemplateCaptureError(
+                f"Обязательные части шаблона и короткое описание не помещаются в лимит подписи ({caption_limit}).",
+            )
+        await self.save(template)
+        return template
+
+    @staticmethod
+    def parse(text: str, entities: list[MessageEntity] | None) -> TemplateData:
         if not text.strip():
             raise TemplateCaptureError("В пересланном посте нет текста или подписи.")
         source_entities = stored_entities(entities)
@@ -50,10 +61,16 @@ class TemplateService:
             raise TemplateCaptureError("В шаблоне должно быть хотя бы заголовок и строка с билетами.")
 
         header_start, header_end, header_text = nonempty[0]
-        ticket = next((line for line in nonempty if "билет" in line[2].casefold() and "здесь" in line[2].casefold()), None)
-        if ticket is None:
-            raise TemplateCaptureError("Не нашёл строку с билетами и словом «здесь».")
-        ticket_start, ticket_end, ticket_text = ticket
+        tickets = [
+            line for line in nonempty[1:]
+            if re.fullmatch(
+                r"[^\w]*билеты\s*(?:[:—–-]\s*|\s+)(?:(?:можно\s+)?купить\s+)?здесь[^\w]*",
+                line[2], re.IGNORECASE,
+            )
+        ]
+        if len(tickets) != 1:
+            raise TemplateCaptureError("В шаблоне нужна одна отдельная строка «Билеты здесь».")
+        ticket_start, ticket_end, ticket_text = tickets[0]
         link_match = re.search(r"здесь", ticket_text, re.IGNORECASE)
         if link_match is None:  # Kept for type narrowing; the condition above guarantees it.
             raise TemplateCaptureError("Не нашёл слово «здесь» в строке билетов.")
@@ -61,7 +78,10 @@ class TemplateService:
         footer_start = ticket_end
         while footer_start < len(text) and text[footer_start] in "\r\n":
             footer_start += 1
-        footer = fragment_from_range(text, source_entities, footer_start, len(text))
+        try:
+            footer = fragment_from_range(text, source_entities, footer_start, len(text), preserve_boundary=True)
+        except ValueError:
+            raise TemplateCaptureError("Граница нижнего блока пересекает неделимую Telegram-сущность.") from None
 
         city_match = re.search(r"\s+В\s+РОСТОВЕ-НА-ДОНУ!?\s*$", header_text, re.IGNORECASE)
         suffix = header_text[city_match.start() :].rstrip() if city_match else " В РОСТОВЕ-НА-ДОНУ!"
@@ -87,7 +107,7 @@ class TemplateService:
             ticket_start,
             ticket_start + link_match.start(),
         )
-        template = TemplateData(
+        return TemplateData(
             captured_at=datetime.now(timezone.utc),
             header=HeaderTemplate(
                 suffix=suffix,
@@ -103,8 +123,6 @@ class TemplateService:
             footer=footer,
             source_text=text,
         )
-        await self.save(template)
-        return template
 
     async def save(self, template: TemplateData) -> None:
         self._template_path.parent.mkdir(parents=True, exist_ok=True)

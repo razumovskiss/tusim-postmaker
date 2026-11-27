@@ -6,7 +6,7 @@ from aiogram.types import MessageEntity
 
 from app.models import StoredEntity
 from app.services.entities import utf16_length
-from app.services.template_service import TemplateService
+from app.services.template_service import TemplateCaptureError, TemplateService
 
 
 @pytest.mark.asyncio
@@ -33,3 +33,16 @@ async def test_template_capture_keeps_footer_and_custom_emoji(database, tmp_path
     ]
     assert template.tickets.link_text == "здесь"
     assert (tmp_path / "template.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_template_capture_rejects_an_impossible_caption_without_replacing_saved_template(database, tmp_path):
+    path = tmp_path / "template.json"
+    service = TemplateService(database, path)
+    prefix = "КОНЦЕРТ!\n\nБилеты здесь\n\n"
+    template = await service.capture(prefix + "🎸 Нижний блок", [])
+    # The input fits the Telegram caption limit by itself; the footer leaves no room for required facts and copy.
+    with pytest.raises(TemplateCaptureError, match="1024"):
+        await service.capture(prefix + "🎸" * 490, [])
+    assert await database.get_template() == template
+    assert type(template).model_validate_json(path.read_text(encoding="utf-8")) == template
