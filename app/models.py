@@ -27,6 +27,7 @@ class Venue(BaseModel):
 
 class ParsedCaption(BaseModel):
     raw_caption: str
+    suggested_url: str | None = None
     artist: str | None = None
     date: str | None = None
     invalid_date: bool = False
@@ -55,6 +56,8 @@ class PendingEvent(BaseModel):
     source_caption: str = ""
     artist: str | None = None
     date: str | None = None
+    previous_date: str | None = None
+    promo_code: str | None = None
     invalid_date: bool = False
     date_needs_confirmation: bool = False
     time_needs_confirmation: bool = False
@@ -98,6 +101,8 @@ class EventDraft(BaseModel):
     telegram_message_id: int | None = None
     artist: str
     date: str
+    previous_date: str | None = None
+    promo_code: str | None = None
     time: str
     venue_key: str | None = None
     venue_name: str

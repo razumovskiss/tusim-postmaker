@@ -81,6 +81,8 @@ class AiKeysClient(AgentClient):
                     raise AgentUnavailableError("API Keys For You request timed out", reason="api_timeout") from None
                 except aiohttp.ClientError:
                     raise AgentUnavailableError("API Keys For You connection failed", reason="api_network") from None
-                if not description_repeats_schedule(result.description, request.event.date, request.event.time):
+                if not description_repeats_schedule(
+                    result.description, request.event.date, request.event.time, request.event.previous_date,
+                ):
                     return result
         raise AgentResponseError("API Keys For You returned invalid structured data twice")

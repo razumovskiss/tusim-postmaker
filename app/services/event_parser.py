@@ -27,6 +27,7 @@ ADDRESS_LINE_RE = re.compile(
 )
 CAPTION_FIELD_RE = re.compile(r"^(?:артист|дата|время|начало|место|площадка)(?:\s+[^:—–-]+)?\s*[:—–-]", re.IGNORECASE)
 TIME_RE = re.compile(r"(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d(?!\d)")
+PROMO_CODE_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9][A-Za-zА-Яа-яЁё0-9_-]{0,63}")
 MONTHS = "января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря"
 WORD_DATE = rf"\d{{1,2}}\s*(?:{MONTHS})(?:\s+\d{{4}})?(?!\w)"
 NUMERIC_DATE = r"(?:\d{4}-\d{2}-\d{2}|\d{1,2}(?:[./-]\d{1,2}[./-]\d{2,4}|[/-]\d{1,2}|\.(?:0?[1-9]|1[0-2])))"
@@ -222,9 +223,22 @@ def caption_links(
         end = utf16_offset_to_python_index(text, entity.offset + entity.length)
         url = entity.url if entity.type == "text_link" else text[start:end]
         if url and URL_RE.fullmatch(url):
+            # Telegram may auto-link just the domain or the first part of a
+            # catalog slug. An explicit text_link always owns its destination.
+            visible = URL_RE.match(text, start)
+            if (visible and visible.end() > end and "?" not in text[start:end] and "#" not in text[start:end]
+                    and _WRAPPED_QTICKETS.fullmatch(visible[0])):
+                end = visible.end()
+                if entity.type == "url":
+                    url = visible[0]
             label = re.sub(r"^[^\w]+|[^\w]+$", "", text[start:end])
             line_start = text.rfind("\n", 0, start) + 1
             line_end = text.find("\n", end)
+            if entity.type == "text_link" and is_supported_source_url(url):
+                line = text[line_start:line_end if line_end != -1 else len(text)]
+                if re.fullmatch(r"[^\w]*билеты\s+здесь[^\w]*", line, re.IGNORECASE):
+                    links.append((url, (line_start, line_start + len(line))))
+                    continue
             outside = text[line_start:start] + text[end:line_end if line_end != -1 else len(text)]
             standalone = not any(char.isalnum() for char in outside)
             ticket_cta = standalone and is_supported_source_url(url) and TICKET_CTA_RE.match(label)
@@ -252,6 +266,82 @@ def choose_event_url(links: list[tuple[str, tuple[int, int] | None]]) -> str | N
     return candidates[0] if len(candidates) == 1 else None
 
 
+_WRAPPED_QTICKETS = re.compile(
+    r"(?<!\S)(?:[^\w\r\n]*билеты[ \t]*[:—–-]?[ \t]+)?"
+    r"(?P<link>https://(?:[a-z0-9-]+\.)?qtickets\.events/\s*[0-9]+"
+    r"(?:-\s*[a-z0-9_]+)+/?(?:[?#][^\s<>]*)?)[ \t]*\r?$", re.IGNORECASE | re.MULTILINE,
+)
+
+
+@dataclass(frozen=True)
+class TicketInput:
+    url: str | None
+    spans: list[tuple[int, int]]
+    suggested_url: str | None = None
+
+
+def ticket_input(text: str, entities: list[MessageEntity] | None = None) -> TicketInput:
+    links = caption_links(text, entities)
+    spans = [span for _, span in links if span is not None]
+    # A Telegram URL entity can stop at the domain or in the middle of the slug.
+    # Mask all fragments so that a trailing slug is never treated as an artist.
+    wrapped = [m for m in _WRAPPED_QTICKETS.finditer(text) if re.search(r"\s", m["link"])]
+    if not wrapped:
+        return TicketInput(choose_event_url(links), spans)
+    spans.extend(m.span() for m in wrapped)
+    if len(wrapped) != 1:
+        return TicketInput(None, spans)
+    match = wrapped[0]
+    suggestion = re.sub(r"\s+", "", match["link"])
+    hidden = {
+        entity.url for entity in entities or () if entity.type == "text_link" and entity.url
+        and URL_RE.fullmatch(entity.url) and is_event_source_url(entity.url)
+        and match.start("link") <= utf16_offset_to_python_index(text, entity.offset) < match.end("link")
+    }
+    intact = hidden | {
+        url for url, span in links
+        if is_event_source_url(url) and (not span or not match.start("link") <= span[0] < match.end("link"))
+    }
+    if intact:
+        # A link behind the broken label is already complete. Competing
+        # ticket destinations still require the editor to send just one.
+        if len(intact) == 1 and (hidden or suggestion in intact):
+            return TicketInput(next(iter(intact)), spans)
+        return TicketInput(None, spans)
+    if len(suggestion) <= 2048 and is_event_source_url(suggestion):
+        return TicketInput(None, spans, suggestion)
+    return TicketInput(None, spans)
+
+
+@dataclass(frozen=True)
+class Reschedule:
+    previous_date: str
+    date: str
+    time: str | None = None
+
+
+_DAY = rf"(?:{WORD_DATE}|{NUMERIC_DATE})"
+_MOVE_RE = re.compile(
+    rf"(?:(?:с\s+)?(?P<old>{_DAY})\s+)?(?:на|→)\s*(?P<new>{_DAY})"
+    rf"(?:[,\s]+(?:в\s+)?(?P<clock>{TIME_RE.pattern}))?", re.IGNORECASE,
+)
+
+
+def parse_reschedule(text: str, current_date: str, previous_date: str | None = None) -> Reschedule | None:
+    """One day denotes the old date. Only an explicit destination changes the current session."""
+    text = " ".join(text.split())
+    if move := _MOVE_RE.fullmatch(text):
+        old = move["old"] or previous_date or current_date
+        new, clock = move["new"], move["clock"]
+    elif DATE_RE.fullmatch(text):
+        old, new, clock = text, current_date, None
+    else:
+        return None
+    if not is_calendar_date(old) or not is_calendar_date(new) or same_event_date(old, new):
+        return None
+    return Reschedule(old, new, clock)
+
+
 class EventParser:
     def __init__(self, venues: VenueService, default_time: str = "19:00") -> None:
         self._venues = venues
@@ -261,8 +351,8 @@ class EventParser:
         self, caption: str | None, *, city: str | None = None, entities: list[MessageEntity] | None = None,
     ) -> ParsedCaption:
         raw = caption or ""
-        links = caption_links(raw, entities)
-        spans = [span for _, span in links if span is not None]
+        ticket = ticket_input(raw, entities)
+        spans = ticket.spans.copy()
         # Keep visible artist and venue names when they're clickable.
         caption_text = self._remove_spans(raw, spans)
         empty_link_lines = []
@@ -334,7 +424,7 @@ class EventParser:
         )
 
         return ParsedCaption(
-            raw_caption=raw.strip(),
+            raw_caption=self._remove_spans(raw, ticket.spans).strip() if ticket.suggested_url else raw.strip(),
             artist=artist,
             date=date if not invalid_date else None,
             invalid_date=invalid_date,
@@ -342,7 +432,8 @@ class EventParser:
             time=schedule.time or self._default_time,
             time_explicit=schedule.time is not None,
             time_needs_confirmation=schedule.needs_time,
-            event_url=choose_event_url(links),
+            event_url=ticket.url,
+            suggested_url=ticket.suggested_url,
             venue=venue,
             venue_address=None if address_needs_confirmation else address,
             address_needs_confirmation=address_needs_confirmation,

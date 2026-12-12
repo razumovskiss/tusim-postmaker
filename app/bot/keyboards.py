@@ -1,12 +1,19 @@
 from collections import Counter
 
-from aiogram.types import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from app.services.source_events import BLOCKED_SESSION_STATUSES, SourceEvent
 
 
-def poster_input() -> ForceReply:
-    return ForceReply(input_field_placeholder="Сообщение - ссылка+фотка")
+def with_cancel(
+    keyboard: InlineKeyboardMarkup | None = None, *, action: str = "source:cancel",
+) -> InlineKeyboardMarkup:
+    rows = keyboard.inline_keyboard if keyboard else []
+    if keyboard and any(button.callback_data == action for row in rows for button in row):
+        return keyboard
+    return InlineKeyboardMarkup(inline_keyboard=[
+        *rows, [InlineKeyboardButton(text="❌ Отмена", callback_data=action)],
+    ])
 
 
 def draft_keyboard(draft_id: str, *, allow_regeneration: bool = True) -> InlineKeyboardMarkup:
@@ -17,7 +24,7 @@ def draft_keyboard(draft_id: str, *, allow_regeneration: bool = True) -> InlineK
         inline_keyboard=[
             [InlineKeyboardButton(text="✅ Проверено", callback_data=f"verify:{draft_id}")],
             edit_row,
-            [InlineKeyboardButton(text="🗑 Удалить черновик", callback_data=f"delete:{draft_id}")],
+            [InlineKeyboardButton(text="❌ Отмена · удалить черновик", callback_data=f"delete:{draft_id}")],
         ]
     )
 
@@ -33,10 +40,9 @@ def delivery_retry_keyboard(
         action = InlineKeyboardButton(
             text="Повторить генерацию" if generation else "Повторить отправку", callback_data=f"deliver:{draft_id}",
         )
-    rows = [[action]]
-    if generation or correction or needs_photo:
-        rows.append([InlineKeyboardButton(text="🗑 Удалить черновик", callback_data=f"delete:{draft_id}")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [action], [InlineKeyboardButton(text="❌ Отмена · удалить черновик", callback_data=f"discard_pending:{draft_id}")],
+    ])
 
 
 def verification_retry_keyboard(draft_id: str) -> InlineKeyboardMarkup:
@@ -101,6 +107,35 @@ def source_artist_keyboard() -> InlineKeyboardMarkup:
     return keyboard
 
 
+DEFAULT_PROMO = "TUSIM"
+
+
+def suggested_url_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Использовать эту ссылку", callback_data="source:accept_url")],
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="source:cancel")],
+    ])
+
+
+def source_retry_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Повторить загрузку", callback_data="source:retry_url")],
+    ])
+
+
+def event_option_keyboard(*, promo: bool, enabled: bool) -> InlineKeyboardMarkup:
+    rows = []
+    if promo:
+        rows.append([InlineKeyboardButton(text=DEFAULT_PROMO, callback_data="source:promo:default")])
+    if enabled:
+        rows.append([InlineKeyboardButton(
+            text="Убрать промокод" if promo else "Убрать перенос",
+            callback_data="source:promo:clear" if promo else "source:reschedule:clear",
+        )])
+    rows.append([InlineKeyboardButton(text="Назад", callback_data="source:options:back")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def source_confirmation_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -112,6 +147,10 @@ def source_confirmation_keyboard() -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(text="📍 Место", callback_data="source:edit:venue"),
                 InlineKeyboardButton(text="Адрес", callback_data="source:edit:address"),
+            ],
+            [
+                InlineKeyboardButton(text="🗓 Перенос", callback_data="source:edit:reschedule"),
+                InlineKeyboardButton(text="🏷 Промокод", callback_data="source:edit:promo"),
             ],
             [InlineKeyboardButton(text="❌ Отмена", callback_data="source:cancel")],
         ]

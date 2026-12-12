@@ -217,16 +217,17 @@ def test_allows_description_without_schedule_repetition():
 
 
 @pytest.mark.asyncio
-async def test_schedule_repetition_is_regenerated(monkeypatch, tmp_path, valid_description):
+@pytest.mark.parametrize("repeat", ["15 октября концерт начнётся в 19:00!", "Концерт перенесли с 3 мая."])
+async def test_schedule_repetition_is_regenerated(monkeypatch, tmp_path, valid_description, repeat):
     calls: list[tuple[str | None, bool]] = []
     client = CodexExecClient(project_dir=tmp_path, runtime_dir=tmp_path, model=None, timeout_seconds=10)
     event = PendingEvent(
         telegram_user_id=1, telegram_message_id=1, photo_file_id="test", local_image_path="test.jpg",
-        artist="Артист", date="15 октября 2026", time="19:00",
+        artist="Артист", date="15 октября 2026", previous_date="3 мая", time="19:00",
         venue_name="Площадка", venue_address="Адрес", event_url="https://example.com/event",
     )
 
-    invalid_description = "15 октября концерт начнётся в 19:00! " + valid_description
+    invalid_description = repeat + " " + valid_description
 
     async def fake_run(request, *, regenerate):
         calls.append((request.previous_description, regenerate))

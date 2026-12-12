@@ -13,7 +13,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.methods import (
     AnswerCallbackQuery, DeleteMessages, EditMessageCaption, EditMessageReplyMarkup, EditMessageText, SendMessage, SendPhoto,
 )
-from aiogram.types import FSInputFile, ForceReply, InlineKeyboardMarkup, Message, Update
+from aiogram.types import FSInputFile, InlineKeyboardMarkup, Message, Update
 from aiohttp import ClientResponseError, RequestInfo
 from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
@@ -23,6 +23,7 @@ from app.agent.client import AgentResponseError
 from app.bot.handlers import DELIVERY_RETRY_TEXT, build_router
 from app.bot.states import EventStates
 from app.models import DraftStatus, ParsedCaption, PendingEvent, RichFragment, StoredEntity, TemplateData, Venue
+from app.services.active_operations import ActiveOperations
 from app.services.entities import utf16_length
 from app.services.generation_queue import GenerationQueue
 from app.services.event_enrichment import EventEnrichmentService
@@ -49,14 +50,14 @@ class DraftChat:
             regenerate_description=AsyncMock(return_value=result.model_copy(update={"description": "Другой вариант."})),
         )
         services = SimpleNamespace(
-            database=database, agent=self.agent, queue=GenerationQueue(), builder=PostBuilder(),
+            database=database, agent=self.agent, queue=GenerationQueue(), builder=PostBuilder(), operations=ActiveOperations(),
             settings=SimpleNamespace(allowed_telegram_user_id=1, caption_limit=1024, root_dir=tmp_path,
                                      default_time="19:00"),
             templates=SimpleNamespace(
                 load=AsyncMock(return_value=TemplateData(captured_at=datetime.now(timezone.utc))),
                 is_configured=AsyncMock(return_value=True),
             ),
-            images=SimpleNamespace(save_photo=AsyncMock(return_value=tmp_path / "poster.jpg")),
+            images=SimpleNamespace(save_photo=AsyncMock(return_value=tmp_path / "poster.jpg"), delete_photo=Mock()),
             parser=SimpleNamespace(parse=AsyncMock(return_value=ParsedCaption(
                 raw_caption="", artist="Артист", date="21 ноября", event_url="https://example.com/event",
                 venue=Venue(key="club", name="Клуб", address="Улица, 1"),
@@ -571,6 +572,7 @@ async def test_artist_edit_checks_source_again_and_replacement_discards_previous
     assert "Группа Б" in chat.outgoing[-1][1].text
     await chat.click(chat.outgoing[-1][0], "source:change_url")
     await chat.reply(12, corrected)
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
     assert isinstance(chat.outgoing[-1][1], SendPhoto)
     assert "Время: 19:00" in chat.outgoing[-1][1].caption
 
@@ -768,6 +770,7 @@ async def test_source_page_uses_only_complete_http_body(chat, monkeypatch, venue
     if truncated:
         assert date_prompt.text == "Какая дата мероприятия?"
         await chat.reply(11, "22 ноября", prompt_id=date_prompt_id)
+        await chat.click(chat.outgoing[-1][0], "source:confirm")
         expected_date = "22 ноября"
     else:
         assert "Дата: 23 ноября" in date_prompt.text
@@ -832,7 +835,9 @@ async def test_undelivered_chooser_preserves_observed_status_check_in_link_retry
         assert isinstance(result, SendMessage) and "Не удалось проверить событие" in result.text
         chat.agent.generate_event_post.assert_not_awaited()
     else:
-        assert isinstance(result, SendPhoto) and "Дата: 21 ноября" in result.caption
+        await chat.click(chat.outgoing[-1][0], "source:confirm")
+        preview = chat.outgoing[-1][1]
+        assert isinstance(preview, SendPhoto) and "Дата: 21 ноября" in preview.caption
 
 
 @pytest.mark.asyncio
@@ -861,7 +866,8 @@ async def test_undelivered_source_clarification_preserves_negative_evidence_duri
     await chat.reply(12, url, prompt_id=link_prompt_id)
     result = chat.outgoing[-1][1]
     if unverified == "local_city":
-        assert isinstance(result, SendPhoto)
+        await chat.click(chat.outgoing[-1][0], "source:confirm")
+        assert isinstance(chat.outgoing[-1][1], SendPhoto)
         return
 
     assert isinstance(result, SendMessage) and "Не удалось проверить событие" in result.text
@@ -971,8 +977,11 @@ async def test_saving_venue_twice_after_telegram_failure_keeps_one_row(chat, ven
 
     chat.before_request.side_effect = reject_ack_and_status
     await chat.click(save_card_id, "venue:save")
+    confirm_card_id = chat.outgoing[-1][0]
+    await chat.click(confirm_card_id, "source:confirm")
     chat.agent.generate_event_post.assert_not_awaited()
     await chat.click(save_card_id, "venue:save")
+    await chat.click(confirm_card_id, "source:confirm")
     assert [(venue.name, venue.address) for venue in await venue_service.for_city("Иркутск").list_venues()] == [
         ("Зал А", "Улица А, 1"),
     ]
@@ -994,6 +1003,7 @@ async def test_open_posters_reuse_the_same_saved_venue(chat, venue_service):
     await chat.reply(13, "Улица А, 1", prompt_id=second_prompt)
     second_save = chat.outgoing[-1][0]
     await asyncio.gather(chat.click(first_save, "venue:save"), chat.click(second_save, "venue:save"))
+    await asyncio.gather(*(chat.click(mid, "source:confirm") for mid, _ in chat.outgoing[-2:]))
     saved, = await venue_service.for_city("Иркутск").list_venues()
     assert (saved.name, saved.address) == ("Зал А", "Улица А, 1")
     assert chat.agent.generate_event_post.await_count == 2
@@ -1081,10 +1091,10 @@ async def test_reply_retry_restores_card_after_failed_initial_inline_send(chat):
     chat.before_request.side_effect = fail_inline_send
     await chat.send_poster()
     failed_card_id, notice = chat.outgoing[-1]
-    assert isinstance(notice.reply_markup, ForceReply) and "/retry_request" in notice.text
+    assert notice.reply_markup is None and "/retry_request" in notice.text
     await chat.reply(11, "/retry_request", prompt_id=failed_card_id)
     second_failure_id, second_notice = chat.outgoing[-1]
-    assert "то же сообщение" in second_notice.text
+    assert "Повтори /retry_request" in second_notice.text
     chat.before_request.side_effect = None
     await chat.reply(12, "/retry_request", prompt_id=failed_card_id)
     card_id, card = chat.outgoing[-1]
@@ -1130,7 +1140,7 @@ async def test_failed_recheck_only_preserves_recovery_for_unchanged_card(chat, c
     if isinstance(card.reply_markup, InlineKeyboardMarkup):
         await chat.click(card_id, "source:confirm")
     if cancelled_on_recheck:
-        assert "Ответь командой /retry_request" in card.text
+        assert "Нет карточки для повторной отправки" in card.text
         chat.agent.generate_event_post.assert_not_awaited()
     else:
         assert isinstance(chat.outgoing[-1][1], SendPhoto)
@@ -1194,7 +1204,7 @@ async def test_yandex_public_schedule_routes_to_choice_or_manual_date(chat, venu
     await chat.send(10, photo=photo)
     if title_date:
         markup = chat.preview_keyboard(chat.outgoing[-1][0])
-        assert [row[0].text for row in markup.inline_keyboard] == ["1 декабря · 18:00", "1 декабря · 21:00"]
+        assert [row[0].text for row in markup.inline_keyboard] == ["1 декабря · 18:00", "1 декабря · 21:00", "❌ Отмена"]
     else:
         assert chat.outgoing[-1][1].text == "Какая дата мероприятия?"
     chat.agent.generate_event_post.assert_not_awaited()
@@ -1218,7 +1228,7 @@ async def test_yandex_asks_for_time_after_selecting_venue_without_linked_showtim
     photo = [{"file_id": "file", "file_unique_id": "unique", "width": 1, "height": 1}]
     await chat.send(10, photo=photo)
     markup = chat.preview_keyboard(chat.outgoing[-1][0])
-    assert [row[0].text for row in markup.inline_keyboard] == ["1 декабря · Зал А", "1 декабря · Зал Б"]
+    assert [row[0].text for row in markup.inline_keyboard] == ["1 декабря · Зал А", "1 декабря · Зал Б", "❌ Отмена"]
     card_id = chat.outgoing[-1][0]
 
     async def lose_button_removal_reply(method):
@@ -1422,7 +1432,7 @@ async def test_edit_reply_updates_the_draft_named_by_its_prompt(chat, database):
 
     await chat.click(20, f"edit:{draft_a.id}")
     prompt_a, invitation = chat.outgoing[-1]
-    assert isinstance(invitation.reply_markup, ForceReply)
+    assert invitation.reply_markup.inline_keyboard[-1][0].callback_data == f"cancel_edit:{draft_a.id}"
     await chat.click(21, f"edit:{draft_b.id}")
     prompt_b, _ = chat.outgoing[-1]
 
@@ -1495,7 +1505,8 @@ async def test_manual_edit_requires_ticket_correction_before_preview(chat, datab
     assert not any(isinstance(method, SendPhoto) for method in chat.requests)
     assert (await database.get_draft(draft.id)).caption_text is None
     correction_id, correction = chat.outgoing[-1]
-    assert "одну строку с билетами" in correction.text and isinstance(correction.reply_markup, ForceReply)
+    assert "одну строку с билетами" in correction.text
+    assert correction.reply_markup.inline_keyboard[-1][0].callback_data == f"cancel_edit:{draft.id}"
     assert await database.draft_for_edit_prompt(42, correction_id) == draft.id
 
     fixed = original.replace("Билеты здесь", "Билеты можно купить здесь")
@@ -1615,7 +1626,8 @@ async def test_long_caption_opens_actionable_manual_reply(chat):
     await chat.send_poster()
     await chat.click(chat.outgoing[-1][0], "source:confirm")
     _, prompt = chat.outgoing[-1]
-    assert "Пост слишком длинный" in prompt.text and isinstance(prompt.reply_markup, ForceReply)
+    assert "Пост слишком длинный" in prompt.text
+    assert prompt.reply_markup.inline_keyboard[-1][0].callback_data.startswith("cancel_edit:")
     await chat.reply(11, "Артист в Иркутске\n\nКороткое описание.\n\nБилеты здесь")
     assert any(isinstance(method, SendPhoto) for _, method in chat.outgoing)
 
@@ -1686,7 +1698,7 @@ async def test_rejected_manual_caption_stays_editable(chat, database, has_previe
     rejected = "Артист в Иркутске\n\nНовый текст.\n\nБилеты здесь"
     await chat.reply(30, rejected)
     rejection_prompt, notice = chat.outgoing[-1]
-    assert isinstance(notice.reply_markup, ForceReply)
+    assert notice.reply_markup.inline_keyboard[-1][0].callback_data == f"cancel_edit:{draft_id}"
     draft = await database.get_draft(draft_id)
     assert draft.pending_preview.text == rejected and draft.pending_preview.needs_correction
     if has_preview:
@@ -1710,7 +1722,7 @@ async def test_failed_first_generation_can_be_deleted_from_retry_card(chat, data
     (draft_id, _), = await database.pending_deliveries(42)
     card_id, card = chat.outgoing[-1]
     action = card.reply_markup.inline_keyboard[-1][0].callback_data
-    assert action == f"delete:{draft_id}"
+    assert action == f"discard_pending:{draft_id}"
     await chat.click(card_id, action)
     assert await database.get_draft(draft_id) is None
     assert not any(isinstance(method, SendPhoto) for method in chat.requests)
@@ -2062,7 +2074,8 @@ async def test_effective_event_cannot_match_blocked_sibling_after_selection_or_e
         await chat.reply(11, "21 ноября, 19:00")
 
     blocked_prompt = chat.outgoing[-1][1]
-    assert isinstance(blocked_prompt.reply_markup, ForceReply) and "недоступным сеансом" in blocked_prompt.text
+    assert "недоступным сеансом" in blocked_prompt.text
+    assert blocked_prompt.reply_markup.inline_keyboard[-1][0].callback_data == "source:cancel"
     chat.agent.generate_event_post.assert_not_awaited()
 
     await chat.reply(12, "22 ноября, 19:00")
@@ -2368,6 +2381,7 @@ async def test_explicit_spoken_or_malformed_clock_is_never_defaulted_or_used_as_
         assert "Пришли точное время" in chat.outgoing[-1][1].text
         chat.agent.generate_event_post.assert_not_awaited()
         await chat.reply(11, "20:00")
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
     preview = chat.outgoing[-1][1]
     assert isinstance(preview, SendPhoto) and f"Время: {expected_time or '20:00'}" in preview.caption
     assert chat.agent.generate_event_post.call_args.args[0].event.artist == "Артист"
@@ -2383,6 +2397,7 @@ async def test_time_prompt_accepts_a_named_clock_without_changing_earlier_facts(
     await chat.send_poster(caption=f"Полночь\nКлуб\n21 ноября, в 25:00\n{url}")
     assert "Пришли точное время" in chat.outgoing[-1][1].text
     await chat.reply(11, answer)
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
     preview = chat.outgoing[-1][1]
     assert isinstance(preview, SendPhoto)
     assert f"Время: {time}" in preview.caption and "Дата: 21 ноября" in preview.caption
@@ -2419,6 +2434,7 @@ async def test_address_label_accepts_a_compact_address_without_altering_followin
     await chat.database.insert_city_venue("Иркутск", Venue(key="club", name="Клуб", address="Садовая 1"))
     chat.services.sources.fetch.side_effect = SourcePageError("offline")
     await chat.send_poster(caption=f"Артист\nАдрес:\n{address}\n21 ноября, 20:00\nКлуб\nhttps://qtickets.ru/event/test")
+    await chat.click(chat.outgoing[-1][0], "source:confirm")
     preview = chat.outgoing[-1][1]
     assert isinstance(preview, SendPhoto)
     assert f"Адрес площадки: {address}" in preview.caption and "Время: 20:00" in preview.caption

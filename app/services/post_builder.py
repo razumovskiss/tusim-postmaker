@@ -9,10 +9,24 @@ from app.agent.schemas import MIN_DESCRIPTION_WORDS
 from app.models import DEFAULT_CITY, EventDraft, RichFragment, StoredEntity, TemplateData
 from app.services.entities import rebase_entities, telegram_entities, utf16_length
 from app.services.event_address import city_display_name, city_key, normalize_venue_key, same_venue_address
-from app.services.source_events import same_event_date
+from app.services.event_parser import NUMERIC_DATE, PROMO_CODE_RE, WORD_DATE
+from app.services.source_events import is_calendar_date, same_event_date
 
 
 INFO_LABELS = ("Дата", "Время", "Место", "Адрес площадки")
+RESCHEDULE_TITLE = "ПЕРЕНОС МЕРОПРИЯТИЯ"
+PROMO_PREFIX = "Используй промокод"
+DATE_PAIR = re.compile(rf"({WORD_DATE}|{NUMERIC_DATE}) +({WORD_DATE}|{NUMERIC_DATE})", re.IGNORECASE)
+
+
+def _rescheduled_dates(value: str) -> tuple[str, str] | None:
+    pair = DATE_PAIR.fullmatch(value)
+    if not pair:
+        return None
+    old, new = pair.groups()
+    if not is_calendar_date(old) or not is_calendar_date(new) or same_event_date(old, new):
+        return None
+    return old, new
 
 
 def _info_prefix(label: str) -> RichFragment:
@@ -72,6 +86,11 @@ class _Composer:
     def append_fragment(self, fragment: RichFragment) -> int:
         return self.append(fragment.text, fragment.entities)
 
+    def styled(self, text: str, style: str) -> None:
+        if text:
+            start = self.append(text)
+            self.entities.append(StoredEntity(type=style, offset=start, length=utf16_length(text)))
+
 
 class PostBuilder:
     def __init__(self, caption_limit: int = 1024) -> None:
@@ -109,10 +128,18 @@ class PostBuilder:
                     entity.model_copy(update={"offset": header_start, "length": utf16_length(header_text)})
                 )
 
+        if draft.previous_date:
+            composer.append("\n")
+            composer.styled(RESCHEDULE_TITLE, "bold")
         composer.append("\n\n")
         values = (draft.date, draft.time, draft.venue_name, draft.venue_address)
         for label, value in zip(INFO_LABELS, values):
-            self._append_info(composer, _info_prefix(label), value)
+            composer.append_fragment(_info_prefix(label))
+            if label == "Дата" and draft.previous_date:
+                composer.styled(draft.previous_date, "strikethrough")
+                composer.append(" ")
+            composer.styled(value, "bold")
+            composer.append("\n")
         composer.append("\n")
         composer.append(_description_with_exclamation(draft.description))
         composer.append("\n\n")
@@ -122,6 +149,8 @@ class PostBuilder:
             StoredEntity(type="text_link", offset=ticket_start, length=utf16_length(template.tickets.link_text), url=draft.event_url)
         )
         composer.append(template.tickets.after_link)
+        if draft.promo_code:
+            composer.append(f"\n{PROMO_PREFIX} «{draft.promo_code}»")
         if template.footer.text:
             composer.append("\n\n")
             composer.append_fragment(template.footer)
@@ -133,7 +162,7 @@ class PostBuilder:
 
     def parse_manual_caption(self, text: str, draft: EventDraft, template: TemplateData) -> ManualCaption | None:
         try:
-            ticket_index, _ = self._manual_ticket_layout(text, template)
+            ticket_index, footer_start = self._manual_ticket_layout(text, template)
         except TicketLineError:
             return None
         ticket_line_start = text.rfind("\n", 0, ticket_index) + 1
@@ -144,11 +173,12 @@ class PostBuilder:
         info, info_separator, description = body.partition("\n\n")
         prefix = template.header.prefix.text
         suffix = _header_suffix(draft, template)
-        if not separator or not info_separator or "\n" in header:
+        title, _, notice = header.partition("\n")
+        if not separator or not info_separator or notice not in ("", RESCHEDULE_TITLE):
             return None
-        if not header.startswith(prefix) or not header.endswith(suffix):
+        if not title.startswith(prefix) or not title.endswith(suffix):
             return None
-        artist = header.removeprefix(prefix).removesuffix(suffix).strip()
+        artist = title.removeprefix(prefix).removesuffix(suffix).strip()
         description_lines = description.splitlines()
         if not artist or not description_lines or any(not line.strip() for line in description_lines):
             return None
@@ -163,8 +193,18 @@ class PostBuilder:
                 return None
             values.append(value.strip())
         date, time, venue_name, venue_address = values
+        previous_date = None
+        if notice:
+            dates = _rescheduled_dates(date)
+            if not dates:
+                return None
+            previous_date, date = dates
+        promo = re.search(
+            rf"\n{PROMO_PREFIX} «({PROMO_CODE_RE.pattern})»(?:\n|$)", text[ticket_index:footer_start],
+        )
         facts = {
             "artist": artist, "date": date, "time": time, "venue_name": venue_name,
+            "previous_date": previous_date, "promo_code": promo[1] if promo else None,
             "venue_address": venue_address, "description": description.strip(),
         }
         if (normalize_venue_key(artist) != normalize_venue_key(draft.artist)
@@ -182,14 +222,6 @@ class PostBuilder:
             raise CaptionTooLongError(f"Caption exceeds Telegram's {self._caption_limit}-unit limit")
         entities = self.reapply_known_entities(text, caption.event, template)
         return BuiltPost(text, entities)
-
-    @staticmethod
-    def _append_info(composer: _Composer, prefix: RichFragment, value: str) -> None:
-        composer.append_fragment(prefix)
-        start = composer.append(value)
-        if value:
-            composer.entities.append(StoredEntity(type="bold", offset=start, length=utf16_length(value)))
-        composer.append("\n")
 
     @staticmethod
     def _manual_ticket_layout(text: str, template: TemplateData) -> tuple[int, int]:
@@ -230,6 +262,12 @@ class PostBuilder:
         # Restore value formatting in the information block after manual edits.
         # Stop before the description/footer so their contents stay untouched.
         cursor = header_end + 1
+        rescheduled = text.startswith(RESCHEDULE_TITLE + "\n", cursor)
+        if rescheduled:
+            entities.append(StoredEntity(
+                type="bold", offset=utf16_length(text[:cursor]), length=utf16_length(RESCHEDULE_TITLE),
+            ))
+            cursor += len(RESCHEDULE_TITLE) + 1
         info_started = False
         for line in text[cursor:].splitlines(keepends=True):
             content = line.rstrip("\r\n")
@@ -242,6 +280,16 @@ class PostBuilder:
             info_started = True
             value_start = cursor + match.start(2)
             value = match.group(2).rstrip()
+            if rescheduled and match.group(1) == "Дата":
+                dates = _rescheduled_dates(value)
+                if not dates:
+                    raise TicketLineError("Для переноса укажи разные старую и новую даты через пробел.")
+                old, new = dates
+                entities.append(StoredEntity(
+                    type="strikethrough", offset=utf16_length(text[:value_start]), length=utf16_length(old),
+                ))
+                value_start += len(value) - len(new)
+                value = new
             entities.append(StoredEntity(type="bold", offset=utf16_length(text[:value_start]), length=utf16_length(value)))
             cursor += len(line)
         if template.footer.text:

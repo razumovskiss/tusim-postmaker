@@ -54,6 +54,7 @@ class Database:
                 id TEXT PRIMARY KEY, telegram_user_id INTEGER NOT NULL,
                 telegram_message_id INTEGER, artist TEXT NOT NULL,
                 date_display TEXT NOT NULL, time_display TEXT NOT NULL,
+                previous_date TEXT, promo_code TEXT,
                 venue_key TEXT, venue_name TEXT NOT NULL, venue_address TEXT NOT NULL,
                 event_url TEXT NOT NULL, source_url TEXT, source_provider TEXT,
                 source_description TEXT, source_fetched_at TEXT,
@@ -97,6 +98,8 @@ class Database:
         )
         columns = {row[1] for row in await (await self.connection.execute("PRAGMA table_info(drafts)")).fetchall()}
         migrations = {
+            "previous_date": "ALTER TABLE drafts ADD COLUMN previous_date TEXT",
+            "promo_code": "ALTER TABLE drafts ADD COLUMN promo_code TEXT",
             "city": "ALTER TABLE drafts ADD COLUMN city TEXT NOT NULL DEFAULT 'Ростов-на-Дону'",
             "source_provider": "ALTER TABLE drafts ADD COLUMN source_provider TEXT",
             "source_description": "ALTER TABLE drafts ADD COLUMN source_description TEXT",
@@ -275,6 +278,12 @@ class Database:
             row = await cursor.fetchone()
         return row["request_id"] if row else None
 
+    async def open_request_ids(self, user_id: int) -> list[int]:
+        async with self.connection.execute(
+            "SELECT DISTINCT request_id FROM request_prompts WHERE user_id=?", (user_id,),
+        ) as cursor:
+            return [row["request_id"] for row in await cursor.fetchall()]
+
     async def forget_request_prompts(self, user_id: int, request_id: int) -> None:
         await self.connection.execute(
             "DELETE FROM request_prompts WHERE user_id=? AND request_id=?", (user_id, request_id)
@@ -393,6 +402,7 @@ class Database:
             id=str(uuid.uuid4()), telegram_user_id=pending.telegram_user_id,
             telegram_message_id=pending.telegram_message_id, city=pending.city, artist=pending.artist or "",
             date=pending.date or "", time=pending.time, venue_key=pending.venue_key,
+            previous_date=pending.previous_date, promo_code=pending.promo_code,
             venue_name=pending.venue_name or "", venue_address=pending.venue_address or "",
             event_url=pending.event_url or "", source_url=pending.source_url,
             source_provider=pending.source_provider, source_description=pending.source_description,
@@ -406,9 +416,23 @@ class Database:
             created_at=now, updated_at=now,
         )
         await self.connection.execute(
-            """INSERT INTO drafts (id,telegram_user_id,telegram_message_id,city,artist,date_display,time_display,venue_key,venue_name,venue_address,event_url,source_url,source_provider,source_description,source_fetched_at,source_fields_json,description,age_restriction,extra_info,agent_warnings_json,image_file_id,local_image_path,status,caption_text,workflow_message_ids_json,created_at,updated_at,generation_request_json,template_json)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (draft.id,draft.telegram_user_id,draft.telegram_message_id,draft.city,draft.artist,draft.date,draft.time,draft.venue_key,draft.venue_name,draft.venue_address,draft.event_url,draft.source_url,draft.source_provider,draft.source_description,draft.source_fetched_at.isoformat() if draft.source_fetched_at else None,json.dumps(draft.source_fields,ensure_ascii=False),draft.description,draft.age_restriction,draft.extra_info,json.dumps(draft.agent_warnings,ensure_ascii=False),draft.image_file_id,draft.local_image_path,draft.status.value,None,json.dumps(draft.workflow_message_ids),draft.created_at.isoformat(),draft.updated_at.isoformat(),pending.model_dump_json() if generation_template is not None else None,generation_template.model_dump_json() if generation_template is not None else None),
+            """INSERT INTO drafts (
+                id, telegram_user_id, telegram_message_id, city, artist, date_display, time_display,
+                previous_date, promo_code, venue_key, venue_name, venue_address, event_url, source_url,
+                source_provider, source_description, source_fetched_at, source_fields_json, description,
+                age_restriction, extra_info, agent_warnings_json, image_file_id, local_image_path,
+                status, workflow_message_ids_json, created_at, updated_at, generation_request_json, template_json
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (draft.id, draft.telegram_user_id, draft.telegram_message_id, draft.city, draft.artist, draft.date, draft.time,
+             draft.previous_date, draft.promo_code, draft.venue_key, draft.venue_name, draft.venue_address,
+             draft.event_url, draft.source_url, draft.source_provider, draft.source_description,
+             draft.source_fetched_at.isoformat() if draft.source_fetched_at else None,
+             json.dumps(draft.source_fields, ensure_ascii=False), draft.description, draft.age_restriction,
+             draft.extra_info, json.dumps(draft.agent_warnings, ensure_ascii=False), draft.image_file_id,
+             draft.local_image_path, draft.status.value, json.dumps(draft.workflow_message_ids),
+             draft.created_at.isoformat(), draft.updated_at.isoformat(),
+             pending.model_dump_json() if generation_template is not None else None,
+             generation_template.model_dump_json() if generation_template is not None else None),
         )
         await self.connection.commit()
         return draft
@@ -428,6 +452,7 @@ class Database:
             unconfirmed_preview_edits=json.loads(row["unconfirmed_preview_edits_json"]),
             pending_preview=PreparedPreview.model_validate_json(preview) if preview else None,
             generation_request=PendingEvent.model_validate_json(request) if request else None,
+            previous_date=row["previous_date"], promo_code=row["promo_code"],
             template=TemplateData.model_validate_json(template) if template else None,
             id=row["id"], telegram_user_id=row["telegram_user_id"], telegram_message_id=row["telegram_message_id"], city=row["city"], artist=row["artist"], date=row["date_display"], time=row["time_display"], venue_key=row["venue_key"], venue_name=row["venue_name"], venue_address=row["venue_address"], event_url=row["event_url"], source_url=row["source_url"], source_provider=row["source_provider"], source_description=row["source_description"], source_fetched_at=datetime.fromisoformat(row["source_fetched_at"]) if row["source_fetched_at"] else None, source_fields=json.loads(row["source_fields_json"] or "[]"), description=row["description"], age_restriction=row["age_restriction"], extra_info=row["extra_info"], agent_warnings=json.loads(row["agent_warnings_json"]), image_file_id=row["image_file_id"], local_image_path=row["local_image_path"], status=DraftStatus(row["status"]), caption_text=row["caption_text"], workflow_message_ids=json.loads(row["workflow_message_ids_json"] or "[]"), created_at=datetime.fromisoformat(row["created_at"]), updated_at=datetime.fromisoformat(row["updated_at"]),
         )
@@ -438,6 +463,30 @@ class Database:
             (message_id, draft_id),
         )
         await self.connection.commit()
+
+    async def cancel_draft_edit_prompt(self, draft_id: str, user_id: int, message_id: int) -> bool:
+        """Close the current invitation under the caller's draft lock, keeping any prepared preview."""
+        async with self.connection.execute(
+            """UPDATE drafts SET edit_prompt_message_id=NULL
+            WHERE id=? AND telegram_user_id=? AND edit_prompt_message_id=?
+            AND verified_message_id IS NULL AND status NOT IN (?,?)""",
+            (draft_id, user_id, message_id, DraftStatus.VERIFIED.value, DraftStatus.DELETING.value),
+        ) as cursor:
+            cancelled = cursor.rowcount == 1
+        await self.connection.commit()
+        return cancelled
+
+    async def draft_edit_prompts(self, user_id: int, *, photo: bool) -> list[tuple[int, int, str, str]]:
+        async with self.connection.execute(
+            """SELECT COALESCE(telegram_message_id, edit_prompt_message_id) AS sort_id,
+                      edit_prompt_message_id, artist, date_display
+            FROM drafts WHERE telegram_user_id=? AND edit_prompt_message_id IS NOT NULL
+            AND verified_message_id IS NULL AND status NOT IN (?,?)
+            AND COALESCE(json_extract(pending_preview_json, '$.needs_photo'), 0)=?""",
+            (user_id, DraftStatus.VERIFIED.value, DraftStatus.DELETING.value, photo),
+        ) as cursor:
+            return [(row["sort_id"], row["edit_prompt_message_id"], row["artist"], row["date_display"])
+                    for row in await cursor.fetchall()]
 
     async def draft_for_edit_prompt(self, user_id: int, message_id: int, *, photo: bool = False) -> str | None:
         async with self.connection.execute(

@@ -6,12 +6,13 @@ import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 from aiogram.methods import AnswerCallbackQuery, DeleteMessages, EditMessageReplyMarkup, EditMessageText, SendMessage
-from aiogram.types import ForceReply, InlineKeyboardMarkup, Message, ReplyKeyboardRemove, Update
+from aiogram.types import InlineKeyboardMarkup, Message, Update
 
 from app.bot.handlers import _answer_for_event, _answer_for_pending, _store_pending, build_router
 from app.bot.keyboards import source_confirmation_keyboard
 from app.bot.states import EventStates
 from app.models import PendingEvent
+from app.services.active_operations import ActiveOperations
 from app.services.image_service import ImageService
 from app.services.source_events import SourceEvent, SourceSessionUnavailable
 
@@ -25,7 +26,7 @@ async def test_reply_ui_and_prompt_routing(kind):
     )
     calls = []
     async def send(text, **kwargs):
-        calls.append(("send", kwargs["reply_markup"]))
+        calls.append(("send", kwargs.get("reply_markup")))
         return sent
     sent = SimpleNamespace(message_id=20, edit_reply_markup=AsyncMock(
         side_effect=AssertionError("Buttons must be included in the initial send")
@@ -43,8 +44,10 @@ async def test_reply_ui_and_prompt_routing(kind):
     assert pending.workflow_message_ids == [20]
     if kind == "confirmation":
         assert calls == [("send", keyboard)]
+    elif kind == "question":
+        assert calls[0][1].inline_keyboard[-1][0].callback_data == "source:cancel"
     else:
-        assert isinstance(calls[0][1], ForceReply if kind == "question" else ReplyKeyboardRemove)
+        assert calls == [("send", None)]
     sent.edit_reply_markup.assert_not_awaited()
     message.answer.assert_awaited_once()
 
@@ -138,7 +141,7 @@ async def test_cancel_removes_only_selected_request_and_rejects_old_card(databas
     assert len(requests) == 1 and isinstance(requests[0], AnswerCallbackQuery) and requests[0].show_alert
     await dispatcher.feed_update(bot, update(5, message={**message, "message_id": 22, "from": user, "text": "/start"}))
     assert isinstance(requests[-1], SendMessage)
-    assert requests[-1].reply_markup.input_field_placeholder == "Сообщение - ссылка+фотка"
+    assert requests[-1].reply_markup is None
     await dispatcher.storage.close()
     await bot.session.close()
 
@@ -158,7 +161,7 @@ async def test_stale_session_waits_for_an_explicit_choice(database, monkeypatch,
     monkeypatch.setattr("app.bot.handlers._advance_or_generate", advance)
     dispatcher.include_router(build_router(SimpleNamespace(
         settings=SimpleNamespace(allowed_telegram_user_id=1), database=database,
-        sources=SimpleNamespace(fetch=fetch), enrichment=SimpleNamespace(apply=enrich),
+        sources=SimpleNamespace(fetch=fetch), enrichment=SimpleNamespace(apply=enrich), operations=ActiveOperations(),
         templates=SimpleNamespace(is_configured=AsyncMock(return_value=True)),
         images=SimpleNamespace(save_photo=AsyncMock(return_value="poster.jpg")),
         parser=SimpleNamespace(parse=AsyncMock(return_value=SimpleNamespace(
@@ -187,7 +190,8 @@ async def test_stale_session_waits_for_an_explicit_choice(database, monkeypatch,
     enrich.assert_not_awaited()
     advance.assert_not_awaited()
     card, = [method for method in sent_methods
-             if isinstance(method, SendMessage) and isinstance(method.reply_markup, InlineKeyboardMarkup)]
+             if isinstance(method, SendMessage) and isinstance(method.reply_markup, InlineKeyboardMarkup)
+             and method.reply_markup.inline_keyboard[0][0].callback_data.startswith("source:pick:")]
     assert not any(isinstance(method, EditMessageReplyMarkup) for method in sent_methods)
     state = dispatcher.fsm.get_context(bot, chat_id=1, user_id=1, destiny="poster:10")
     card_id = (await state.get_data())["prompt_message_id"]

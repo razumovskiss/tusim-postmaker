@@ -134,13 +134,19 @@ def source_confirmation_text(pending: PendingEvent) -> str:
     time_display = pending.time or "—"
     if "time" not in pending.source_fields and "time" not in pending.user_fields:
         time_display = f"{time_display} (по умолчанию)"
+    intro = f"Нашёл данные на {provider}:" if pending.source_enriched else "Данные для поста"
+    date = pending.date or "—"
+    if pending.previous_date:
+        date = f"{pending.previous_date} → {date}"
     return (
-        f"Нашёл данные на {provider}:\n\n"
+        f"{intro}\n\n"
         f"Артист: {pending.artist or '—'}\n"
-        f"Дата: {pending.date or '—'}\n"
+        f"Дата: {date}\n"
         f"Время: {time_display}\n"
         f"Место: {pending.venue_name or pending.unknown_venue_name or '—'}\n"
-        f"Адрес: {pending.venue_address or '—'}\n\n"
+        f"Адрес: {pending.venue_address or '—'}\n"
+        + (f"Промокод: {pending.promo_code}\n" if pending.promo_code else "")
+        + "\n"
         + (f"{pending.source_notice}\n\n" if pending.source_notice else "")
         + "Проверь перед генерацией."
     )

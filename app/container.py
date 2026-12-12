@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from app.agent.client import AgentClient
 from app.config import Settings
 from app.db.database import Database
+from app.services.active_operations import ActiveOperations
 from app.services.event_parser import EventParser
 from app.services.event_enrichment import EventEnrichmentService
 from app.services.generation_queue import GenerationQueue
@@ -28,3 +29,4 @@ class AppServices:
     images: ImageService
     queue: GenerationQueue
     agent: AgentClient
+    operations: ActiveOperations = field(default_factory=ActiveOperations)
