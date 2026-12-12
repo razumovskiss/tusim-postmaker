@@ -6,7 +6,7 @@ import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 from aiogram.methods import AnswerCallbackQuery, DeleteMessages, EditMessageReplyMarkup, EditMessageText, SendMessage
-from aiogram.types import ForceReply, InlineKeyboardMarkup, Message, ReplyKeyboardRemove, Update
+from aiogram.types import InlineKeyboardMarkup, Message, Update
 
 from app.bot.handlers import _answer_for_event, _answer_for_pending, _store_pending, build_router
 from app.bot.keyboards import source_confirmation_keyboard
@@ -25,7 +25,7 @@ async def test_reply_ui_and_prompt_routing(kind):
     )
     calls = []
     async def send(text, **kwargs):
-        calls.append(("send", kwargs["reply_markup"]))
+        calls.append(("send", kwargs.get("reply_markup")))
         return sent
     sent = SimpleNamespace(message_id=20, edit_reply_markup=AsyncMock(
         side_effect=AssertionError("Buttons must be included in the initial send")
@@ -44,7 +44,7 @@ async def test_reply_ui_and_prompt_routing(kind):
     if kind == "confirmation":
         assert calls == [("send", keyboard)]
     else:
-        assert isinstance(calls[0][1], ForceReply if kind == "question" else ReplyKeyboardRemove)
+        assert calls == [("send", None)]
     sent.edit_reply_markup.assert_not_awaited()
     message.answer.assert_awaited_once()
 
@@ -138,7 +138,7 @@ async def test_cancel_removes_only_selected_request_and_rejects_old_card(databas
     assert len(requests) == 1 and isinstance(requests[0], AnswerCallbackQuery) and requests[0].show_alert
     await dispatcher.feed_update(bot, update(5, message={**message, "message_id": 22, "from": user, "text": "/start"}))
     assert isinstance(requests[-1], SendMessage)
-    assert requests[-1].reply_markup.input_field_placeholder == "Сообщение - ссылка+фотка"
+    assert requests[-1].reply_markup is None
     await dispatcher.storage.close()
     await bot.session.close()
 

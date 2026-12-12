@@ -15,6 +15,7 @@ from app.models import PendingEvent
 @pytest.mark.parametrize("invalid", [
     "   ", "слово " * 29, "слово " * 61, "Начало в 19.00. ", "Начало в 19 : 00. ",
     "Начало в семь вечера. ", "Начало двадцать первого ноября. ",
+    "Начало третьего мая. ", "Начало по промокоду «ПРИМЕР». ",
 ])
 @pytest.mark.parametrize("model", ["gpt-6-luna", "deepseek-v4.1-flash-1017"])
 async def test_aikeys_retries_invalid_description(monkeypatch, tmp_path, valid_description, invalid, model):
@@ -22,7 +23,7 @@ async def test_aikeys_retries_invalid_description(monkeypatch, tmp_path, valid_d
     path.write_bytes(b"image")
     event = PendingEvent(
         telegram_user_id=1, telegram_message_id=2, photo_file_id="file", local_image_path=str(path),
-        date="21 ноября", time="19:00",
+        date="21 ноября", previous_date="3 мая", time="19:00",
     )
     client = AiKeysClient(SimpleNamespace(
         aikeys_api_key=SecretStr("test"), aikeys_model=model, aikeys_timeout_seconds=5,

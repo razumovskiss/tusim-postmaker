@@ -6,6 +6,7 @@ from pathlib import Path
 
 from aiogram.types import MessageEntity
 
+from app.agent.schemas import PROMO_LABEL_RE
 from app.db.database import Database
 from app.models import (
     EventInfoTemplate,
@@ -78,6 +79,10 @@ class TemplateService:
         footer_start = ticket_end
         while footer_start < len(text) and text[footer_start] in "\r\n":
             footer_start += 1
+        if PROMO_LABEL_RE.search(text[footer_start:]):
+            raise TemplateCaptureError(
+                "Пришли обычный пост без промокода, чтобы скидка не попала в общий нижний блок.",
+            )
         try:
             footer = fragment_from_range(text, source_entities, footer_start, len(text), preserve_boundary=True)
         except ValueError:

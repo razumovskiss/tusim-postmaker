@@ -3,16 +3,36 @@ from __future__ import annotations
 import asyncio
 import weakref
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import replace
 from typing import Any
 
 from aiogram import BaseMiddleware
+from aiogram.exceptions import TelegramAPIError
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message, TelegramObject
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, TelegramObject
 
-from app.bot.states import EventStates, REPLACEMENT_POSTER_PROMPT
+from app.bot.states import EventStates
 from app.db.database import Database
 from app.models import DEFAULT_CITY
+
+
+TEXT_QUESTIONS = {
+    EventStates.waiting_url.state: "Ссылка",
+    EventStates.waiting_artist.state: "Артист",
+    EventStates.waiting_date.state: "Дата и время",
+    EventStates.waiting_time.state: "Время",
+    EventStates.waiting_reschedule.state: "Перенос",
+    EventStates.waiting_promo.state: "Промокод",
+    EventStates.waiting_venue_name.state: "Площадка",
+    EventStates.waiting_venue_address.state: "Адрес",
+    EventStates.waiting_source_city.state: "Адрес с городом",
+}
+STALE_PROMPT = "Этот запрос уже устарел. Проверь последнее уточнение по афише."
+
+
+def _poster_context(state: FSMContext, job_id: int) -> FSMContext:
+    return FSMContext(state.storage, replace(state.key, destiny=f"poster:{job_id}"))
 
 
 class AllowedUserMiddleware(BaseMiddleware):
@@ -20,6 +40,75 @@ class AllowedUserMiddleware(BaseMiddleware):
         self.owner_id = owner_id
         self.database = database
         self._locks: weakref.WeakValueDictionary[tuple[int, int | str], asyncio.Lock] = weakref.WeakValueDictionary()
+        self._choices: dict[tuple[int, int], tuple[Message, set[int]]] = {}
+
+    async def _targets(
+        self, state: FSMContext, user_id: int, *, photo: bool, retry: bool,
+    ) -> dict[int, str]:
+        # Prompt IDs remain stable until a new question succeeds. Only text questions
+        # compete for text input. Confirmation buttons do not consume messages.
+        options = []
+        if not photo:
+            for job_id in await self.database.open_request_ids(user_id):
+                context = _poster_context(state, job_id)
+                data = await context.get_data()
+                if retry:
+                    card = data.get("card_retry") or {}
+                    prompt_id, label = card.get("message_id"), "Карточка"
+                    pending = card.get("pending", {})
+                else:
+                    prompt_id = data.get("prompt_message_id")
+                    label = TEXT_QUESTIONS.get(await context.get_state())
+                    pending = data.get("pending", {})
+                if prompt_id and label:
+                    title = pending.get("artist") or pending.get("venue_name") or pending.get("unknown_venue_name")
+                    options.append((job_id, prompt_id, label, title, pending.get("date")))
+        if not retry:
+            for job_id, prompt_id, artist, date in await self.database.draft_edit_prompts(user_id, photo=photo):
+                options.append((job_id, prompt_id, "Заменить" if photo else "Изменить пост", artist, date))
+        return {
+            prompt_id: f"{index}. " + " · ".join(part for part in (label, title, date) if part)[:56]
+            for index, (_, prompt_id, label, title, date) in enumerate(sorted(options), start=1)
+        }
+
+    async def _offer_choice(self, message: Message, targets: dict[int, str]) -> None:
+        if message.photo:
+            # A bare photo may be a new poster, even with one pending replacement.
+            targets[0] = "Новая афиша"
+        menu = await message.answer(
+            "К какой афише относится сообщение? Афиши идут по порядку отправки.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text=label, callback_data=f"input:{prompt_id}")]
+                for prompt_id, label in targets.items()
+            ]),
+        )
+        key = (message.from_user.id, menu.message_id)
+        self._choices[key] = (message, set(targets))
+        asyncio.get_running_loop().call_later(900, self._choices.pop, key, None)
+
+    async def _select_target(self, callback: CallbackQuery, data: dict[str, Any]) -> Any:
+        key = (callback.from_user.id, callback.message.message_id)
+        option = self._choices.get(key)
+        value = callback.data.partition(":")[2]
+        if not option or not value.isdecimal() or int(value) not in option[1]:
+            await callback.answer("Выбор устарел. Пришли сообщение заново.", show_alert=True)
+            return None
+        if data.get("raw_state") == EventStates.waiting_template.state:
+            await callback.answer("Сначала заверши настройку шаблона.", show_alert=True)
+            return None
+        original, _ = self._choices.pop(key)
+        with suppress(TelegramAPIError):
+            await callback.answer()
+        menu_message_id = callback.message.message_id
+        with suppress(TelegramAPIError):
+            if await callback.message.delete():
+                menu_message_id = None
+        # Re-enter the normal message path with the original text, links and photo.
+        # The destination is revalidated under its lock, never inferred a second time.
+        return await data["event_router"].propagate_event(
+            "message", original, bot=data["bot"], state=data["state"], selected_prompt=int(value),
+            menu_message_id=menu_message_id,
+        )
 
     async def __call__(
         self,
@@ -38,11 +127,14 @@ class AllowedUserMiddleware(BaseMiddleware):
         data.update(editor_city=city, is_owner=is_owner)
 
         state: FSMContext = data["state"]
+        menu_message_id = data.get("menu_message_id")
         job_id = None
         prompt_id = None
         retry_request = False
         if isinstance(event, CallbackQuery):
             action, _, draft_id = (event.data or "").partition(":")
+            if action == "input":
+                return await self._select_target(event, data)
             if action in {"regen", "edit", "verify", "verify_retry", "delete", "deliver", "poster"} and draft_id:
                 async with self.database.draft_lock(draft_id):
                     return await handler(event, data)
@@ -51,48 +143,54 @@ class AllowedUserMiddleware(BaseMiddleware):
                 if job_id is None:
                     await event.answer("Эта карточка устарела.", show_alert=True)
                     return None
-        elif message.photo and data.get("raw_state") != "EventStates:waiting_template":
-            if message.reply_to_message:
-                reply_id = message.reply_to_message.message_id
-                draft_id = await self.database.draft_for_edit_prompt(user.id, reply_id, photo=True)
-                if draft_id:
-                    async with self.database.draft_lock(draft_id):
-                        if await self.database.draft_for_edit_prompt(user.id, reply_id, photo=True) != draft_id:
-                            await message.answer("Это приглашение уже закрыто.")
-                            return None
-                        data.update(edit_draft_id=draft_id, raw_state=EventStates.waiting_draft_photo.state)
-                        return await handler(event, data)
-                replied_to = message.reply_to_message
-                if (replied_to.text == REPLACEMENT_POSTER_PROMPT and replied_to.from_user
-                        and replied_to.from_user.id == data["bot"].id):
-                    await message.answer("Это приглашение уже закрыто. Открой /retry_preview, если нужна другая афиша.")
-                    return None
-            job_id = message.message_id
-        elif message.reply_to_message:
+        elif message.text or message.photo:
             text = message.text or ""
-            prompt_id = message.reply_to_message.message_id
-            retry_request = text.startswith("/retry_request") and text.split(maxsplit=1)[0].split("@", 1)[0] == "/retry_request"
-            if text.startswith("/") and not retry_request:
+            command = text.split(maxsplit=1)[0].split("@", 1)[0] if text.startswith("/") else None
+            retry_request = command == "/retry_request"
+            if (command or data.get("raw_state") == EventStates.waiting_template.state) and not retry_request:
                 return await handler(event, data)
-            if text and not retry_request:
-                draft_id = await self.database.draft_for_edit_prompt(user.id, prompt_id)
+            photo = bool(message.photo)
+            prompt_id = data.get("selected_prompt")
+            if message.reply_to_message:
+                # Voluntary replies to a superseded question must not reach another job.
+                prompt_id = message.reply_to_message.message_id
+            elif prompt_id is None and not (message.caption or "").strip():
+                targets = await self._targets(state, user.id, photo=photo, retry=retry_request)
+                if targets and max(targets) >= message.message_id:
+                    await message.answer(STALE_PROMPT)
+                    return None
+                if len(targets) > 1 or (targets and photo):
+                    return await self._offer_choice(message, targets)
+                prompt_id = next(iter(targets), None)
+            if prompt_id and not retry_request:
+                draft_id = await self.database.draft_for_edit_prompt(user.id, prompt_id, photo=photo)
                 if draft_id:
                     async with self.database.draft_lock(draft_id):
-                        if await self.database.draft_for_edit_prompt(user.id, prompt_id) != draft_id:
+                        if await self.database.draft_for_edit_prompt(user.id, prompt_id, photo=photo) != draft_id:
                             await message.answer("Это приглашение уже закрыто.")
                             return None
-                        data.update(edit_draft_id=draft_id, raw_state=EventStates.waiting_full_edit.state)
+                        if menu_message_id:
+                            await self.database.append_draft_message(draft_id, menu_message_id)
+                        action = EventStates.waiting_draft_photo if photo else EventStates.waiting_full_edit
+                        data.update(edit_draft_id=draft_id, raw_state=action.state)
                         return await handler(event, data)
-            job_id = await self.database.request_for_prompt(user.id, prompt_id)
+            if prompt_id:
+                job_id = None if photo else await self.database.request_for_prompt(user.id, prompt_id)
+                if job_id is None:
+                    await message.answer(STALE_PROMPT)
+                    return None
+            elif photo:
+                job_id = message.message_id
 
         if job_id is None:
             return await handler(event, data)
-        state = FSMContext(state.storage, replace(state.key, destiny=f"poster:{job_id}"))
+        state = _poster_context(state, job_id)
         key = (user.id, job_id)
         lock = self._locks.setdefault(key, asyncio.Lock())
         async with lock:
             raw_state = await state.get_state()
-            current = (await state.get_data()).get("prompt_message_id")
+            context = await state.get_data()
+            current = context.get("prompt_message_id")
             if isinstance(event, CallbackQuery):
                 if current != message.message_id or raw_state is None:
                     await event.answer("Эта карточка уже обработана.", show_alert=True)
@@ -100,8 +198,17 @@ class AllowedUserMiddleware(BaseMiddleware):
                 if raw_state == EventStates.cancelling.state and event.data != "source:cancel":
                     await event.answer("Заявка отменена.", show_alert=True)
                     return None
-            elif prompt_id is not None and not retry_request and (prompt_id != current or raw_state is None):
-                await message.answer("Этот запрос уже устарел. Ответь на последнее уточнение по афише.")
+            elif retry_request:
+                if prompt_id != (context.get("card_retry") or {}).get("message_id"):
+                    await message.answer("Нет карточки для повторной отправки.")
+                    return None
+            elif prompt_id and (prompt_id != current or raw_state not in TEXT_QUESTIONS):
+                await message.answer(STALE_PROMPT)
                 return None
+            if prompt_id and menu_message_id and context.get("pending"):
+                pending = context["pending"]
+                await state.update_data(pending={
+                    **pending, "workflow_message_ids": [*pending["workflow_message_ids"], menu_message_id],
+                })
             data.update(state=state, raw_state=raw_state)
             return await handler(event, data)

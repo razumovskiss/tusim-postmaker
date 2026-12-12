@@ -77,7 +77,9 @@ class CodexExecClient(AgentClient):
                 if result.artist is not None and request.event.artist is not None:
                     # User input wins; the model may only normalize its casing.
                     result = result.model_copy(update={"artist": request.event.artist})
-                if description_repeats_schedule(result.description, request.event.date, request.event.time):
+                if description_repeats_schedule(
+                    result.description, request.event.date, request.event.time, request.event.previous_date,
+                ):
                     logger.warning("Codex description repeated schedule facts (attempt %s)", attempt + 1)
                     working_request = working_request.model_copy(update={"previous_description": result.description})
                     retry_as_regeneration = True

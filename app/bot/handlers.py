@@ -19,20 +19,22 @@ from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State
 from aiogram.methods import SendPhoto
-from aiogram.types import CallbackQuery, ForceReply, FSInputFile, InlineKeyboardMarkup, Message, ReplyKeyboardRemove
+from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardMarkup, Message
 
 from app.agent.client import AgentResponseError, AgentUnavailableError, agent_error_message
 from app.agent.schemas import AgentRequest
 from app.bot.keyboards import (
+    DEFAULT_PROMO,
     cancellation_retry_keyboard,
     delivery_retry_keyboard,
     draft_delete_retry_keyboard,
     draft_keyboard,
-    poster_input,
+    event_option_keyboard,
     source_artist_keyboard,
     source_choice,
     source_choice_keyboard,
     source_confirmation_keyboard,
+    suggested_url_keyboard,
     venue_save_keyboard,
     verification_retry_keyboard,
 )
@@ -44,7 +46,7 @@ from app.models import DraftStatus, EventDraft, PendingEvent, PreparedPreview, T
 from app.services.entities import stored_entities, telegram_entities, utf16_length
 from app.services.event_address import city_key, is_complete_address, is_local_address, parse_address, same_venue_address
 from app.services.event_enrichment import require_local_time, source_confirmation_text
-from app.services.event_parser import caption_links, choose_event_url, parse_editor_schedule
+from app.services.event_parser import PROMO_CODE_RE, parse_editor_schedule, parse_reschedule, ticket_input
 from app.services.post_builder import CaptionTooLongError, TicketLineError
 from app.services.source_events import (
     BLOCKED_SESSION_STATUSES, SourceEvent, SourcePageError, SourceSessionUnavailable, is_calendar_date,
@@ -80,7 +82,8 @@ START_TEXT = """Отправь афишу со ссылкой на QTickets, Я�
 площадка
 ссылка
 
-Время можно не писать — по умолчанию поставлю 19:00."""
+Время можно не писать — по умолчанию поставлю 19:00.
+Перенос и промокод можно добавить на карточке перед генерацией."""
 
 
 def build_router(services: AppServices) -> Router:
@@ -92,7 +95,7 @@ def build_router(services: AppServices) -> Router:
     @router.message(CommandStart())
     async def start(message: Message, state: FSMContext, editor_city: str) -> None:
         await state.clear()
-        await message.answer(f"Твой город: {editor_city}.\n\n{START_TEXT}", reply_markup=poster_input())
+        await message.answer(f"Твой город: {editor_city}.\n\n{START_TEXT}")
 
     @router.message(Command("editor_add", "editor_remove", "editors"))
     async def manage_editors(message: Message, is_owner: bool) -> None:
@@ -132,6 +135,7 @@ def build_router(services: AppServices) -> Router:
         await message.answer(
             "Пришли одну афишу со ссылкой на QTickets, Яндекс Афишу, Афишу.ру или Ticketscloud.\n"
             "Данные страницы появятся одной карточкой для проверки.\n\n"
+            "«Перенос» добавляет старую дату рядом с новой. «Промокод» — код под билетами.\n"
             "Если источник не отдаст часть данных, я задам только недостающие вопросы.\n"
             "Если времени нет, поставлю 19:00.\n\n"
             f"Площадки: {venue_names}.\n"
@@ -140,7 +144,8 @@ def build_router(services: AppServices) -> Router:
             "/retry_preview показывает черновики, для которых можно повторить генерацию или отправку.\n"
             "/retry_verification позволяет завершить прерванную проверку.\n"
             "/retry_delete позволяет закончить удаление черновика.\n"
-            "Если карточка заявки не появилась, ответь на сообщение о сбое командой /retry_request."
+            "Если карточка заявки не появилась, отправь /retry_request.\n"
+            "Уточнения присылай обычными сообщениями. Если открыто несколько вопросов, я предложу выбрать афишу."
         )
 
     @router.message(Command("retry_preview"))
@@ -207,8 +212,8 @@ def build_router(services: AppServices) -> Router:
     async def retry_request(message: Message, state: FSMContext) -> None:
         data = await state.get_data()
         card = data.get("card_retry")
-        if not card or not message.reply_to_message or message.reply_to_message.message_id != card["message_id"]:
-            await message.answer("Ответь командой /retry_request на сообщение о сбое карточки заявки.")
+        if not card:
+            await message.answer("Нет карточки для повторной отправки.")
             return
         pending = PendingEvent.model_validate(card["pending"])
         previous = PendingEvent.model_validate(data["pending"])
@@ -225,14 +230,14 @@ def build_router(services: AppServices) -> Router:
         except TelegramAPIError:
             with suppress(TelegramAPIError):
                 await _answer_for_event(
-                    message, pending, "Telegram не отправил карточку. Повтори /retry_request в ответ на то же сообщение.",
+                    message, pending, "Telegram не отправил карточку. Повтори /retry_request.",
                 )
             previous.workflow_message_ids = pending.workflow_message_ids.copy()
             await state.update_data(pending=previous.model_dump(mode="json"),
                                     card_retry={**card, "pending": pending.model_dump(mode="json")})
             return
         with suppress(TelegramAPIError):
-            await message.reply_to_message.delete()
+            await message.bot.delete_message(chat_id=message.chat.id, message_id=card["message_id"])
 
     @router.message(Command("venues"))
     async def venues_command(message: Message, editor_city: str) -> None:
@@ -268,11 +273,12 @@ def build_router(services: AppServices) -> Router:
             "✅ Шаблон сохранён. Footer и его Telegram entities сохранены отдельно. Теперь можно прислать афишу."
             if template.footer.text
             else "✅ Шаблон сохранён. В нём не найден нижний блок, но его можно настроить повторно через /setup_template.",
-            reply_markup=poster_input(),
         )
 
     @router.message(StateFilter(None), F.photo)
-    async def receive_poster(message: Message, bot: Bot, state: FSMContext, editor_city: str) -> None:
+    async def receive_poster(
+        message: Message, bot: Bot, state: FSMContext, editor_city: str, menu_message_id: int | None = None,
+    ) -> None:
         if not await services.templates.is_configured():
             await message.answer("Сначала настрой шаблон: /setup_template")
             return
@@ -283,7 +289,7 @@ def build_router(services: AppServices) -> Router:
             status = error.status if isinstance(error, ClientResponseError) and isinstance(error.status, int) else None
             logger.warning("Could not save poster for message %s: %s (HTTP %s)",
                            message.message_id, type(error).__name__, status)
-            await message.answer("Не получилось скачать афишу. Пришли её ещё раз.", reply_markup=poster_input())
+            await message.answer("Не получилось скачать афишу. Пришли её ещё раз.")
             return
         parsed = await services.parser.parse(message.caption, city=editor_city, entities=message.caption_entities)
         venue = parsed.venue
@@ -323,17 +329,44 @@ def build_router(services: AppServices) -> Router:
                     ("venue_address", bool(address)),
                 ) if present
             ],
-            workflow_message_ids=[message.message_id],
+            workflow_message_ids=[message.message_id, menu_message_id] if menu_message_id else [message.message_id],
         )
         logger.info("Incoming event message id=%s", message.message_id)
+        if suggestion := getattr(parsed, "suggested_url", None):
+            await offer_url(message, state, pending, suggestion)
+            return
         await _enrich_or_advance(message, state, pending, services)
+
+    async def offer_url(message: Message, state: FSMContext, pending: PendingEvent, url: str) -> None:
+        await _answer_for_pending(
+            message, services.database, state, pending,
+            f"В ссылке Qtickets есть пробелы. Проверь адрес без них.\n\n{url}\n\n"
+            "Подтверди его кнопкой или пришли правильную ссылку.",
+            next_state=EventStates.waiting_url, state_updates={"suggested_url": url},
+            reply_markup=suggested_url_keyboard(),
+        )
+
+    @router.callback_query(EventStates.waiting_url, F.data == "source:accept_url")
+    async def accept_suggested_url(callback: CallbackQuery, state: FSMContext) -> None:
+        data = await state.get_data()
+        if callback.message is None or not data.get("suggested_url"):
+            await callback.answer("Пришли ссылку ещё раз.", show_alert=True)
+            return
+        with suppress(TelegramAPIError):
+            await callback.answer()
+        await apply_url(callback.message, state, await _pending(state), data["suggested_url"])
+        if (await state.get_data()).get("prompt_message_id") != callback.message.message_id:
+            await _remove_card_buttons(callback.message)
 
     @router.message(EventStates.waiting_url, F.text)
     async def receive_url(message: Message, state: FSMContext) -> None:
         pending = await _pending(state)
         _remember_message(pending, message.message_id)
-        url = choose_event_url(caption_links(message.text or "", message.entities))
-        if not url:
+        ticket = ticket_input(message.text or "", message.entities)
+        if ticket.suggested_url:
+            await offer_url(message, state, pending, ticket.suggested_url)
+            return
+        if not ticket.url:
             await _answer_for_pending(
                 message,
                 services.database, state,
@@ -341,6 +374,9 @@ def build_router(services: AppServices) -> Router:
                 URL_REQUEST_TEXT,
             )
             return
+        await apply_url(message, state, pending, ticket.url)
+
+    async def apply_url(message: Message, state: FSMContext, pending: PendingEvent, url: str) -> None:
         if pending.event_url != url:
             await state.update_data(accepted_source=None, confirmed_artist_pair=None)
             if pending.source_provider:
@@ -354,7 +390,7 @@ def build_router(services: AppServices) -> Router:
                 raise
             await _notify_lookup(
                 message, state, pending,
-                "Telegram не показал следующий шаг. Ответь на запрос билетной ссылки ещё раз.",
+                "Telegram не показал следующий шаг. Пришли билетную ссылку ещё раз.",
             )
 
     @router.message(EventStates.waiting_source_city, F.text)
@@ -404,6 +440,69 @@ def build_router(services: AppServices) -> Router:
         else:
             await _advance_or_generate(message, state, services)
 
+    @router.message(EventStates.waiting_reschedule, F.text)
+    async def receive_reschedule(message: Message, state: FSMContext) -> None:
+        pending = await _pending(state)
+        _remember_message(pending, message.message_id)
+        move = parse_reschedule(message.text or "", pending.date or "", pending.previous_date)
+        if not move:
+            await _answer_for_pending(
+                message, services.database, state, pending,
+                "Нужны разные даты. Пришли прежнюю дату или обе, например «с 5 мая на 8 июня».",
+                reply_markup=event_option_keyboard(promo=False, enabled=bool(pending.previous_date)),
+            )
+            return
+        pending.previous_date = move.previous_date
+        if pending.date and not same_event_date(pending.date, move.date, known_year=pending.source_time_year):
+            # A confirmed time from the old session may be wrong on the new day.
+            if "time" in pending.user_fields:
+                pending.time_needs_confirmation = True
+            require_local_time(pending)
+        pending.date = move.date
+        if "date" in pending.source_fields:
+            pending.source_fields.remove("date")
+        if "date" not in pending.user_fields:
+            pending.user_fields.append("date")
+        if move.time:
+            _set_editor_time(pending, move.time)
+        await _advance_or_generate(message, state, services, pending=pending)
+
+    @router.message(EventStates.waiting_promo, F.text)
+    async def receive_promo(message: Message, state: FSMContext) -> None:
+        pending = await _pending(state)
+        _remember_message(pending, message.message_id)
+        code = (message.text or "").strip()
+        if not PROMO_CODE_RE.fullmatch(code):
+            await _answer_for_pending(
+                message, services.database, state, pending,
+                "Пришли один промокод до 64 знаков. Подойдут буквы, цифры, дефис и подчёркивание.",
+                reply_markup=event_option_keyboard(promo=True, enabled=bool(pending.promo_code)),
+            )
+            return
+        pending.promo_code = code
+        await _advance_or_generate(message, state, services, pending=pending)
+
+    @router.callback_query(EventStates.waiting_promo, F.data.in_({"source:promo:default", "source:promo:clear"}))
+    @router.callback_query(EventStates.waiting_reschedule, F.data == "source:reschedule:clear")
+    @router.callback_query(StateFilter(EventStates.waiting_reschedule, EventStates.waiting_promo),
+                           F.data == "source:options:back")
+    async def choose_event_option(callback: CallbackQuery, state: FSMContext) -> None:
+        if callback.message is None:
+            await callback.answer("Сообщение недоступно", show_alert=True)
+            return
+        pending = await _pending(state)
+        if callback.data == "source:reschedule:clear":
+            pending.previous_date = None
+        elif callback.data == "source:promo:default":
+            pending.promo_code = DEFAULT_PROMO
+        elif callback.data == "source:promo:clear":
+            pending.promo_code = None
+        with suppress(TelegramAPIError):
+            await callback.answer()
+        await _advance_or_generate(callback.message, state, services, pending=pending)
+        if (await state.get_data()).get("prompt_message_id") != callback.message.message_id:
+            await _remove_card_buttons(callback.message)
+
     @router.message(StateFilter(EventStates.waiting_date, EventStates.waiting_time), F.text)
     async def receive_date(message: Message, state: FSMContext) -> None:
         pending = await _pending(state)
@@ -431,12 +530,7 @@ def build_router(services: AppServices) -> Router:
         if schedule.needs_time:
             pending.time_needs_confirmation = True
         if schedule.time:
-            if "time" in pending.source_fields:
-                pending.source_fields.remove("time")
-            pending.time = schedule.time
-            pending.time_needs_confirmation = False
-            pending.source_time_needs_confirmation = False
-            pending.user_fields = list(dict.fromkeys([*pending.user_fields, "time"]))
+            _set_editor_time(pending, schedule.time)
         await _store_pending(state, pending)
         await _advance_or_generate(message, state, services)
 
@@ -686,7 +780,12 @@ def build_router(services: AppServices) -> Router:
     @router.callback_query(EventStates.waiting_source_confirmation, F.data.startswith("source:edit:"))
     async def edit_source_event(callback: CallbackQuery, state: FSMContext) -> None:
         field = callback.data.rsplit(":", 1)[1]
+        pending = await _pending(state)
         prompts = {
+            "reschedule": (EventStates.waiting_reschedule,
+                           f"Сейчас в карточке {pending.date}. Если это новая дата, пришли только прежнюю.\n"
+                           "Чтобы поменять дату, напиши «на 8 июня» или «с 5 мая на 8 июня 20:00»."),
+            "promo": (EventStates.waiting_promo, f"Выбери {DEFAULT_PROMO} или пришли свой промокод одним сообщением."),
             "artist": (EventStates.waiting_artist, "Пришли правильное название артиста."),
             "date": (EventStates.waiting_date, "Пришли правильную дату, время или оба значения."),
             "venue": (EventStates.waiting_venue_name, "Пришли правильное название площадки."),
@@ -695,7 +794,6 @@ def build_router(services: AppServices) -> Router:
         if field not in prompts or callback.message is None:
             await callback.answer("Уточнение недоступно", show_alert=True)
             return
-        pending = await _pending(state)
         pending.source_confirmed = False
         if field in {"venue", "address"}:
             name = (pending.venue_name or pending.unknown_venue_name) if field == "address" else None
@@ -708,13 +806,21 @@ def build_router(services: AppServices) -> Router:
             pending.unknown_venue_name = name
             pending.venue_save_decided = False
         next_state, text = prompts[field]
+        options = None
+        if field in {"reschedule", "promo"}:
+            options = event_option_keyboard(
+                promo=field == "promo", enabled=bool(pending.promo_code if field == "promo" else pending.previous_date),
+            )
         try:
-            await _answer_for_pending(callback.message, services.database, state, pending, text, next_state=next_state)
+            sent = await _answer_for_pending(
+                callback.message, services.database, state, pending, text, next_state=next_state, reply_markup=options,
+            )
         except TelegramAPIError:
             with suppress(TelegramAPIError):
                 await callback.answer("Не удалось показать уточнение. Повтори выбор.", show_alert=True)
             return
-        await _remove_card_buttons(callback.message)
+        if sent:
+            await _remove_card_buttons(callback.message)
         with suppress(TelegramAPIError):
             await callback.answer()
 
@@ -831,7 +937,7 @@ def build_router(services: AppServices) -> Router:
         await callback.answer()
         await _ask_for_full_edit(
             callback.message, services, draft_id,
-            "Ответь на это сообщение исправленным постом целиком.",
+            "Пришли исправленный пост целиком.",
         )
 
     @router.message(EventStates.waiting_full_edit, F.text)
@@ -857,14 +963,14 @@ def build_router(services: AppServices) -> Router:
                 message,
                 services,
                 draft.id,
-                "Этот caption длиннее лимита Telegram. Ответь на это сообщение сокращённым постом.",
+                "Подпись длиннее лимита Telegram. Пришли сокращённый пост.",
             )
             return
         try:
             entities = services.builder.reapply_known_entities(text, draft, template)
         except TicketLineError as error:
             await _ask_for_full_edit(
-                message, services, draft.id, f"{error} Ответь на это сообщение исправленным постом целиком.",
+                message, services, draft.id, f"{error} Пришли исправленный пост целиком.",
             )
             return
         allow_regeneration = services.builder.parse_manual_caption(text, draft, template) is not None
@@ -900,7 +1006,7 @@ def build_router(services: AppServices) -> Router:
             local_path = await services.images.save_photo(bot, file_id)
         except Exception as error:
             logger.warning("Could not save replacement poster for draft %s: %s", draft.id, type(error).__name__)
-            await message.answer("Не удалось скачать афишу. Ответь на то же приглашение ещё раз.")
+            await _answer_for_draft(message, services, draft.id, "Не удалось скачать афишу. " + REPLACEMENT_POSTER_PROMPT)
             return
         await services.database.replace_preview_poster(draft.id, file_id, local_path)
         updated = draft.model_copy(update={
@@ -964,7 +1070,7 @@ def build_router(services: AppServices) -> Router:
 
     @router.message(StateFilter(None), F.text)
     async def text_without_poster(message: Message) -> None:
-        await message.answer("Пришли фото афиши со ссылкой в подписи.", reply_markup=poster_input())
+        await message.answer("Пришли фото афиши со ссылкой в подписи.")
 
     return router
 
@@ -1139,7 +1245,7 @@ async def _ask_for_city_address(
     await _answer_for_pending(
         message, database, state, pending,
         f"Уточни город площадки. На странице указан адрес «{(source.venue_address or '')[:180]}». "
-        f"Если событие в городе «{pending.city}», ответь полным адресом с названием города. "
+        f"Если событие в городе «{pending.city}», пришли полный адрес с названием города. "
         "Можно также уточнить ссылку или отменить заявку.",
         next_state=EventStates.waiting_source_city,
         state_updates={"source_city_event": source.model_dump(mode="json")},
@@ -1155,7 +1261,7 @@ async def _ask_for_source_url(
         text += "\n\nЧтобы выбрать другой сеанс, нажми «Уточнить ссылку». Можно отменить заявку."
         keyboard = source_choice_keyboard([], unavailable=True)
     else:
-        keyboard = ForceReply(selective=False)
+        keyboard = None
     await _answer_for_pending(
         message, database, state, pending, text, next_state=EventStates.waiting_url,
         state_updates=state_updates, reply_markup=keyboard,
@@ -1269,6 +1375,15 @@ async def _apply_source_or_ask(
     )
 
 
+def _set_editor_time(pending: PendingEvent, time: str) -> None:
+    if "time" in pending.source_fields:
+        pending.source_fields.remove("time")
+    pending.time = time
+    pending.time_needs_confirmation = False
+    pending.source_time_needs_confirmation = False
+    pending.user_fields = list(dict.fromkeys([*pending.user_fields, "time"]))
+
+
 async def _advance_or_generate(
     message: Message, state: FSMContext, services: AppServices, *, pending: PendingEvent | None = None,
     state_updates: dict[str, Any] | None = None,
@@ -1304,6 +1419,13 @@ async def _advance_or_generate(
             "Такой даты в календаре нет. Пришли правильную дату." if pending.invalid_date else "Какая дата мероприятия?",
             next_state=EventStates.waiting_date,
             state_updates=state_updates,
+        )
+        return
+    if pending.previous_date and same_event_date(pending.previous_date, pending.date):
+        await _answer_for_pending(
+            message, services.database, state, pending,
+            "Старая и новая даты совпадают. Пришли другую новую дату.",
+            next_state=EventStates.waiting_date, state_updates=state_updates,
         )
         return
     if pending.unknown_venue_name and not pending.venue_address:
@@ -1345,7 +1467,7 @@ async def _advance_or_generate(
             next_state=EventStates.waiting_date, state_updates=state_updates,
         )
         return
-    if pending.source_enriched and not pending.source_confirmed:
+    if not pending.source_confirmed:
         await _answer_for_pending(
             message,
             services.database, state,
@@ -1426,7 +1548,7 @@ async def _generate_preview_in_queue(
         with suppress(TelegramAPIError):
             await _ask_for_full_edit(
                 message, services, draft.id,
-                "Пост слишком длинный. Ответь на это сообщение коротким постом целиком "
+                "Пост слишком длинный. Пришли короткий пост целиком "
                 "или запусти генерацию снова через /retry_preview.",
             )
         return
@@ -1477,7 +1599,7 @@ async def _deliver_prepared_preview(message: Message, draft: EventDraft, service
             with suppress(TelegramAPIError):
                 await _ask_for_full_edit(
                     message, services, draft.id,
-                    "Telegram отклонил подпись. Текст сохранён. Ответь на это сообщение исправленным постом целиком. "
+                    "Telegram отклонил подпись. Текст сохранён. Пришли исправленный пост целиком. "
                     "Новое приглашение можно открыть через /retry_preview.",
                 )
             return False
@@ -1608,7 +1730,6 @@ async def _answer_for_event(
     text: str,
     **kwargs: Any,
 ) -> Message:
-    kwargs.setdefault("reply_markup", ReplyKeyboardRemove())
     sent = await message.answer(text, **kwargs)
     _remember_message(pending, sent.message_id)
     return sent
@@ -1626,10 +1747,10 @@ async def _answer_for_pending(
     state_updates: dict[str, Any] | None = None,
     **kwargs: Any,
 ) -> Message | None:
-    kwargs.setdefault("reply_markup", ForceReply(selective=False))
-    keyboard = kwargs["reply_markup"]
+    keyboard = kwargs.get("reply_markup")
+    if state_updates and state_updates.get("suggested_url"):
+        kwargs["disable_web_page_preview"] = True
     try:
-        # Telegram can reject adding inline buttons to a message sent with ReplyKeyboardRemove.
         sent = await _answer_for_event(message, pending, text, **kwargs)
     except TelegramAPIError:
         if not offer_retry:
@@ -1649,8 +1770,7 @@ async def _answer_for_pending(
             raise
         notice = await _answer_for_event(
             message, pending,
-            "Telegram не отправил карточку. Чтобы повторить отправку, ответь на это сообщение командой /retry_request.",
-            reply_markup=ForceReply(selective=False),
+            "Telegram не отправил карточку. Чтобы повторить отправку, пришли /retry_request.",
         )
         await database.remember_prompt(pending.telegram_user_id, notice.message_id, pending.telegram_message_id)
         previous_data = current_data.get("pending")
@@ -1665,7 +1785,7 @@ async def _answer_for_pending(
         return None
     await database.remember_prompt(pending.telegram_user_id, sent.message_id, pending.telegram_message_id)
     await state.update_data(pending=pending.model_dump(mode="json"), prompt_message_id=sent.message_id,
-                            card_retry=None, **(state_updates or {}))
+                            card_retry=None, **{"suggested_url": None, **(state_updates or {})})
     if next_state is not None:
         await state.set_state(next_state)
     return sent
@@ -1704,7 +1824,7 @@ async def _answer_for_draft(
 
 
 async def _ask_for_full_edit(message: Message, services: AppServices, draft_id: str, text: str) -> None:
-    sent = await _answer_for_draft(message, services, draft_id, text, reply_markup=ForceReply())
+    sent = await _answer_for_draft(message, services, draft_id, text)
     await services.database.remember_draft_edit_prompt(draft_id, sent.message_id)
 
 
@@ -1847,6 +1967,7 @@ def _agent_request(
         local_image_path=event.local_image_path,
         artist=event.artist,
         date=event.date,
+        previous_date=event.previous_date,
         time=event.time,
         venue_key=event.venue_key,
         venue_name=event.venue_name,

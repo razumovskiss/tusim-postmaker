@@ -1,12 +1,8 @@
 from collections import Counter
 
-from aiogram.types import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from app.services.source_events import BLOCKED_SESSION_STATUSES, SourceEvent
-
-
-def poster_input() -> ForceReply:
-    return ForceReply(input_field_placeholder="Сообщение - ссылка+фотка")
 
 
 def draft_keyboard(draft_id: str, *, allow_regeneration: bool = True) -> InlineKeyboardMarkup:
@@ -101,6 +97,29 @@ def source_artist_keyboard() -> InlineKeyboardMarkup:
     return keyboard
 
 
+DEFAULT_PROMO = "TUSIM"
+
+
+def suggested_url_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Использовать эту ссылку", callback_data="source:accept_url")],
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="source:cancel")],
+    ])
+
+
+def event_option_keyboard(*, promo: bool, enabled: bool) -> InlineKeyboardMarkup:
+    rows = []
+    if promo:
+        rows.append([InlineKeyboardButton(text=DEFAULT_PROMO, callback_data="source:promo:default")])
+    if enabled:
+        rows.append([InlineKeyboardButton(
+            text="Убрать промокод" if promo else "Убрать перенос",
+            callback_data="source:promo:clear" if promo else "source:reschedule:clear",
+        )])
+    rows.append([InlineKeyboardButton(text="Назад", callback_data="source:options:back")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def source_confirmation_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -112,6 +131,10 @@ def source_confirmation_keyboard() -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(text="📍 Место", callback_data="source:edit:venue"),
                 InlineKeyboardButton(text="Адрес", callback_data="source:edit:address"),
+            ],
+            [
+                InlineKeyboardButton(text="🗓 Перенос", callback_data="source:edit:reschedule"),
+                InlineKeyboardButton(text="🏷 Промокод", callback_data="source:edit:promo"),
             ],
             [InlineKeyboardButton(text="❌ Отмена", callback_data="source:cancel")],
         ]

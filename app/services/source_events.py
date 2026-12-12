@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from html import unescape
 from html.parser import HTMLParser
-from http.client import IncompleteRead
+from http.client import HTTPResponse, IncompleteRead
+from time import monotonic
 from typing import Any
 from urllib.parse import parse_qs, urljoin, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -23,7 +24,8 @@ from app.services.event_address import city_key, is_complete_address, normalize_
 
 
 AFISHA_HOSTS = {"afisha.ru", "www.afisha.ru"}
-ALLOWED_SOURCE_HOSTS = frozenset({"qtickets.ru", "www.qtickets.ru", "afisha.yandex.ru", "ticketscloud.com", *AFISHA_HOSTS})
+QTICKETS_HOSTS = frozenset({"qtickets.ru", "www.qtickets.ru", "qtickets.events"})
+ALLOWED_SOURCE_HOSTS = frozenset({*QTICKETS_HOSTS, "afisha.yandex.ru", "ticketscloud.com", *AFISHA_HOSTS})
 MAX_PAGE_BYTES = 2_000_000
 BLOCKED_SESSION_STATUSES = frozenset({"eventcancelled", "eventpostponed", "conflicting"})
 MONTHS = (
@@ -61,6 +63,14 @@ QTICKETS_JOINT_DATES = re.compile(
 QTICKETS_TITLE_CLOCK = re.compile(
     rf"(?:\b(?:{QTICKETS_DOORS}|начало(?:\s+концерта)?|старт)\s*[:—–-]?\s*)?"
     rf"(?:\b(?:в|с)\s+)?{COLON_CLOCK_TOKEN_RE.pattern}", re.IGNORECASE,
+)
+QTICKETS_CITY_WORD = r"[А-ЯЁ][а-яёА-ЯЁ]+"
+QTICKETS_CITY_SUFFIX = re.compile(
+    rf"\s\((?P<city>{QTICKETS_CITY_WORD}(?:[ -](?:(?:на|у|под)-)?{QTICKETS_CITY_WORD})*)\)$"
+)
+QTICKETS_ANNOTATION = re.compile(
+    rf"\b(?:{QTICKETS_DOORS}|начало|зал|сцена|балкон|партер|билеты|аншлаг|распродано|отмен\w*|перен[оеё]с\w*)\b",
+    re.IGNORECASE,
 )
 AGE_RE = re.compile(r"(?<!\d)(0\+|6\+|12\+|16\+|18\+|21\+)(?!\d)")
 NUMERIC_FULL_DATE_RE = re.compile(r"(?<!\d)(?P<day>0?[1-9]|[12]\d|3[01])[./-](?P<month>0?[1-9]|1[0-2])[./-](?P<year>\d{4})(?!\d)")
@@ -152,8 +162,7 @@ def _validate_source_url(url: str) -> str:
         port = parsed.port
     except ValueError:
         raise UnsupportedSourceError("Недопустимый формат ссылки на событие.") from None
-    is_qtickets_event = host == "qtickets.events" or host.endswith(".qtickets.events")
-    if parsed.scheme.casefold() != "https" or not (host in ALLOWED_SOURCE_HOSTS or is_qtickets_event):
+    if parsed.scheme.casefold() != "https" or not (host in ALLOWED_SOURCE_HOSTS or host.endswith(".qtickets.events")):
         raise UnsupportedSourceError("Поддерживаются HTTPS-ссылки QTickets, Яндекс Афиши, Афиши.ру и Ticketscloud.")
     if parsed.username is not None or parsed.password is not None or port not in (None, 443):
         raise UnsupportedSourceError("Недопустимый формат ссылки на событие.")
@@ -222,7 +231,7 @@ class SourceEventClient:
             },
         )
         try:
-            with opener.open(request, timeout=self._timeout_seconds) as response:
+            with self._open_page(opener, request) as response:
                 final_url = response.geturl()
                 _validate_source_url(final_url)
                 content_type = response.headers.get_content_type()
@@ -240,6 +249,23 @@ class SourceEventClient:
             raise
         except (urllib.error.URLError, TimeoutError, OSError, LookupError, IncompleteRead):
             raise SourcePageError("Не удалось загрузить страницу события.") from None
+
+    def _open_page(self, opener: urllib.request.OpenerDirector, request: urllib.request.Request) -> HTTPResponse:
+        host = urlparse(request.full_url).hostname or ""
+        if host not in QTICKETS_HOSTS and not host.endswith(".qtickets.events"):
+            return opener.open(request, timeout=self._timeout_seconds)
+        # QTickets occasionally times out during the TLS handshake. Reserve
+        # part of the connection budget for a single retry of the same GET.
+        deadline = monotonic() + self._timeout_seconds
+        try:
+            return opener.open(request, timeout=self._timeout_seconds / 2)
+        except OSError as error:
+            reason = error.reason if isinstance(error, urllib.error.URLError) else error
+            remaining = deadline - monotonic()
+            transient = (TimeoutError, ConnectionResetError, ConnectionAbortedError)
+            if isinstance(error, urllib.error.HTTPError) or not isinstance(reason, transient) or remaining <= 0:
+                raise
+        return opener.open(request, timeout=remaining)
 
     async def _fetch_widget(self, url: str) -> list[SourceEvent]:
         params = parse_qs(urlparse(url).query)
@@ -336,8 +362,22 @@ def parse_event_page(url: str, html: str, *, requested_url: str | None = None) -
     if len(events) == 1 and event:
         events = [_merge_qtickets_metadata(events[0], event)]
     if events:
-        return _deduplicate(events)
-    return [event] if event else []
+        return [_qtickets_display_name(item) for item in _deduplicate(events)]
+    return [_qtickets_display_name(event, metadata_only=True)] if event else []
+
+
+def _qtickets_display_name(event: SourceEvent, *, metadata_only: bool = False) -> SourceEvent:
+    # Only shorten the title fallback after matching records and their statuses.
+    # A separate performer, a tour title or a different city must stay intact.
+    if not event.artist or "|" not in event.artist or (not metadata_only and event.artist != event.title):
+        return event
+    city_form = {"ростов-на-дону": "Ростове-на-Дону", "иркутск": "Иркутске"}.get(city_key(event.venue_city))
+    artist, _, subtitle = event.artist.rpartition("|")
+    if city_form and artist.strip() and re.fullmatch(
+        rf"(?:большой\s+)?сольный\s+концерт\s+в\s+{re.escape(city_form)}!?", subtitle.strip(), re.IGNORECASE,
+    ):
+        return event.model_copy(update={"artist": artist.strip()})
+    return event
 
 
 def _merge_qtickets_metadata(structured: SourceEvent, metadata: SourceEvent) -> SourceEvent:
@@ -354,7 +394,9 @@ def _merge_qtickets_metadata(structured: SourceEvent, metadata: SourceEvent) -> 
         structured.artist and metadata.artist
         and normalize_venue_key(structured.artist) != normalize_venue_key(metadata.artist)
     )
-    if date_conflict or venue_conflict or artist_conflict:
+    clock_conflict = structured.time and metadata.time and structured.time != metadata.time
+    city_conflict = metadata.venue_city and not _compatible_session_places(structured, metadata)
+    if date_conflict or clock_conflict or venue_conflict or city_conflict or artist_conflict:
         # These can be distinct sessions. Preserve the structured record and
         # request the clock if the only published time belongs to the other one.
         if not structured.time and (metadata.time or metadata.time_needs_confirmation):
@@ -366,6 +408,8 @@ def _merge_qtickets_metadata(structured: SourceEvent, metadata: SourceEvent) -> 
         for field in ("title", "artist", "venue_name", "description", "age_restriction", "image_url")
         if getattr(structured, field) is None and getattr(metadata, field) is not None
     }
+    if metadata.venue_city:
+        fallback.update(venue_city=structured.venue_city or metadata.venue_city, venue_city_candidate=None)
     if not structured.date and metadata.date:
         fallback.update(date=metadata.date, date_year=metadata.date_year)
     if not structured.time and not structured.time_needs_confirmation:
@@ -808,9 +852,16 @@ def _qtickets_from_meta(meta: dict[str, str], url: str) -> SourceEvent | None:
     if not title:
         return None
     description = _plain_text(meta.get("og:description") or meta.get("description"))
+    heading = re.sub(r" [–—-] Qtickets Афиша$", "", title, flags=re.IGNORECASE)
+    city = None
+    if re.match(r"Билеты\s+на\s+", heading, re.IGNORECASE):
+        suffix = QTICKETS_CITY_SUFFIX.search(heading)
+        if suffix and not QTICKETS_ANNOTATION.search(suffix["city"]):
+            city = suffix["city"]
+            heading = heading[:suffix.start()]
     schedule = QTICKETS_DOORS_AFTER_TIME.sub(
         lambda match: match["showtime"] if match["entry"] and match["entry"].zfill(5) != match["clock"].zfill(5) else "",
-        title,
+        heading,
     )
     schedule = QTICKETS_DOORS_BEFORE_TIME.sub("", schedule)
     dates = list(RUSSIAN_DATE_RE.finditer(schedule))
@@ -821,8 +872,7 @@ def _qtickets_from_meta(meta: dict[str, str], url: str) -> SourceEvent | None:
         or any(not same_event_date(dates[0]["date"], item["date"]) for item in dates[1:])
     )
     match = joint_dates or (dates[0] if dates else None)
-    artist: str | None = None
-    venue: str | None = None
+    before = after = ""
     date: str | None = None
     year: int | None = None
     if match:
@@ -835,15 +885,20 @@ def _qtickets_from_meta(meta: dict[str, str], url: str) -> SourceEvent | None:
         before = QTICKETS_TITLE_CLOCK.sub("", schedule[:match.start()]).strip(" ,.-—–:;")
         after = QTICKETS_TITLE_CLOCK.sub("", schedule[dates[-1].end():]).strip(" ,./-—–:;")
         after = re.sub(r"\s+(?:и|или)$", "", after, flags=re.IGNORECASE)
-        before = re.sub(r"^Билеты\s+на\s+", "", before, flags=re.IGNORECASE)
-        before = re.sub(
-            r"^(?:концерт|вечеринку|спектакль|шоу|фестиваль|лекцию|встречу)\s+",
-            "",
-            before,
-            flags=re.IGNORECASE,
-        )
-        artist = before or None
-        venue = re.split(r"\s*\([^)]*\)\s*$", after, maxsplit=1)[0].strip(" ,.-") or None
+    elif city and heading.count(",") == 1 and not COLON_CLOCK_TOKEN_RE.search(heading):
+        # QTickets also publishes "Билеты на концерт <name>, <venue> (<city>)"
+        # without a date. Keep the missing schedule for the editor to supply.
+        before, after = heading.split(",")
+    before = re.sub(r"^Билеты\s+на\s+", "", before, flags=re.IGNORECASE)
+    artist = re.sub(
+        r"^(?:концерт|вечеринку|спектакль|шоу|фестиваль|лекцию|встречу)\s+",
+        "",
+        before,
+        flags=re.IGNORECASE,
+    ).strip() or None
+    if not city:
+        after = re.split(r"\s*\([^)]*\)\s*$", after, maxsplit=1)[0]
+    venue = after.strip(" ,.-") or None
     clocks = [match[0] for match in COLON_CLOCK_TOKEN_RE.finditer(schedule)]
     showtimes = {clock.zfill(5) for clock in clocks if TIME_RE.fullmatch(clock)}
     invalid_time = any(not TIME_RE.fullmatch(clock) for clock in clocks)
@@ -858,6 +913,7 @@ def _qtickets_from_meta(meta: dict[str, str], url: str) -> SourceEvent | None:
         time=next(iter(showtimes)) if not (ambiguous_date or invalid_time) and len(showtimes) == 1 else None,
         time_needs_confirmation=ambiguous_date or invalid_time or (bool(COLON_CLOCK_TOKEN_RE.search(title)) and len(showtimes) != 1),
         venue_name=venue,
+        venue_city=city if venue else None,
         description=description,
         age_restriction=_find_age(f"{title} {description or ''}"),
         image_url=image,
@@ -902,7 +958,7 @@ def _calendar_parts(date: str) -> tuple[int, int, int | None] | None:
     word_date = re.fullmatch(r"(\d{1,2})\s*([а-я]+)(?:\s+(\d{4}))?", date.casefold())
     if word_date and word_date[2] in MONTHS[1:]:
         return int(word_date[1]), MONTHS.index(word_date[2]), int(word_date[3]) if word_date[3] else None
-    numeric = re.fullmatch(r"(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2,4}))?", date)
+    numeric = re.fullmatch(r"(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2}(?:\d{2})?))?", date)
     if numeric:
         year = int(numeric[3]) if numeric[3] else None
         if numeric[3] and len(numeric[3]) == 2:

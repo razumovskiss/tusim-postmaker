@@ -16,6 +16,7 @@ DESCRIPTION_URL_RE = re.compile(
     re.IGNORECASE,
 )
 RUSSIAN_WORD_RE = re.compile(r"[а-яё]", re.IGNORECASE)
+PROMO_LABEL_RE = re.compile(r"\bпромо[- ]?код\w*\b", re.IGNORECASE)
 
 
 class AgentRequest(BaseModel):
@@ -47,6 +48,8 @@ class AgentResult(BaseModel):
             raise ValueError("Description must contain 30–60 words")
         if DESCRIPTION_URL_RE.search(value):
             raise ValueError("Description must not contain URLs")
+        if PROMO_LABEL_RE.search(value):
+            raise ValueError("Promo codes belong to the editor-controlled ticket section")
         if sum(bool(RUSSIAN_WORD_RE.search(word)) for word in words) * 2 <= len(words):
             raise ValueError("Description must contain Russian prose")
         return value
