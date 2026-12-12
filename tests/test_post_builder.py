@@ -35,12 +35,14 @@ def _draft(description: str) -> EventDraft:
 
 
 def test_user_url_is_linked_in_header_and_tickets():
-    built = PostBuilder().build(_draft("Короткое описание концерта."), _template())
+    url = "https://ticketscloud.com/v1/widgets/common?event=example&token=test-widget&lang=ru"
+    draft = _draft("Короткое описание концерта.").model_copy(update={"event_url": url})
+    built = PostBuilder().build(draft, _template())
     links = [entity for entity in built.entities if entity.type == "text_link"]
 
     assert len(links) == 2
-    assert {link.url for link in links} == {"https://example.com/saluki"}
-    assert "https://example.com/saluki" not in built.text
+    assert {link.url for link in links} == {url}
+    assert url not in built.text
     assert "Билеты здесь" in built.text
 
 
@@ -85,9 +87,69 @@ def test_whole_header_bold_style_adapts_to_artist_length():
     assert bold.length == utf16_length("SALUKI В РОСТОВЕ-НА-ДОНУ!")
 
 
+def test_irkutsk_header_rebases_bold_and_ticket_link_in_utf16():
+    source_header = "X В РОСТОВЕ-НА-ДОНУ!"
+    template = _template().model_copy(update={
+        "source_text": source_header,
+        "header": HeaderTemplate(
+            style_entities=[StoredEntity(type="bold", offset=0, length=utf16_length(source_header))],
+        ),
+    })
+    draft = _draft("Описание.").model_copy(update={"artist": "🎸 Артист", "city": "Иркутск"})
+    built = PostBuilder().build(draft, template)
+    bold = next(entity for entity in built.entities if entity.type == "bold")
+    header_link = next(entity for entity in built.entities if entity.type == "text_link")
+    assert _entity_text(built.text, bold) == "🎸 АРТИСТ В ИРКУТСКЕ!"
+    assert _entity_text(built.text, header_link) == "🎸 АРТИСТ В ИРКУТСКЕ!"
+    assert header_link.url == draft.event_url
+
+
 def _entity_text(text, entity):
     raw = text.encode("utf-16-le")
     return raw[entity.offset * 2 : (entity.offset + entity.length) * 2].decode("utf-16-le")
+
+
+def test_regenerating_manual_caption_preserves_ticket_and_rich_footer():
+    draft = _draft("Описание.")
+    template = _template()
+    template.footer.text = "🙂 ТУСИМ здесь"
+    builder = PostBuilder()
+    original = builder.build(draft, template).text.replace("21 ноября", "29 ноября")
+    manual = builder.parse_manual_caption(original, draft, template)
+    assert manual is not None
+    built = builder.replace_manual_description(manual, "🎸 Новый вариант.", template)
+    assert built.text == original.replace(" Описание!", " 🎸 Новый вариант!")
+    links = [entity for entity in built.entities if entity.type == "text_link"]
+    assert len(links) == 2
+    assert links[1].offset == utf16_length(built.text[:built.text.index("Билеты ") + len("Билеты ")])
+    assert links[1].url == draft.event_url
+    emoji = next(entity for entity in built.entities if entity.type == "custom_emoji")
+    assert emoji.custom_emoji_id == "42" and _entity_text(built.text, emoji) == "🙂"
+
+
+def test_manual_edit_restores_ticket_link_before_footer_and_keeps_custom_emoji():
+    draft = _draft("Описание.")
+    template = _template()
+    template.tickets.before_link = RichFragment(text="🎟 Билеты ", entities=[
+        StoredEntity(type="custom_emoji", offset=0, length=utf16_length("🎟"), custom_emoji_id="43"),
+    ])
+    template.footer.text = "🙂 Канал здесь"
+    channel_url = "https://t.me/example_channel"
+    template.footer.entities.append(StoredEntity(
+        type="text_link", offset=utf16_length("🙂 Канал "), length=utf16_length("здесь"), url=channel_url,
+    ))
+    builder = PostBuilder()
+    text = builder.build(draft, template).text.replace(" Описание!", " 🎸 Описание после правки.")
+    entities = builder.reapply_known_entities(text, draft, template)
+    links = [entity for entity in entities if entity.type == "text_link"][1:]
+    assert [(entity.url, entity.offset, entity.length) for entity in links] == [
+        (draft.event_url, utf16_length(text[:text.index("Билеты здесь") + len("Билеты ")]), utf16_length("здесь")),
+        (channel_url, utf16_length(text[:text.index("Канал здесь") + len("Канал ")]), utf16_length("здесь")),
+    ]
+    assert [_entity_text(text, entity) for entity in links] == ["здесь", "здесь"]
+    assert [(entity.custom_emoji_id, _entity_text(text, entity)) for entity in entities if entity.type == "custom_emoji"] == [
+        ("43", "🎟"), ("42", "🙂"),
+    ]
 
 
 def test_info_block_gets_plain_labels_and_bold_values_without_custom_emoji():

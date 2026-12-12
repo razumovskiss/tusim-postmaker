@@ -9,9 +9,10 @@ import aiohttp
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.utils.token import TokenValidationError
 from pydantic import ValidationError
 
-from app.agent.deepseek_client import DeepSeekClient
+from app.agent.provider import create_agent
 from app.bot.handlers import build_router
 from app.bot.moderation import build_moderation_router
 from app.bot.polling import PollingRetryAfterMiddleware
@@ -30,6 +31,9 @@ from app.services.template_service import TemplateService
 from app.services.venue_service import VenueService
 
 
+logger = logging.getLogger(__name__)
+
+
 def configure_logging(settings: Settings) -> None:
     log_dir = settings.root_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -40,59 +44,71 @@ def configure_logging(settings: Settings) -> None:
     )
 
 
+async def _include_moderation(dispatcher: Dispatcher, settings: Settings, stack: AsyncExitStack) -> None:
+    if settings.antispam_chat_id is None:
+        return
+    try:
+        endpoint = await stack.enter_async_context(antispam_runtime())
+    except (OSError, ValueError, RuntimeError):
+        logger.error("Group moderation unavailable. Check the local TG-Spam installation.")
+        return
+    session = await stack.enter_async_context(aiohttp.ClientSession(
+        trust_env=False, cookie_jar=aiohttp.DummyCookieJar(), auto_decompress=False,
+    ))
+    checker = SpamChecker(session, endpoint.port, endpoint.password, endpoint.alive)
+    dispatcher.include_router(build_moderation_router(
+        settings.antispam_chat_id, settings.allowed_telegram_user_id, checker,
+    ))
+    logger.info("Group moderation ready")
+
+
 async def run() -> None:
     try:
         settings = Settings()
     except ValidationError:
-        print("Check TELEGRAM_BOT_TOKEN, ALLOWED_TELEGRAM_USER_ID and optional ANTISPAM_CHAT_ID in .env.")
+        print("Check TELEGRAM_BOT_TOKEN, ALLOWED_TELEGRAM_USER_ID, optional ANTISPAM_CHAT_ID and model settings in .env.")
         raise SystemExit(2)
     configure_logging(settings)
-    logger = logging.getLogger(__name__)
     database = Database(settings.database_path)
-    await database.connect()
-    await database.initialize()
-    venues = VenueService(database, settings.venues_seed_path)
-    await venues.initialize()
-    services = AppServices(
-        settings=settings,
-        database=database,
-        venues=venues,
-        parser=EventParser(venues, settings.default_time),
-        sources=SourceEventClient(),
-        enrichment=EventEnrichmentService(venues),
-        templates=TemplateService(database, settings.template_path),
-        builder=PostBuilder(settings.caption_limit),
-        images=ImageService(settings.images_dir),
-        queue=GenerationQueue(),
-        agent=DeepSeekClient(settings),
-    )
-    bot = Bot(token=settings.telegram_bot_token.get_secret_value(), default=DefaultBotProperties())
-    bot.session.middleware(PollingRetryAfterMiddleware())
-    dispatcher = Dispatcher(storage=MemoryStorage())
     try:
+        bot = Bot(token=settings.telegram_bot_token.get_secret_value(), default=DefaultBotProperties())
+    except TokenValidationError:
+        print("Check the format of TELEGRAM_BOT_TOKEN in .env.")
+        raise SystemExit(2) from None
+    try:
+        bot.session.middleware(PollingRetryAfterMiddleware())
+        await database.connect()
+        await database.initialize()
+        await database.clear_request_prompts()
+        venues = VenueService(database, settings.venues_seed_path)
+        await venues.initialize()
+        services = AppServices(
+            settings=settings,
+            database=database,
+            venues=venues,
+            parser=EventParser(venues, settings.default_time),
+            sources=SourceEventClient(),
+            enrichment=EventEnrichmentService(venues),
+            templates=TemplateService(database, settings.template_path),
+            builder=PostBuilder(settings.caption_limit),
+            images=ImageService(settings.images_dir),
+            queue=GenerationQueue(),
+            agent=create_agent(settings),
+        )
+        dispatcher = Dispatcher(storage=MemoryStorage())
         async with AsyncExitStack() as stack:
-            if settings.antispam_chat_id is not None:
-                try:
-                    endpoint = await stack.enter_async_context(antispam_runtime())
-                except (OSError, ValueError, RuntimeError):
-                    logger.error("Group moderation unavailable. Check the local TG-Spam installation.")
-                else:
-                    session = await stack.enter_async_context(aiohttp.ClientSession(
-                        trust_env=False, cookie_jar=aiohttp.DummyCookieJar(), auto_decompress=False,
-                    ))
-                    checker = SpamChecker(session, endpoint.port, endpoint.password, endpoint.alive)
-                    dispatcher.include_router(build_moderation_router(
-                        settings.antispam_chat_id, settings.allowed_telegram_user_id, checker,
-                    ))
-                    logger.info("Group moderation ready")
+            # The editor middleware stops processing non-private messages.
+            await _include_moderation(dispatcher, settings, stack)
             dispatcher.include_router(build_router(services))
             logger.info("TUSIM bot startup")
             await bot.delete_webhook(drop_pending_updates=False)
             await dispatcher.start_polling(bot, allowed_updates=dispatcher.resolve_used_update_types())
     finally:
         logger.info("TUSIM bot shutdown")
-        await bot.session.close()
-        await database.close()
+        try:
+            await database.close()
+        finally:
+            await bot.session.close()
 
 
 if __name__ == "__main__":
