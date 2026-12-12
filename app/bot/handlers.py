@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import logging
 import unicodedata
+from collections.abc import Callable, Coroutine
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from aiohttp import ClientResponseError
 from aiogram import Bot, F, Router
@@ -38,12 +39,14 @@ from app.bot.keyboards import (
     suggested_url_keyboard,
     venue_save_keyboard,
     verification_retry_keyboard,
+    with_cancel,
 )
 from app.bot.middleware import AllowedUserMiddleware
 from app.bot.states import EventStates, REPLACEMENT_POSTER_PROMPT
 from app.container import AppServices
 from app.db.database import Database
 from app.models import DraftStatus, EventDraft, PendingEvent, PreparedPreview, TemplateData, VerificationCleanup
+from app.services.active_operations import Operation, OperationStopped
 from app.services.entities import stored_entities, telegram_entities, utf16_length
 from app.services.event_address import city_key, is_complete_address, is_local_address, parse_address, same_venue_address
 from app.services.event_enrichment import require_local_time, source_confirmation_text
@@ -58,6 +61,7 @@ from app.services.venue_service import normalize_venue_key
 
 
 logger = logging.getLogger(__name__)
+Result = TypeVar("Result")
 
 URL_REQUEST_TEXT = "🔗 Пришли одну ссылку на билеты отдельным сообщением."
 
@@ -92,6 +96,30 @@ def build_router(services: AppServices) -> Router:
     allowed = AllowedUserMiddleware(services.settings.allowed_telegram_user_id, services.database)
     router.message.outer_middleware(allowed)
     router.callback_query.outer_middleware(allowed)
+
+    @router.callback_query(F.data == "work:cancel")
+    async def cancel_work(callback: CallbackQuery, state: FSMContext) -> None:
+        # This callback must not wait behind the poster or draft lock held
+        # by the operation. The original handler owns all cleanup.
+        if await state.get_state() == EventStates.cancelling.state:
+            await cancel_source_event(callback, state)
+        elif callback.message and services.operations.stop(callback.from_user.id, callback.message.message_id):
+            await callback.answer("Отменяю…")
+        else:
+            await callback.answer("Этот этап уже завершён.", show_alert=True)
+
+    @router.callback_query(F.data.startswith("cancel_edit:"))
+    async def cancel_edit(callback: CallbackQuery) -> None:
+        draft_id = callback.data.partition(":")[2]
+        if not callback.message or not await services.database.cancel_draft_edit_prompt(
+            draft_id, callback.from_user.id, callback.message.message_id,
+        ):
+            await callback.answer("Это приглашение уже закрыто.", show_alert=True)
+            return
+        with suppress(TelegramAPIError):
+            await callback.answer("Правка отменена.")
+        with suppress(TelegramAPIError):
+            await callback.message.edit_text("Правка отменена. Черновик сохранён.")
 
     @router.message(CommandStart())
     async def start(message: Message, state: FSMContext, editor_city: str) -> None:
@@ -284,8 +312,20 @@ def build_router(services: AppServices) -> Router:
             await message.answer("Сначала настрой шаблон: /setup_template")
             return
         photo = message.photo[-1]
+        upload = PendingEvent(
+            telegram_user_id=message.from_user.id, telegram_message_id=message.message_id, city=editor_city,
+            photo_file_id=photo.file_id, local_image_path="",
+            workflow_message_ids=[message.message_id, menu_message_id] if menu_message_id else [message.message_id],
+        )
+
+        async def download() -> str:
+            upload.local_image_path = str(await services.images.save_photo(bot, photo.file_id))
+            return upload.local_image_path
+
         try:
-            local_path = await services.images.save_photo(bot, photo.file_id)
+            local_path = await _run_poster_step(message, state, upload, services, "Загружаю афишу…", download)
+        except OperationStopped:
+            return
         except Exception as error:
             status = error.status if isinstance(error, ClientResponseError) and isinstance(error.status, int) else None
             logger.warning("Could not save poster for message %s: %s (HTTP %s)",
@@ -330,7 +370,7 @@ def build_router(services: AppServices) -> Router:
                     ("venue_address", bool(address)),
                 ) if present
             ],
-            workflow_message_ids=[message.message_id, menu_message_id] if menu_message_id else [message.message_id],
+            workflow_message_ids=upload.workflow_message_ids,
         )
         logger.info("Incoming event message id=%s", message.message_id)
         if suggestion := getattr(parsed, "suggested_url", None):
@@ -761,57 +801,15 @@ def build_router(services: AppServices) -> Router:
         if (await state.get_data()).get("prompt_message_id") != callback.message.message_id:
             await _remove_card_buttons(callback.message)
 
-    @router.callback_query(
-        StateFilter(EventStates.waiting_source_confirmation, EventStates.waiting_source_choice,
-                    EventStates.waiting_source_city, EventStates.waiting_source_artist,
-                    EventStates.waiting_url, EventStates.cancelling),
-        F.data == "source:cancel",
-    )
-    async def cancel_source_event(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    @router.callback_query(F.data == "source:cancel")
+    async def cancel_source_event(callback: CallbackQuery, state: FSMContext) -> None:
         card = callback.message
         if card is None:
             await callback.answer("Сообщение недоступно", show_alert=True)
             return
         pending = await _pending(state)
-        # Lock out generation before accessing the filesystem or Telegram.
-        await state.set_state(EventStates.cancelling)
-        await state.update_data(card_retry=None)
-        data = await state.get_data()
-        ids = data.get("cancel_remaining_messages")
-        if ids is None:
-            ids = _message_ids_to_delete(pending.workflow_message_ids, keep_message_id=card.message_id)
+        await _cancel_request(card, state, pending, services, callback)
 
-        image_failed = False
-        try:
-            services.images.delete_photo(pending.local_image_path)
-        except (OSError, ValueError):
-            logger.warning("Could not delete image for cancelled request %s", pending.telegram_message_id)
-            image_failed = True
-        remaining, undeletable, retry_after = await _delete_workflow_messages(bot, card.chat.id, ids)
-        undeletable = undeletable or data.get("cancel_undeletable", False)
-        await state.update_data(cancel_remaining_messages=remaining, cancel_undeletable=undeletable)
-
-        retry = bool(remaining) or image_failed
-        text = "отменена реализация поста"
-        if retry_after:
-            text += f"\n\nTelegram ограничил запросы. Повтори очистку через {retry_after} сек."
-        elif retry:
-            text += "\n\nОчистка прервалась. Нажми «Повторить очистку»."
-        elif undeletable:
-            text += "\n\nTelegram не дал удалить часть сообщений этой заявки."
-        try:
-            await card.edit_text(text, reply_markup=cancellation_retry_keyboard() if retry else None)
-        except TelegramAPIError as error:
-            # A timeout may have occurred after Telegram saved the edit.
-            if not isinstance(error, TelegramBadRequest) or "message is not modified" not in error.message.lower():
-                with suppress(TelegramAPIError):
-                    await callback.answer("Заявка отменена. Повтори очистку чуть позже.", show_alert=True)
-                return
-        if not retry:
-            await services.database.forget_request_prompts(pending.telegram_user_id, pending.telegram_message_id)
-            await state.clear()
-        with suppress(TelegramAPIError):
-            await callback.answer()
 
     @router.callback_query(EventStates.waiting_source_confirmation, F.data.startswith("source:edit:"))
     async def edit_source_event(callback: CallbackQuery, state: FSMContext) -> None:
@@ -876,14 +874,20 @@ def build_router(services: AppServices) -> Router:
         if draft.pending_preview and draft.pending_preview.needs_photo:
             await callback.answer("Для отправки нужна афиша. Открой /retry_preview.", show_alert=True)
             return
-        await callback.answer("Повторяю отправку…")
-
         if draft.status == DraftStatus.PENDING_GENERATION:
-            await services.database.update_draft_status(draft.id, DraftStatus.CREATING)
-            await _remove_card_buttons(callback.message)
-            await services.queue.run(lambda: _generate_preview_in_queue(callback.message, draft, services))
-        elif await _deliver_prepared_preview(callback.message, draft, services):
-            await _remove_card_buttons(callback.message)
+            status = await _draft_progress(callback, services, draft.id, "⚙️ Делаю пост…")
+            if status is None:
+                return
+            with services.operations.track(draft.telegram_user_id, status.message_id) as operation:
+                with suppress(TelegramAPIError):
+                    await callback.answer("Повторяю генерацию…")
+                await services.database.update_draft_status(draft.id, DraftStatus.CREATING)
+                await _remove_card_buttons(callback.message)
+                await _run_generation(callback.message, status, draft, services, operation)
+        else:
+            await callback.answer("Повторяю отправку…")
+            if await _deliver_prepared_preview(callback.message, draft, services):
+                await _remove_card_buttons(callback.message)
 
     @router.callback_query(F.data.startswith("regen:"))
     async def regenerate(callback: CallbackQuery) -> None:
@@ -908,16 +912,24 @@ def build_router(services: AppServices) -> Router:
                 await callback.answer(MANUAL_REGEN_UNAVAILABLE, show_alert=True)
                 return
         event = manual_caption.event if manual_caption else draft
-        await callback.answer("Делаю новый вариант…")
-        await services.database.update_draft_status(draft.id, DraftStatus.CREATING)
+        status = await _draft_progress(callback, services, draft.id, "Готовлю новое описание…")
+        if status is None:
+            return
         try:
-            result = await services.queue.run(
-                lambda: services.agent.regenerate_description(_agent_request(services, event, previous=event.description))
-            )
+            with services.operations.track(draft.telegram_user_id, status.message_id) as operation:
+                with suppress(TelegramAPIError):
+                    await callback.answer("Делаю новый вариант…")
+                await services.database.update_draft_status(draft.id, DraftStatus.CREATING)
+                result = await operation.run(lambda: services.queue.run(
+                    lambda: services.agent.regenerate_description(_agent_request(services, event, previous=event.description))
+                ))
             if manual_caption:
                 built = services.builder.replace_manual_description(manual_caption, result.description, template)
             else:
                 built = services.builder.build(draft.model_copy(update={"description": result.description}), template)
+        except OperationStopped:
+            await services.database.update_draft_status(draft.id, draft.status)
+            return
         except (CaptionTooLongError, TicketLineError) as error:
             await services.database.update_draft_status(draft.id, DraftStatus.ERROR)
             await _answer_for_draft(
@@ -933,6 +945,9 @@ def build_router(services: AppServices) -> Router:
             await services.database.update_draft_status(draft.id, DraftStatus.ERROR)
             await _answer_for_draft(callback.message, services, draft.id, agent_error_message(error))
             return
+        finally:
+            with suppress(TelegramAPIError):
+                await status.delete()
         await services.database.record_preview_edit(draft.id, callback.message.message_id, built.text)
         try:
             await callback.message.edit_caption(
@@ -1030,7 +1045,7 @@ def build_router(services: AppServices) -> Router:
         await _ask_for_full_edit(callback.message, services, draft_id, REPLACEMENT_POSTER_PROMPT)
 
     @router.message(EventStates.waiting_draft_photo, F.photo)
-    async def receive_draft_photo(message: Message, bot: Bot, edit_draft_id: str) -> None:
+    async def receive_draft_photo(message: Message, bot: Bot, edit_draft_id: str, edit_prompt_id: int) -> None:
         draft = await services.database.get_draft(edit_draft_id)
         if (draft is None or draft.telegram_user_id != message.from_user.id or draft.status != DraftStatus.PENDING_DELIVERY
                 or not (draft.pending_preview and draft.pending_preview.needs_photo)):
@@ -1038,12 +1053,40 @@ def build_router(services: AppServices) -> Router:
             return
         await services.database.append_draft_message(draft.id, message.message_id)
         file_id = message.photo[-1].file_id
-        try:
+        local_path = None
+
+        async def download() -> None:
+            nonlocal local_path
             local_path = await services.images.save_photo(bot, file_id)
+
+        try:
+            status = await _answer_for_draft(
+                message, services, draft.id, "Загружаю замену афиши…", reply_markup=with_cancel(action="work:cancel"),
+            )
+        except TelegramAPIError:
+            with suppress(TelegramAPIError):
+                await _ask_for_full_edit(message, services, draft.id, "Не удалось начать замену. " + REPLACEMENT_POSTER_PROMPT)
+            return
+        try:
+            with services.operations.track(draft.telegram_user_id, status.message_id) as operation:
+                await operation.run(download)
+        except OperationStopped:
+            await services.database.cancel_draft_edit_prompt(draft.id, draft.telegram_user_id, edit_prompt_id)
+            if local_path and str(local_path) != draft.local_image_path:
+                with suppress(OSError, ValueError):
+                    services.images.delete_photo(str(local_path))
+            with suppress(TelegramAPIError):
+                await _answer_for_draft(message, services, draft.id, "Замена отменена. Подпись сохранена. "
+                                        "Чтобы заменить фото позже, используй /retry_preview.")
+            return
         except Exception as error:
             logger.warning("Could not save replacement poster for draft %s: %s", draft.id, type(error).__name__)
-            await _answer_for_draft(message, services, draft.id, "Не удалось скачать афишу. " + REPLACEMENT_POSTER_PROMPT)
+            await _ask_for_full_edit(message, services, draft.id, "Не удалось скачать афишу. " + REPLACEMENT_POSTER_PROMPT)
             return
+        finally:
+            with suppress(TelegramAPIError):
+                await status.delete()
+        assert local_path is not None
         await services.database.replace_preview_poster(draft.id, file_id, local_path)
         updated = draft.model_copy(update={
             "image_file_id": file_id, "local_image_path": str(local_path),
@@ -1069,46 +1112,150 @@ def build_router(services: AppServices) -> Router:
                 await callback.message.delete()
 
     @router.callback_query(F.data.startswith("delete:"))
-    async def delete_draft(callback: CallbackQuery, bot: Bot) -> None:
-        draft_id = callback.data.split(":", 1)[1]
+    @router.callback_query(F.data.startswith("discard_pending:"))
+    async def delete_draft(callback: CallbackQuery) -> None:
+        action, draft_id = callback.data.split(":", 1)
         draft = await services.database.get_draft(draft_id)
         if draft is None or draft.telegram_user_id != callback.from_user.id or callback.message is None:
             await callback.answer("Черновик не найден", show_alert=True)
             return
-        if (draft.status == DraftStatus.PENDING_DELIVERY
+        if action == "discard_pending" and (
+            draft.status not in {DraftStatus.PENDING_GENERATION, DraftStatus.PENDING_DELIVERY}
+            or draft.workflow_message_ids[-1:] != [callback.message.message_id]
+        ):
+            await callback.answer("Эта карточка уже устарела.", show_alert=True)
+            return
+        if (action == "delete" and draft.status == DraftStatus.PENDING_DELIVERY
                 and not (draft.pending_preview and (draft.pending_preview.needs_correction or draft.pending_preview.needs_photo))
                 and await _preview_is_pending(callback, draft)):
             return
         if draft.verification_started:
             await callback.answer("Чистовое превью уже выбрано.", show_alert=True)
             return
-        if draft.status != DraftStatus.DELETING:
-            await services.database.update_draft_status(draft_id, DraftStatus.DELETING)
-        progress = draft.verification_cleanup
-        ids = progress.remaining_message_ids if progress else list(dict.fromkeys(
-            [*draft.workflow_message_ids, callback.message.message_id],
-        ))
-        remaining, undeletable, _ = await _delete_workflow_messages(
-            bot, callback.message.chat.id, ids, clear_controls=True,
-        )
-        if remaining:
-            await services.database.save_verification_cleanup(
-                draft_id, VerificationCleanup(remaining_message_ids=remaining,
-                                               has_undeletable_messages=undeletable or bool(progress and progress.has_undeletable_messages)),
-            )
-            await callback.answer("Очистка прервалась. Используй /retry_delete.", show_alert=True)
-            return
-        await services.database.delete_draft(draft_id)
-        if undeletable or (progress and progress.has_undeletable_messages):
-            await callback.answer("Черновик закрыт. Telegram не дал удалить часть сообщений.", show_alert=True)
-        else:
-            await callback.answer("Черновик удалён")
+        warning = await _discard_draft(callback.message, draft, services)
+        await callback.answer(warning or "Черновик удалён", show_alert=bool(warning))
 
     @router.message(StateFilter(None), F.text)
     async def text_without_poster(message: Message) -> None:
         await message.answer("Пришли фото афиши со ссылкой в подписи.")
 
     return router
+
+
+async def _discard_draft(message: Message, draft: EventDraft, services: AppServices) -> str | None:
+    # Called under the draft lock. Persist the decision before any cleanup so
+    # startup cannot resume a cancelled generation as a retryable draft.
+    if draft.status != DraftStatus.DELETING:
+        await services.database.update_draft_status(draft.id, DraftStatus.DELETING)
+    progress = draft.verification_cleanup
+    ids = progress.remaining_message_ids if progress else list(dict.fromkeys(
+        [*draft.workflow_message_ids, message.message_id],
+    ))
+    image_failed = False
+    try:
+        services.images.delete_photo(draft.local_image_path)
+    except ValueError:
+        # A legacy path outside the managed image directory is never deleted.
+        logger.warning("Skipped unmanaged image for draft %s", draft.id)
+    except OSError:
+        image_failed = True
+    remaining, undeletable, _ = await _delete_workflow_messages(message.bot, message.chat.id, ids, clear_controls=True)
+    undeletable = undeletable or bool(progress and progress.has_undeletable_messages)
+    if remaining or image_failed:
+        await services.database.save_verification_cleanup(
+            draft.id, VerificationCleanup(remaining_message_ids=remaining, has_undeletable_messages=undeletable),
+        )
+        return "Очистка прервалась. Используй /retry_delete."
+    await services.database.delete_draft(draft.id)
+    if undeletable:
+        return "Черновик закрыт. Telegram не дал удалить часть сообщений."
+    return None
+
+
+async def _cancel_request(
+    card: Message, state: FSMContext, pending: PendingEvent, services: AppServices,
+    callback: CallbackQuery | None = None,
+) -> None:
+    # Lock out generation before accessing the filesystem or Telegram.
+    await state.set_state(EventStates.cancelling)
+    await state.update_data(card_retry=None, prompt_message_id=card.message_id, pending=pending.model_dump(mode="json"))
+    await services.database.remember_prompt(pending.telegram_user_id, card.message_id, pending.telegram_message_id)
+    data = await state.get_data()
+    ids = data.get("cancel_remaining_messages")
+    if ids is None:
+        ids = _message_ids_to_delete(pending.workflow_message_ids, keep_message_id=card.message_id)
+
+    image_failed = False
+    try:
+        if pending.local_image_path:
+            services.images.delete_photo(pending.local_image_path)
+    except (OSError, ValueError):
+        logger.warning("Could not delete image for cancelled request %s", pending.telegram_message_id)
+        image_failed = True
+    remaining, undeletable, retry_after = await _delete_workflow_messages(card.bot, card.chat.id, ids)
+    undeletable = undeletable or data.get("cancel_undeletable", False)
+    await state.update_data(cancel_remaining_messages=remaining, cancel_undeletable=undeletable)
+
+    retry = bool(remaining) or image_failed
+    text = "отменена реализация поста"
+    if retry_after:
+        text += f"\n\nTelegram ограничил запросы. Повтори очистку через {retry_after} сек."
+    elif retry:
+        text += "\n\nОчистка прервалась. Нажми «Повторить очистку»."
+    elif undeletable:
+        text += "\n\nTelegram не дал удалить часть сообщений этой заявки."
+    try:
+        await card.edit_text(text, reply_markup=cancellation_retry_keyboard() if retry else None)
+    except TelegramAPIError as error:
+        # A timeout may have occurred after Telegram saved the edit.
+        if not isinstance(error, TelegramBadRequest) or "message is not modified" not in error.message.lower():
+            if callback:
+                with suppress(TelegramAPIError):
+                    await callback.answer("Заявка отменена. Повтори очистку чуть позже.", show_alert=True)
+            else:
+                with suppress(TelegramAPIError):
+                    notice = await card.answer(text, reply_markup=cancellation_retry_keyboard())
+                    await services.database.remember_prompt(
+                        pending.telegram_user_id, notice.message_id, pending.telegram_message_id,
+                    )
+                    # The fallback now serves as the receipt. The original
+                    # progress message was previously excluded from cleanup.
+                    await state.update_data(
+                        prompt_message_id=notice.message_id,
+                        cancel_remaining_messages=[*remaining, card.message_id],
+                    )
+            return
+    if not retry:
+        await services.database.forget_request_prompts(pending.telegram_user_id, pending.telegram_message_id)
+        await state.clear()
+    if callback:
+        with suppress(TelegramAPIError):
+            await callback.answer()
+
+
+async def _run_poster_step(
+    message: Message, state: FSMContext, pending: PendingEvent, services: AppServices,
+    text: str, start: Callable[[], Coroutine[Any, Any, Result]],
+) -> Result:
+    try:
+        status = await _answer_for_event(message, pending, text, reply_markup=with_cancel(action="work:cancel"))
+    except TelegramAPIError:
+        # A lost progress notice must not discard the editor's photo or URL.
+        return await start()
+    stopped = False
+    try:
+        with services.operations.track(pending.telegram_user_id, status.message_id) as operation:
+            return await operation.run(start)
+    except OperationStopped:
+        stopped = True
+        await _cancel_request(status, state, pending, services)
+        raise
+    finally:
+        if not stopped:
+            if pending.event_url:
+                await _store_pending(state, pending)
+            with suppress(TelegramAPIError):
+                await status.delete()
 
 
 def _requires_source_check(data: dict[str, Any], pending: PendingEvent) -> bool:
@@ -1143,14 +1290,18 @@ async def _enrich_or_advance(
     if not pending.event_url:
         await _advance_or_generate(message, state, services)
         return
-    await _notify_lookup(message, state, pending, "🔎 Читаю страницу события…")
     source_state = await state.get_data()
     expected_data = source_state.get("expected_source")
     expected = SourceEvent.model_validate(expected_data) if expected_data else None
     unavailable = False
     changed_session = False
     try:
-        events = await services.sources.fetch(pending.event_url)
+        events = await _run_poster_step(
+            message, state, pending, services, "🔎 Читаю страницу события…",
+            lambda: services.sources.fetch(pending.event_url),
+        )
+    except OperationStopped:
+        return
     except SourceSessionUnavailable as error:
         events = error.alternatives
         unavailable = True
@@ -1469,7 +1620,7 @@ async def _advance_or_generate(
             pending,
             URL_REQUEST_TEXT,
             next_state=EventStates.waiting_url,
-            state_updates=state_updates,
+            state_updates={**(state_updates or {}), "first_link_prompt": True},
         )
         return
     if not pending.artist:
@@ -1574,47 +1725,65 @@ async def _generate_preview(message: Message, state: FSMContext, pending: Pendin
     ahead = await services.queue.position()
     status = f"Добавил в очередь. Перед тобой: {ahead}" if ahead else "⚙️ Делаю пост…"
     try:
-        await _answer_for_event(message, pending, status)
+        progress = await _answer_for_event(message, pending, status, reply_markup=with_cancel(action="work:cancel"))
     except TelegramAPIError as error:
         logger.warning("Could not send generation status for message %s: %s", pending.telegram_message_id, type(error).__name__)
-        if await state.get_state() is not None:
-            with suppress(TelegramAPIError):
-                await _answer_for_event(message, pending, "Telegram прервал запуск. Повтори последнее действие по заявке.")
-            await _store_pending(state, pending)
-            return
-    draft = await services.database.create_draft(
-        pending, description="", age_restriction=None, extra_info=None, warnings=[], generation_template=template,
-    )
-    await services.database.forget_request_prompts(pending.telegram_user_id, pending.telegram_message_id)
-    await state.clear()
-    async with services.database.draft_lock(draft.id):
-        await services.queue.run(lambda: _generate_preview_in_queue(message, draft, services))
+        with suppress(TelegramAPIError):
+            await _answer_for_event(message, pending, "Telegram прервал запуск. Повтори последнее действие по заявке.")
+        await _store_pending(state, pending)
+        return
+    with services.operations.track(pending.telegram_user_id, progress.message_id) as operation:
+        draft = await services.database.create_draft(
+            pending, description="", age_restriction=None, extra_info=None, warnings=[], generation_template=template,
+        )
+        await services.database.forget_request_prompts(pending.telegram_user_id, pending.telegram_message_id)
+        await state.clear()
+        async with services.database.draft_lock(draft.id):
+            await _run_generation(message, progress, draft, services, operation)
 
 
-async def _generate_preview_in_queue(
-    message: Message, draft: EventDraft, services: AppServices,
+async def _build_preview(
+    draft: EventDraft, services: AppServices, operation: Operation,
+) -> tuple[EventDraft, PreparedPreview]:
+    pending, template = draft.generation_request, draft.template
+    assert pending is not None and template is not None
+    logger.info("Agent started for event message id=%s", pending.telegram_message_id)
+    result = await services.agent.generate_event_post(_agent_request(services, pending))
+    operation.check_stopped()
+    draft = draft.model_copy(update={
+        "description": result.description,
+        "extra_info": result.extra_info,
+        "agent_warnings": result.warnings,
+    })
+    try:
+        built = services.builder.build(draft, template)
+    except CaptionTooLongError:
+        shorter = await services.agent.regenerate_description(
+            _agent_request(services, pending, previous=result.description, shorten=True)
+        )
+        draft = draft.model_copy(update={"description": shorter.description, "agent_warnings": shorter.warnings})
+        built = services.builder.build(draft, template)
+    prepared = PreparedPreview(text=built.text, entities=stored_entities(built.entities))
+    return draft, prepared
+
+
+async def _run_generation(
+    message: Message, progress: Message, draft: EventDraft, services: AppServices, operation: Operation,
 ) -> None:
     pending, template = draft.generation_request, draft.template
     assert pending is not None and template is not None
     try:
-        logger.info("Agent started for event message id=%s", pending.telegram_message_id)
-        result = await services.agent.generate_event_post(_agent_request(services, pending))
-        draft = draft.model_copy(update={
-            "description": result.description,
-            "extra_info": result.extra_info,
-            "agent_warnings": result.warnings,
-        })
-        try:
-            built = services.builder.build(draft, template)
-        except CaptionTooLongError:
-            shorter = await services.agent.regenerate_description(
-                _agent_request(services, pending, previous=result.description, shorten=True)
-            )
-            draft = draft.model_copy(update={"description": shorter.description, "agent_warnings": shorter.warnings})
-            built = services.builder.build(draft, template)
-        prepared = PreparedPreview(text=built.text, entities=stored_entities(built.entities))
+        # Only the queue wait and model calls are interruptible. The result
+        # must be recorded before handing off to Telegram.
+        draft, prepared = await operation.run(lambda: services.queue.run(lambda: _build_preview(draft, services, operation)))
         await services.database.prepare_draft_delivery(draft, prepared, template)
         draft = draft.model_copy(update={"status": DraftStatus.PENDING_DELIVERY, "pending_preview": prepared})
+    except OperationStopped:
+        warning = await _discard_draft(progress, draft, services)
+        if warning:
+            with suppress(TelegramAPIError):
+                await message.answer(warning)
+        return
     except CaptionTooLongError:
         logger.warning("Generated caption exceeds Telegram limit for event message %s", pending.telegram_message_id)
         await services.database.update_draft_status(draft.id, DraftStatus.PENDING_GENERATION)
@@ -1633,6 +1802,9 @@ async def _generate_preview_in_queue(
         logger.warning("Draft generation failed for event message %s: %s", pending.telegram_message_id, type(error).__name__)
         await _retry_generation_after_failure(message, draft.id, services, "Не получилось собрать черновик.")
         return
+    finally:
+        with suppress(TelegramAPIError):
+            await progress.delete()
     await _deliver_prepared_preview(message, draft, services)
 
 
@@ -1820,7 +1992,7 @@ async def _answer_for_pending(
     state_updates: dict[str, Any] | None = None,
     **kwargs: Any,
 ) -> Message | None:
-    keyboard = kwargs.get("reply_markup")
+    keyboard = kwargs["reply_markup"] = with_cancel(kwargs.get("reply_markup"))
     if state_updates and state_updates.get("suggested_url"):
         kwargs["disable_web_page_preview"] = True
     try:
@@ -1839,12 +2011,12 @@ async def _answer_for_pending(
         current_retry = current_data.get("card_retry")
         if current_retry and _retry_card_evidence({key: current_retry.get(key) for key in snapshot}) != _retry_card_evidence(snapshot):
             await state.update_data(card_retry=None)
-        if not isinstance(keyboard, InlineKeyboardMarkup):
-            raise
-        notice = await _answer_for_event(
-            message, pending,
-            "Telegram не отправил карточку. Чтобы повторить отправку, пришли /retry_request.",
-        )
+        text = "Telegram не отправил карточку. Чтобы повторить отправку, пришли /retry_request."
+        try:
+            notice = await _answer_for_event(message, pending, text, reply_markup=with_cancel())
+        except TelegramAPIError:
+            # Keep command recovery available even if Telegram rejects inline controls.
+            notice = await _answer_for_event(message, pending, text)
         await database.remember_prompt(pending.telegram_user_id, notice.message_id, pending.telegram_message_id)
         previous_data = current_data.get("pending")
         previous = PendingEvent.model_validate(previous_data) if previous_data else pending
@@ -1858,7 +2030,8 @@ async def _answer_for_pending(
         return None
     await database.remember_prompt(pending.telegram_user_id, sent.message_id, pending.telegram_message_id)
     await state.update_data(pending=pending.model_dump(mode="json"), prompt_message_id=sent.message_id,
-                            card_retry=None, **{"suggested_url": None, "source_retry": False, **(state_updates or {})})
+                            card_retry=None, **{"suggested_url": None, "source_retry": False, "first_link_prompt": False,
+                                               **(state_updates or {})})
     if next_state is not None:
         await state.set_state(next_state)
     return sent
@@ -1896,8 +2069,21 @@ async def _answer_for_draft(
     return sent
 
 
+async def _draft_progress(callback: CallbackQuery, services: AppServices, draft_id: str, text: str) -> Message | None:
+    try:
+        return await _answer_for_draft(
+            callback.message, services, draft_id, text, reply_markup=with_cancel(action="work:cancel"),
+        )
+    except TelegramAPIError:
+        with suppress(TelegramAPIError):
+            await callback.answer("Не удалось начать работу. Нажми кнопку ещё раз.", show_alert=True)
+        return None
+
+
 async def _ask_for_full_edit(message: Message, services: AppServices, draft_id: str, text: str) -> None:
-    sent = await _answer_for_draft(message, services, draft_id, text)
+    sent = await _answer_for_draft(
+        message, services, draft_id, text, reply_markup=with_cancel(action=f"cancel_edit:{draft_id}"),
+    )
     await services.database.remember_draft_edit_prompt(draft_id, sent.message_id)
 
 

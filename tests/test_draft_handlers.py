@@ -23,6 +23,7 @@ from app.agent.client import AgentResponseError
 from app.bot.handlers import DELIVERY_RETRY_TEXT, build_router
 from app.bot.states import EventStates
 from app.models import DraftStatus, ParsedCaption, PendingEvent, RichFragment, StoredEntity, TemplateData, Venue
+from app.services.active_operations import ActiveOperations
 from app.services.entities import utf16_length
 from app.services.generation_queue import GenerationQueue
 from app.services.event_enrichment import EventEnrichmentService
@@ -49,14 +50,14 @@ class DraftChat:
             regenerate_description=AsyncMock(return_value=result.model_copy(update={"description": "Другой вариант."})),
         )
         services = SimpleNamespace(
-            database=database, agent=self.agent, queue=GenerationQueue(), builder=PostBuilder(),
+            database=database, agent=self.agent, queue=GenerationQueue(), builder=PostBuilder(), operations=ActiveOperations(),
             settings=SimpleNamespace(allowed_telegram_user_id=1, caption_limit=1024, root_dir=tmp_path,
                                      default_time="19:00"),
             templates=SimpleNamespace(
                 load=AsyncMock(return_value=TemplateData(captured_at=datetime.now(timezone.utc))),
                 is_configured=AsyncMock(return_value=True),
             ),
-            images=SimpleNamespace(save_photo=AsyncMock(return_value=tmp_path / "poster.jpg")),
+            images=SimpleNamespace(save_photo=AsyncMock(return_value=tmp_path / "poster.jpg"), delete_photo=Mock()),
             parser=SimpleNamespace(parse=AsyncMock(return_value=ParsedCaption(
                 raw_caption="", artist="Артист", date="21 ноября", event_url="https://example.com/event",
                 venue=Venue(key="club", name="Клуб", address="Улица, 1"),
@@ -1203,7 +1204,7 @@ async def test_yandex_public_schedule_routes_to_choice_or_manual_date(chat, venu
     await chat.send(10, photo=photo)
     if title_date:
         markup = chat.preview_keyboard(chat.outgoing[-1][0])
-        assert [row[0].text for row in markup.inline_keyboard] == ["1 декабря · 18:00", "1 декабря · 21:00"]
+        assert [row[0].text for row in markup.inline_keyboard] == ["1 декабря · 18:00", "1 декабря · 21:00", "❌ Отмена"]
     else:
         assert chat.outgoing[-1][1].text == "Какая дата мероприятия?"
     chat.agent.generate_event_post.assert_not_awaited()
@@ -1227,7 +1228,7 @@ async def test_yandex_asks_for_time_after_selecting_venue_without_linked_showtim
     photo = [{"file_id": "file", "file_unique_id": "unique", "width": 1, "height": 1}]
     await chat.send(10, photo=photo)
     markup = chat.preview_keyboard(chat.outgoing[-1][0])
-    assert [row[0].text for row in markup.inline_keyboard] == ["1 декабря · Зал А", "1 декабря · Зал Б"]
+    assert [row[0].text for row in markup.inline_keyboard] == ["1 декабря · Зал А", "1 декабря · Зал Б", "❌ Отмена"]
     card_id = chat.outgoing[-1][0]
 
     async def lose_button_removal_reply(method):
@@ -1431,7 +1432,7 @@ async def test_edit_reply_updates_the_draft_named_by_its_prompt(chat, database):
 
     await chat.click(20, f"edit:{draft_a.id}")
     prompt_a, invitation = chat.outgoing[-1]
-    assert invitation.reply_markup is None
+    assert invitation.reply_markup.inline_keyboard[-1][0].callback_data == f"cancel_edit:{draft_a.id}"
     await chat.click(21, f"edit:{draft_b.id}")
     prompt_b, _ = chat.outgoing[-1]
 
@@ -1504,7 +1505,8 @@ async def test_manual_edit_requires_ticket_correction_before_preview(chat, datab
     assert not any(isinstance(method, SendPhoto) for method in chat.requests)
     assert (await database.get_draft(draft.id)).caption_text is None
     correction_id, correction = chat.outgoing[-1]
-    assert "одну строку с билетами" in correction.text and correction.reply_markup is None
+    assert "одну строку с билетами" in correction.text
+    assert correction.reply_markup.inline_keyboard[-1][0].callback_data == f"cancel_edit:{draft.id}"
     assert await database.draft_for_edit_prompt(42, correction_id) == draft.id
 
     fixed = original.replace("Билеты здесь", "Билеты можно купить здесь")
@@ -1624,7 +1626,8 @@ async def test_long_caption_opens_actionable_manual_reply(chat):
     await chat.send_poster()
     await chat.click(chat.outgoing[-1][0], "source:confirm")
     _, prompt = chat.outgoing[-1]
-    assert "Пост слишком длинный" in prompt.text and prompt.reply_markup is None
+    assert "Пост слишком длинный" in prompt.text
+    assert prompt.reply_markup.inline_keyboard[-1][0].callback_data.startswith("cancel_edit:")
     await chat.reply(11, "Артист в Иркутске\n\nКороткое описание.\n\nБилеты здесь")
     assert any(isinstance(method, SendPhoto) for _, method in chat.outgoing)
 
@@ -1695,7 +1698,7 @@ async def test_rejected_manual_caption_stays_editable(chat, database, has_previe
     rejected = "Артист в Иркутске\n\nНовый текст.\n\nБилеты здесь"
     await chat.reply(30, rejected)
     rejection_prompt, notice = chat.outgoing[-1]
-    assert notice.reply_markup is None
+    assert notice.reply_markup.inline_keyboard[-1][0].callback_data == f"cancel_edit:{draft_id}"
     draft = await database.get_draft(draft_id)
     assert draft.pending_preview.text == rejected and draft.pending_preview.needs_correction
     if has_preview:
@@ -1719,7 +1722,7 @@ async def test_failed_first_generation_can_be_deleted_from_retry_card(chat, data
     (draft_id, _), = await database.pending_deliveries(42)
     card_id, card = chat.outgoing[-1]
     action = card.reply_markup.inline_keyboard[-1][0].callback_data
-    assert action == f"delete:{draft_id}"
+    assert action == f"discard_pending:{draft_id}"
     await chat.click(card_id, action)
     assert await database.get_draft(draft_id) is None
     assert not any(isinstance(method, SendPhoto) for method in chat.requests)
@@ -2071,7 +2074,8 @@ async def test_effective_event_cannot_match_blocked_sibling_after_selection_or_e
         await chat.reply(11, "21 ноября, 19:00")
 
     blocked_prompt = chat.outgoing[-1][1]
-    assert blocked_prompt.reply_markup is None and "недоступным сеансом" in blocked_prompt.text
+    assert "недоступным сеансом" in blocked_prompt.text
+    assert blocked_prompt.reply_markup.inline_keyboard[-1][0].callback_data == "source:cancel"
     chat.agent.generate_event_post.assert_not_awaited()
 
     await chat.reply(12, "22 ноября, 19:00")

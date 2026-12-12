@@ -464,6 +464,18 @@ class Database:
         )
         await self.connection.commit()
 
+    async def cancel_draft_edit_prompt(self, draft_id: str, user_id: int, message_id: int) -> bool:
+        """Close the current invitation under the caller's draft lock, keeping any prepared preview."""
+        async with self.connection.execute(
+            """UPDATE drafts SET edit_prompt_message_id=NULL
+            WHERE id=? AND telegram_user_id=? AND edit_prompt_message_id=?
+            AND verified_message_id IS NULL AND status NOT IN (?,?)""",
+            (draft_id, user_id, message_id, DraftStatus.VERIFIED.value, DraftStatus.DELETING.value),
+        ) as cursor:
+            cancelled = cursor.rowcount == 1
+        await self.connection.commit()
+        return cancelled
+
     async def draft_edit_prompts(self, user_id: int, *, photo: bool) -> list[tuple[int, int, str, str]]:
         async with self.connection.execute(
             """SELECT COALESCE(telegram_message_id, edit_prompt_message_id) AS sort_id,

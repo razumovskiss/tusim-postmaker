@@ -5,6 +5,17 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from app.services.source_events import BLOCKED_SESSION_STATUSES, SourceEvent
 
 
+def with_cancel(
+    keyboard: InlineKeyboardMarkup | None = None, *, action: str = "source:cancel",
+) -> InlineKeyboardMarkup:
+    rows = keyboard.inline_keyboard if keyboard else []
+    if keyboard and any(button.callback_data == action for row in rows for button in row):
+        return keyboard
+    return InlineKeyboardMarkup(inline_keyboard=[
+        *rows, [InlineKeyboardButton(text="❌ Отмена", callback_data=action)],
+    ])
+
+
 def draft_keyboard(draft_id: str, *, allow_regeneration: bool = True) -> InlineKeyboardMarkup:
     edit_row = [InlineKeyboardButton(text="📝 Редактировать", callback_data=f"edit:{draft_id}")]
     if allow_regeneration:
@@ -13,7 +24,7 @@ def draft_keyboard(draft_id: str, *, allow_regeneration: bool = True) -> InlineK
         inline_keyboard=[
             [InlineKeyboardButton(text="✅ Проверено", callback_data=f"verify:{draft_id}")],
             edit_row,
-            [InlineKeyboardButton(text="🗑 Удалить черновик", callback_data=f"delete:{draft_id}")],
+            [InlineKeyboardButton(text="❌ Отмена · удалить черновик", callback_data=f"delete:{draft_id}")],
         ]
     )
 
@@ -29,10 +40,9 @@ def delivery_retry_keyboard(
         action = InlineKeyboardButton(
             text="Повторить генерацию" if generation else "Повторить отправку", callback_data=f"deliver:{draft_id}",
         )
-    rows = [[action]]
-    if generation or correction or needs_photo:
-        rows.append([InlineKeyboardButton(text="🗑 Удалить черновик", callback_data=f"delete:{draft_id}")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [action], [InlineKeyboardButton(text="❌ Отмена · удалить черновик", callback_data=f"discard_pending:{draft_id}")],
+    ])
 
 
 def verification_retry_keyboard(draft_id: str) -> InlineKeyboardMarkup:

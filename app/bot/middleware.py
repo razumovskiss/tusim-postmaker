@@ -100,7 +100,7 @@ class AllowedUserMiddleware(BaseMiddleware):
                     first_link = (
                         link and job_id < message.message_id and not pending.get("event_url")
                         and not pending.get("source_caption", "").strip()
-                        and pending.get("workflow_message_ids") == [job_id, prompt_id]
+                        and data.get("first_link_prompt")
                     )
                     if prompt_id >= message.message_id and not first_link:
                         return None
@@ -120,12 +120,14 @@ class AllowedUserMiddleware(BaseMiddleware):
         if message.photo:
             # A bare photo may be a new poster, even with one pending replacement.
             targets[0] = "Новая афиша"
+        rows = [
+            [InlineKeyboardButton(text=label, callback_data=f"input:{prompt_id}")]
+            for prompt_id, label in targets.items()
+        ]
+        rows.append([InlineKeyboardButton(text="❌ Отмена", callback_data="input:cancel")])
         menu = await message.answer(
             "К какой афише относится сообщение? Афиши идут по порядку отправки.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text=label, callback_data=f"input:{prompt_id}")]
-                for prompt_id, label in targets.items()
-            ]),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
         )
         key = (message.from_user.id, menu.message_id)
         self._choices[key] = (message, set(targets))
@@ -135,6 +137,17 @@ class AllowedUserMiddleware(BaseMiddleware):
         key = (callback.from_user.id, callback.message.message_id)
         option = self._choices.get(key)
         value = callback.data.partition(":")[2]
+        if option and value == "cancel":
+            # Consume only this deferred input before Telegram can deliver another tap.
+            self._choices.pop(key)
+            with suppress(TelegramAPIError):
+                await callback.answer("Выбор отменён.")
+            try:
+                await callback.message.edit_text("Выбор отменён. Сообщение не добавлено ни к одной афише.")
+            except TelegramAPIError:
+                with suppress(TelegramAPIError):
+                    await callback.message.edit_reply_markup(reply_markup=None)
+            return None
         if not option or not value.isdecimal() or int(value) not in option[1]:
             await callback.answer("Выбор устарел. Пришли сообщение заново.", show_alert=True)
             return None
@@ -199,10 +212,16 @@ class AllowedUserMiddleware(BaseMiddleware):
             action, _, draft_id = (event.data or "").partition(":")
             if action == "input":
                 return await self._select_target(event, data)
-            if action in {"regen", "edit", "verify", "verify_retry", "delete", "deliver", "poster"} and draft_id:
+            if draft_id and action in {
+                "regen", "edit", "cancel_edit", "verify", "verify_retry", "delete", "discard_pending", "deliver", "poster",
+            }:
                 async with self.database.draft_lock(draft_id):
                     return await handler(event, data)
-            if (event.data or "").startswith(("source:", "venue:")):
+            if event.data == "work:cancel":
+                # Active work is not a prompt. Only a failed cleanup can
+                # promote its progress message to a retryable receipt.
+                job_id = await self.database.request_for_prompt(user.id, message.message_id)
+            elif (event.data or "").startswith(("source:", "venue:")):
                 job_id = await self.database.request_for_prompt(user.id, message.message_id)
                 if job_id is None:
                     await event.answer("Эта карточка устарела.", show_alert=True)
@@ -236,7 +255,7 @@ class AllowedUserMiddleware(BaseMiddleware):
                         if menu_message_id:
                             await self.database.append_draft_message(draft_id, menu_message_id)
                         action = EventStates.waiting_draft_photo if photo else EventStates.waiting_full_edit
-                        data.update(edit_draft_id=draft_id, raw_state=action.state)
+                        data.update(edit_draft_id=draft_id, edit_prompt_id=prompt_id, raw_state=action.state)
                         return await handler(event, data)
             if prompt_id:
                 job_id = None if photo else await self.database.request_for_prompt(user.id, prompt_id)
@@ -256,10 +275,14 @@ class AllowedUserMiddleware(BaseMiddleware):
             context = await state.get_data()
             current = context.get("prompt_message_id")
             if isinstance(event, CallbackQuery):
-                if current != message.message_id or raw_state is None:
+                cancelling_retry = (
+                    event.data == "source:cancel"
+                    and message.message_id == (context.get("card_retry") or {}).get("message_id")
+                )
+                if not cancelling_retry and (current != message.message_id or raw_state is None):
                     await event.answer("Эта карточка уже обработана.", show_alert=True)
                     return None
-                if raw_state == EventStates.cancelling.state and event.data != "source:cancel":
+                if raw_state == EventStates.cancelling.state and event.data not in {"source:cancel", "work:cancel"}:
                     await event.answer("Заявка отменена.", show_alert=True)
                     return None
             elif retry_request:

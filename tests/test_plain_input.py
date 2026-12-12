@@ -64,7 +64,8 @@ async def test_clean_link_selects_only_between_open_link_questions(chat):
     chat.services.sources.fetch.reset_mock()
     await chat.send(12, text=TICKET)
     menu_id, menu = chat.outgoing[-1]
-    assert len(menu.reply_markup.inline_keyboard) == 2
+    assert len(menu.reply_markup.inline_keyboard) == 3
+    assert menu.reply_markup.inline_keyboard[-1][0].callback_data == "input:cancel"
     await chat.click(menu_id, choice(menu, "Ссылка"))
     chat.services.sources.fetch.assert_awaited_once_with(TICKET)
     assert await poster_state(chat, 11).get_state() == EventStates.waiting_url.state
@@ -118,7 +119,7 @@ async def test_plain_link_and_correction_do_not_need_replies(chat):
     chat.services.parser.parse.return_value.event_url = None
     await chat.send_poster()
     _, prompt = chat.outgoing[-1]
-    assert prompt.reply_markup is None
+    assert prompt.reply_markup.inline_keyboard[-1][0].callback_data == "source:cancel"
     url = "https://qtickets.ru/event/test?utm_source=abc"
     await chat.send(2001, text="Билеты", entities=[
         {"type": "text_link", "offset": 0, "length": 6, "url": url},
