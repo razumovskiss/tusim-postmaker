@@ -107,6 +107,12 @@ def suggested_url_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
+def source_retry_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Повторить загрузку", callback_data="source:retry_url")],
+    ])
+
+
 def event_option_keyboard(*, promo: bool, enabled: bool) -> InlineKeyboardMarkup:
     rows = []
     if promo:

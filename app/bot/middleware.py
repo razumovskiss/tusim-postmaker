@@ -15,6 +15,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from app.bot.states import EventStates
 from app.db.database import Database
 from app.models import DEFAULT_CITY
+from app.services.event_parser import ticket_input
 
 
 TEXT_QUESTIONS = {
@@ -35,21 +36,50 @@ def _poster_context(state: FSMContext, job_id: int) -> FSMContext:
     return FSMContext(state.storage, replace(state.key, destiny=f"poster:{job_id}"))
 
 
+def _single_link(message: Message) -> bool:
+    text = message.text or ""
+    ticket = ticket_input(text, message.entities)
+    return bool(ticket.url or ticket.suggested_url) and any(
+        not text[:start].strip() and not text[end:].strip() for start, end in ticket.spans
+    )
+
+
+def _quotes_start(message: Message) -> bool:
+    quoted = message.reply_to_message
+    if not quoted or not message.photo or not message.caption:
+        return False
+    text = quoted.text or ""
+    welcome = text.startswith("Твой город: ") and "\n\nОтправь афишу со ссылкой" in text
+    return (text == "/start" or welcome) and bool(ticket_input(message.caption, message.caption_entities).url)
+
+
 class AllowedUserMiddleware(BaseMiddleware):
     def __init__(self, owner_id: int, database: Database) -> None:
         self.owner_id = owner_id
         self.database = database
         self._locks: weakref.WeakValueDictionary[tuple[int, int | str], asyncio.Lock] = weakref.WeakValueDictionary()
         self._choices: dict[tuple[int, int], tuple[Message, set[int]]] = {}
+        self._uploads: dict[tuple[int, int], asyncio.Event] = {}
 
     async def _targets(
-        self, state: FSMContext, user_id: int, *, photo: bool, retry: bool,
-    ) -> dict[int, str]:
+        self, state: FSMContext, user_id: int, message: Message, *, photo: bool, retry: bool,
+    ) -> dict[int, str] | None:
         # Prompt IDs remain stable until a new question succeeds. Only text questions
         # compete for text input. Confirmation buttons do not consume messages.
         options = []
+        link = not photo and not retry and _single_link(message)
+        if link:
+            # Only a standalone link waits for unfinished bare posters from this editor.
+            for (owner, poster_id), ready in list(self._uploads.items()):
+                if owner == user_id and poster_id < message.message_id:
+                    await ready.wait()
+                    if await _poster_context(state, poster_id).get_state() != EventStates.waiting_url.state:
+                        return None
         if not photo:
             for job_id in await self.database.open_request_ids(user_id):
+                if link and job_id > message.message_id:
+                    # The next photo may have finished downloading first.
+                    continue
                 context = _poster_context(state, job_id)
                 data = await context.get_data()
                 if retry:
@@ -58,13 +88,28 @@ class AllowedUserMiddleware(BaseMiddleware):
                     pending = card.get("pending", {})
                 else:
                     prompt_id = data.get("prompt_message_id")
-                    label = TEXT_QUESTIONS.get(await context.get_state())
+                    question = await context.get_state()
+                    retry_link = data.get("source_retry") and question == EventStates.waiting_artist.state
+                    if link and question != EventStates.waiting_url.state and not retry_link:
+                        continue
+                    label = "Ссылка или артист" if retry_link else TEXT_QUESTIONS.get(question)
                     pending = data.get("pending", {})
                 if prompt_id and label:
+                    # A URL can be sent between a photo and the bot's first question.
+                    # Do not relax ordering for a later correction or a changed prompt.
+                    first_link = (
+                        link and job_id < message.message_id and not pending.get("event_url")
+                        and not pending.get("source_caption", "").strip()
+                        and pending.get("workflow_message_ids") == [job_id, prompt_id]
+                    )
+                    if prompt_id >= message.message_id and not first_link:
+                        return None
                     title = pending.get("artist") or pending.get("venue_name") or pending.get("unknown_venue_name")
                     options.append((job_id, prompt_id, label, title, pending.get("date")))
-        if not retry:
+        if not retry and not link:
             for job_id, prompt_id, artist, date in await self.database.draft_edit_prompts(user_id, photo=photo):
+                if prompt_id >= message.message_id:
+                    return None
                 options.append((job_id, prompt_id, "Заменить" if photo else "Изменить пост", artist, date))
         return {
             prompt_id: f"{index}. " + " · ".join(part for part in (label, title, date) if part)[:56]
@@ -120,6 +165,25 @@ class AllowedUserMiddleware(BaseMiddleware):
         message = event.message if isinstance(event, CallbackQuery) else event
         if user is None or not isinstance(message, Message) or message.chat.type != "private":
             return None
+        if (isinstance(event, Message) and event.photo and not event.reply_to_message and not event.media_group_id
+                and not (event.caption or "").strip() and data.get("raw_state") != EventStates.waiting_template.state):
+            key = (user.id, event.message_id)
+            ready = self._uploads[key] = asyncio.Event()
+            try:
+                return await self._route(handler, event, data)
+            finally:
+                self._uploads.pop(key, None)
+                ready.set()
+        return await self._route(handler, event, data)
+
+    async def _route(
+        self,
+        handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+        event: Message | CallbackQuery,
+        data: dict[str, Any],
+    ) -> Any:
+        user = event.from_user
+        message = event.message if isinstance(event, CallbackQuery) else event
         is_owner = user.id == self.owner_id
         city = DEFAULT_CITY if is_owner else await self.database.editor_city(user.id)
         if city is None:
@@ -151,12 +215,12 @@ class AllowedUserMiddleware(BaseMiddleware):
                 return await handler(event, data)
             photo = bool(message.photo)
             prompt_id = data.get("selected_prompt")
-            if message.reply_to_message:
+            if message.reply_to_message and not _quotes_start(message):
                 # Voluntary replies to a superseded question must not reach another job.
                 prompt_id = message.reply_to_message.message_id
             elif prompt_id is None and not (message.caption or "").strip():
-                targets = await self._targets(state, user.id, photo=photo, retry=retry_request)
-                if targets and max(targets) >= message.message_id:
+                targets = await self._targets(state, user.id, message, photo=photo, retry=retry_request)
+                if targets is None:
                     await message.answer(STALE_PROMPT)
                     return None
                 if len(targets) > 1 or (targets and photo):

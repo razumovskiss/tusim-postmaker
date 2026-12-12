@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import socket
+import ssl
 import urllib.error
 import urllib.request
 from collections import Counter
@@ -11,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from html import unescape
 from html.parser import HTMLParser
-from http.client import HTTPResponse, IncompleteRead
+from http.client import HTTPException, IncompleteRead
 from time import monotonic
 from typing import Any
 from urllib.parse import parse_qs, urljoin, urlparse
@@ -86,6 +88,35 @@ SINGLE_SHOWTIME_RE = re.compile(
 
 class SourcePageError(RuntimeError):
     pass
+
+
+class SourceFetchError(SourcePageError):
+    """A safe category for the editor, without exception text or the request URL."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__("Не удалось загрузить страницу события.")
+        safe = re.fullmatch(r"timeout|dns|tls|connection|http_[1-5][0-9]{2}|incomplete|size|content_type|encoding", reason)
+        self.reason = reason if safe else "network"
+
+
+def _network_failure(error: Exception) -> tuple[str, bool]:
+    """Return the diagnostic category and whether a fresh GET may help."""
+    if isinstance(error, urllib.error.HTTPError):
+        return f"http_{error.code}", False
+    cause = error.reason if isinstance(error, urllib.error.URLError) else error
+    if isinstance(cause, TimeoutError):
+        return "timeout", True
+    if isinstance(cause, ConnectionError):
+        return "connection", isinstance(cause, (ConnectionResetError, ConnectionAbortedError))
+    if isinstance(cause, socket.gaierror):
+        return "dns", False
+    if isinstance(cause, ssl.SSLError):
+        return "tls", False
+    if isinstance(cause, IncompleteRead):
+        return "incomplete", False
+    if isinstance(cause, (LookupError, UnicodeError)):
+        return "encoding", False
+    return "network", False
 
 
 class UnsupportedSourceError(SourcePageError):
@@ -179,6 +210,14 @@ def is_supported_source_url(url: str) -> bool:
     return True
 
 
+def is_qtickets_url(url: str) -> bool:
+    try:
+        host = _validate_source_url(url)
+    except UnsupportedSourceError:
+        return False
+    return host in QTICKETS_HOSTS or host.endswith(".qtickets.events")
+
+
 def is_event_source_url(url: str) -> bool:
     try:
         host = _validate_source_url(url)
@@ -211,7 +250,13 @@ class SourceEventClient:
         if host == "ticketscloud.com":
             events = await self._fetch_widget(url)
         else:
-            html, final_url = await asyncio.to_thread(self._fetch_html, url)
+            # urllib's socket timeout applies per operation. Also cap the
+            # editor's overall wait for both QTickets requests together.
+            timeout = self._timeout_seconds if is_qtickets_url(url) else None
+            try:
+                html, final_url = await asyncio.wait_for(asyncio.to_thread(self._fetch_html, url), timeout)
+            except TimeoutError:
+                raise SourceFetchError("timeout") from None
             events = parse_event_page(final_url, html, requested_url=url)
             for event in events:
                 event.source_url = url
@@ -221,6 +266,26 @@ class SourceEventClient:
         return useful
 
     def _fetch_html(self, url: str) -> tuple[str, str]:
+        # A QTickets connection may time out during the handshake or while
+        # reading the body. A retry must start from the original link and
+        # discard the previous response, including any redirects.
+        qtickets = is_qtickets_url(url)
+        deadline = monotonic() + self._timeout_seconds
+        timeout = self._timeout_seconds / 2 if qtickets else self._timeout_seconds
+        for attempt in range(2):
+            try:
+                return self._fetch_html_once(url, timeout)
+            except (OSError, HTTPException, LookupError, UnicodeError) as error:
+                reason, transient = _network_failure(error)
+                if attempt or not qtickets or not transient:
+                    break
+                timeout = deadline - monotonic()
+                if timeout <= 0:
+                    break
+        raise SourceFetchError(reason)
+
+    @staticmethod
+    def _fetch_html_once(url: str, timeout: float) -> tuple[str, str]:
         opener = urllib.request.build_opener(_SafeRedirectHandler())
         request = urllib.request.Request(
             url,
@@ -230,42 +295,22 @@ class SourceEventClient:
                 "User-Agent": "TUSIM-Post-Generator/1.1 (+local editorial tool)",
             },
         )
-        try:
-            with self._open_page(opener, request) as response:
-                final_url = response.geturl()
-                _validate_source_url(final_url)
-                content_type = response.headers.get_content_type()
-                if content_type not in {"text/html", "application/xhtml+xml"}:
-                    raise SourcePageError("Источник вернул неожиданный формат данных.")
-                raw = response.read(MAX_PAGE_BYTES + 1)
-                if len(raw) > MAX_PAGE_BYTES:
-                    raise SourcePageError("Страница события слишком большая.")
-                # A capped urllib read can return at EOF before consuming the declared body length.
-                if response.length:
-                    raise SourcePageError("Источник вернул неполную страницу события.")
-                charset = response.headers.get_content_charset() or "utf-8"
+        with opener.open(request, timeout=timeout) as response:
+            final_url = response.geturl()
+            _validate_source_url(final_url)
+            if response.headers.get_content_type() not in {"text/html", "application/xhtml+xml"}:
+                raise SourceFetchError("content_type")
+            raw = response.read(MAX_PAGE_BYTES + 1)
+            if len(raw) > MAX_PAGE_BYTES:
+                raise SourceFetchError("size")
+            # A capped urllib read can return at EOF before consuming the declared body length.
+            if response.length:
+                raise SourceFetchError("incomplete")
+            charset = response.headers.get_content_charset() or "utf-8"
+            try:
                 return raw.decode(charset, errors="replace"), final_url
-        except UnsupportedSourceError:
-            raise
-        except (urllib.error.URLError, TimeoutError, OSError, LookupError, IncompleteRead):
-            raise SourcePageError("Не удалось загрузить страницу события.") from None
-
-    def _open_page(self, opener: urllib.request.OpenerDirector, request: urllib.request.Request) -> HTTPResponse:
-        host = urlparse(request.full_url).hostname or ""
-        if host not in QTICKETS_HOSTS and not host.endswith(".qtickets.events"):
-            return opener.open(request, timeout=self._timeout_seconds)
-        # QTickets occasionally times out during the TLS handshake. Reserve
-        # part of the connection budget for a single retry of the same GET.
-        deadline = monotonic() + self._timeout_seconds
-        try:
-            return opener.open(request, timeout=self._timeout_seconds / 2)
-        except OSError as error:
-            reason = error.reason if isinstance(error, urllib.error.URLError) else error
-            remaining = deadline - monotonic()
-            transient = (TimeoutError, ConnectionResetError, ConnectionAbortedError)
-            if isinstance(error, urllib.error.HTTPError) or not isinstance(reason, transient) or remaining <= 0:
-                raise
-        return opener.open(request, timeout=remaining)
+            except (LookupError, ValueError):
+                raise SourceFetchError("encoding") from None
 
     async def _fetch_widget(self, url: str) -> list[SourceEvent]:
         params = parse_qs(urlparse(url).query)

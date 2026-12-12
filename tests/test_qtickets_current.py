@@ -1,16 +1,32 @@
+import asyncio
 import json
+import socket
+import ssl
 import urllib.error
+from http.client import IncompleteRead
 from unittest.mock import MagicMock
 
 import pytest
 
 from app.services.source_events import (
-    MAX_PAGE_BYTES, SourceEventClient, SourcePageError, UnsupportedSourceError, is_event_source_url, parse_event_page,
+    MAX_PAGE_BYTES, SourceEventClient, SourceFetchError, SourcePageError, UnsupportedSourceError,
+    is_event_source_url, is_qtickets_url, parse_event_page,
 )
 
 
 SHORT_URL = "https://qtickets.ru/event/123?base_color=ABC123&ref=exact!"
 CATALOG_URL = "https://example.qtickets.events/123-concert"
+
+
+@pytest.mark.parametrize("url,expected", [
+    (SHORT_URL, True), (CATALOG_URL, True), ("https://www.qtickets.ru/", True),
+    ("https://qtickets.events/about", True), ("https://afisha.yandex.ru/event/123", False),
+    ("https://qtickets.ru.example/event/123", False), ("https://evilqtickets.events/", False),
+    ("https://example@qtickets.ru/", False), ("https://qtickets.ru:8080/", False),
+    ("http://example.qtickets.events/", False),
+])
+def test_qtickets_provider_detection_uses_the_same_https_allowlist_as_fetch(url, expected):
+    assert is_qtickets_url(url) is expected
 
 
 def _page(title, *records):
@@ -163,6 +179,36 @@ async def test_qtickets_retries_a_transient_connection_error_once_on_the_same_ur
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error", [TimeoutError(), ConnectionResetError(), ConnectionAbortedError()])
+async def test_qtickets_restarts_the_same_get_on_interrupted_read(opener, error, monkeypatch):
+    times = iter((0.0, 5.0))
+    monkeypatch.setattr("app.services.source_events.monotonic", lambda: next(times))
+    first = _response(CATALOG_URL)
+    first.read.side_effect = error
+    second = _response(SHORT_URL)
+    opener.open.side_effect = [first, second]
+    event, = await SourceEventClient().fetch(SHORT_URL)
+    assert (event.source_url, event.artist) == (SHORT_URL, "Группа")
+    first.__exit__.assert_called_once()
+    for response in (first, second):
+        response.read.assert_called_once_with(MAX_PAGE_BYTES + 1)
+    assert [call.args[0].full_url for call in opener.open.call_args_list] == [SHORT_URL, SHORT_URL]
+    assert [call.kwargs["timeout"] for call in opener.open.call_args_list] == [6.0, 7.0]
+
+
+@pytest.mark.asyncio
+async def test_qtickets_has_one_retry_for_open_and_read_combined(opener):
+    response = _response(CATALOG_URL)
+    response.read.side_effect = TimeoutError("private diagnostic")
+    opener.open.side_effect = [ConnectionResetError(), response]
+    with pytest.raises(SourceFetchError) as caught:
+        await SourceEventClient().fetch(CATALOG_URL)
+    assert opener.open.call_count == 2
+    assert caught.value.reason == "timeout"
+    assert "private diagnostic" not in str(caught.value)
+
+
+@pytest.mark.asyncio
 async def test_qtickets_no_third_attempt(opener):
     opener.open.side_effect = TimeoutError()
     with pytest.raises(SourcePageError):
@@ -181,6 +227,17 @@ async def test_qtickets_does_not_retry_after_exhausting_connection_budget(opener
 
 
 @pytest.mark.asyncio
+async def test_qtickets_limits_total_wait_even_when_the_socket_keeps_receiving_data(monkeypatch):
+    async def stalled_request(*args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("app.services.source_events.asyncio.to_thread", stalled_request)
+    with pytest.raises(SourceFetchError) as caught:
+        await asyncio.wait_for(SourceEventClient(timeout_seconds=0.01).fetch(CATALOG_URL), timeout=1)
+    assert caught.value.reason == "timeout"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("url,error", [
     (SHORT_URL, urllib.error.HTTPError(SHORT_URL, 403, "Denied", {}, None)),
     (SHORT_URL, UnsupportedSourceError("Unsafe redirect")),
@@ -194,10 +251,54 @@ async def test_no_retry_for_permanent_errors_or_other_providers(opener, url, err
 
 
 @pytest.mark.asyncio
-async def test_no_retry_for_oversized_page(opener):
-    response = _response(SHORT_URL)
-    response.read.return_value = b"x" * (MAX_PAGE_BYTES + 1)
-    opener.open.return_value = response
-    with pytest.raises(SourcePageError):
+@pytest.mark.parametrize("error,reason", [
+    (urllib.error.HTTPError(SHORT_URL, 403, "private diagnostic", {}, None), "http_403"),
+    (urllib.error.URLError(socket.gaierror("private diagnostic")), "dns"),
+    (urllib.error.URLError(ssl.SSLCertVerificationError("private diagnostic")), "tls"),
+    (ConnectionRefusedError("private diagnostic"), "connection"),
+    (urllib.error.URLError("private diagnostic"), "network"),
+])
+async def test_html_fetch_error_keeps_only_a_safe_category(opener, error, reason):
+    opener.open.side_effect = error
+    with pytest.raises(SourceFetchError) as caught:
         await SourceEventClient().fetch(SHORT_URL)
+    assert opener.open.call_count == 1
+    assert caught.value.reason == reason
+    assert "private diagnostic" not in repr(caught.value) and SHORT_URL not in str(caught.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure,reason", [
+    ("oversized", "size"), ("short", "incomplete"), ("chunked", "incomplete"),
+    ("binary", "content_type"), ("charset", "encoding"), ("null-in-charset", "encoding"),
+])
+async def test_qtickets_does_not_retry_rejected_responses(opener, failure, reason):
+    response = _response(SHORT_URL)
+    if failure == "oversized":
+        response.read.return_value = b"x" * (MAX_PAGE_BYTES + 1)
+    elif failure == "short":
+        response.length = 5
+    elif failure == "chunked":
+        response.read.side_effect = IncompleteRead(response.read.return_value)
+    elif failure == "binary":
+        response.headers.get_content_type.return_value = "image/png"
+    elif failure == "charset":
+        response.headers.get_content_charset.return_value = "unknown-encoding"
+    elif failure == "null-in-charset":
+        response.headers.get_content_charset.return_value = "utf-8\x00"
+    opener.open.return_value = response
+    with pytest.raises(SourceFetchError) as caught:
+        await SourceEventClient().fetch(SHORT_URL)
+    assert caught.value.reason == reason
+    assert opener.open.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_page_without_facts_is_not_a_transport_failure(opener):
+    response = _response(SHORT_URL)
+    response.read.return_value = b"<html></html>"
+    opener.open.return_value = response
+    with pytest.raises(SourcePageError) as caught:
+        await SourceEventClient().fetch(SHORT_URL)
+    assert type(caught.value) is SourcePageError
     assert opener.open.call_count == 1

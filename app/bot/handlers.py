@@ -34,6 +34,7 @@ from app.bot.keyboards import (
     source_choice,
     source_choice_keyboard,
     source_confirmation_keyboard,
+    source_retry_keyboard,
     suggested_url_keyboard,
     venue_save_keyboard,
     verification_retry_keyboard,
@@ -49,8 +50,8 @@ from app.services.event_enrichment import require_local_time, source_confirmatio
 from app.services.event_parser import PROMO_CODE_RE, parse_editor_schedule, parse_reschedule, ticket_input
 from app.services.post_builder import CaptionTooLongError, TicketLineError
 from app.services.source_events import (
-    BLOCKED_SESSION_STATUSES, SourceEvent, SourcePageError, SourceSessionUnavailable, is_calendar_date,
-    matches_afisha_session, same_event_date,
+    BLOCKED_SESSION_STATUSES, SourceEvent, SourceFetchError, SourcePageError, SourceSessionUnavailable,
+    UnsupportedSourceError, is_calendar_date, is_qtickets_url, matches_afisha_session, same_event_date,
 )
 from app.services.template_service import TemplateCaptureError, TemplateService
 from app.services.venue_service import normalize_venue_key
@@ -386,7 +387,7 @@ def build_router(services: AppServices) -> Router:
         try:
             await _enrich_or_advance(message, state, pending, services)
         except TelegramAPIError:
-            if await state.get_state() != EventStates.waiting_url.state:
+            if await state.get_state() != EventStates.waiting_url.state and not (await state.get_data()).get("source_retry"):
                 raise
             await _notify_lookup(
                 message, state, pending,
@@ -423,11 +424,46 @@ def build_router(services: AppServices) -> Router:
         })
         await _apply_source_or_ask(message, state, pending, source, services, selected=True)
 
+    @router.callback_query(EventStates.waiting_artist, F.data == "source:retry_url")
+    async def retry_source(callback: CallbackQuery, state: FSMContext) -> None:
+        pending = await _pending(state)
+        if not callback.message or not pending.event_url or not (await state.get_data()).get("source_retry"):
+            await callback.answer("Запрос уже закрыт.", show_alert=True)
+            return
+        with suppress(TelegramAPIError):
+            await callback.answer()
+        await apply_url(callback.message, state, pending, pending.event_url)
+        if (await state.get_data()).get("prompt_message_id") != callback.message.message_id:
+            await _remove_card_buttons(callback.message)
+
     @router.message(EventStates.waiting_artist, F.text)
     async def receive_artist(message: Message, state: FSMContext) -> None:
         pending = await _pending(state)
         _remember_message(pending, message.message_id)
         artist = (message.text or "").strip()
+        data = await state.get_data()
+        if data.get("source_retry"):
+            ticket = ticket_input(message.text or "", message.entities)
+            if ticket.url:
+                await apply_url(message, state, pending, ticket.url)
+                return
+            if ticket.suggested_url:
+                await offer_url(message, state, pending, ticket.suggested_url)
+                return
+            if ticket.spans:
+                await _ask_for_source_url(message, state, pending, services.database, URL_REQUEST_TEXT)
+                return
+            # A retry may have uncovered a cancelled event or the wrong city
+            # even if Telegram did not deliver the warning card.
+            if data.get("card_retry"):
+                await _notify_lookup(message, state, pending, "Сначала восстанови карточку командой /retry_request.")
+                return
+            if _requires_source_check(data, pending):
+                await _ask_for_source_url(
+                    message, state, pending, services.database, "Пришли ссылку на действующий сеанс в своём городе.",
+                    allow_reset=True,
+                )
+                return
         if not artist:
             await _answer_for_pending(message, services.database, state, pending, "Кто выступает? Пришли название артиста.")
             return
@@ -1075,6 +1111,28 @@ def build_router(services: AppServices) -> Router:
     return router
 
 
+def _requires_source_check(data: dict[str, Any], pending: PendingEvent) -> bool:
+    return bool(data.get("expected_source") or data.get("needs_city_check") or data.get("needs_schedule_check")
+                or data.get("artist_check_url") == pending.event_url)
+
+
+def _qtickets_failure_notice(reason: str) -> str:
+    if reason.startswith("http_"):
+        return f"Qtickets вернул ошибку HTTP {reason[5:]}."
+    return {
+        "timeout": "Не удалось вовремя загрузить страницу Qtickets.",
+        "dns": "Не удалось найти сервер Qtickets по имени.",
+        "tls": "Не удалось установить защищённое соединение с Qtickets.",
+        "connection": "Не удалось установить или сохранить соединение с Qtickets.",
+        "incomplete": "Страница Qtickets загрузилась не полностью.",
+        "size": "Страница Qtickets слишком большая.",
+        "content_type": "Qtickets вернул данные в неожиданном формате.",
+        "encoding": "Не удалось прочитать кодировку страницы Qtickets.",
+        "no_facts": "Страница Qtickets открылась, но не удалось распознать данные события.",
+        "unsupported": "Qtickets перенаправил на неподдерживаемый адрес.",
+    }.get(reason, "Не удалось загрузить страницу Qtickets.")
+
+
 async def _enrich_or_advance(
     message: Message,
     state: FSMContext,
@@ -1097,18 +1155,33 @@ async def _enrich_or_advance(
         events = error.alternatives
         unavailable = True
     except SourcePageError as error:
-        if (expected or source_state.get("needs_city_check") or source_state.get("needs_schedule_check")
-                or source_state.get("artist_check_url") == pending.event_url):
+        qtickets = is_qtickets_url(pending.event_url)
+        reason = error.reason if isinstance(error, SourceFetchError) else (
+            "unsupported" if isinstance(error, UnsupportedSourceError) else "no_facts"
+        )
+        logger.info("Source enrichment unavailable for message id=%s qtickets=%s reason=%s",
+                    pending.telegram_message_id, qtickets, reason if qtickets else type(error).__name__)
+        if _requires_source_check(source_state, pending):
             await _ask_for_source_url(
                 message, state, pending, services.database,
-                "Не удалось проверить событие по ссылке. Пришли рабочую ссылку на нужный сеанс.",
+                (_qtickets_failure_notice(reason) + " " if qtickets else "")
+                + "Не удалось проверить событие по ссылке. Пришли рабочую ссылку на нужный сеанс.",
                 allow_reset=True,
             )
             return
-        logger.info("Source enrichment unavailable for message id=%s: %s", pending.telegram_message_id, type(error).__name__)
+        if qtickets and not pending.artist:
+            await _answer_for_pending(
+                message, services.database, state, pending,
+                _qtickets_failure_notice(reason) + "\n\nПовтори загрузку или пришли другую ссылку. "
+                "Чтобы заполнить данные вручную, напиши имя артиста.",
+                next_state=EventStates.waiting_artist, state_updates={"source_retry": True},
+                reply_markup=source_retry_keyboard(),
+            )
+            return
         await _notify_lookup(
             message, state, pending,
-            "Не получилось заполнить всё по странице — уточню только недостающие данные.",
+            (_qtickets_failure_notice(reason) if qtickets else "Не получилось заполнить всё по странице.")
+            + " Уточню только недостающие данные.",
         )
         await _advance_or_generate(message, state, services)
         return
@@ -1785,7 +1858,7 @@ async def _answer_for_pending(
         return None
     await database.remember_prompt(pending.telegram_user_id, sent.message_id, pending.telegram_message_id)
     await state.update_data(pending=pending.model_dump(mode="json"), prompt_message_id=sent.message_id,
-                            card_retry=None, **{"suggested_url": None, **(state_updates or {})})
+                            card_retry=None, **{"suggested_url": None, "source_retry": False, **(state_updates or {})})
     if next_state is not None:
         await state.set_state(next_state)
     return sent

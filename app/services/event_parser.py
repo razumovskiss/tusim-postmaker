@@ -223,9 +223,22 @@ def caption_links(
         end = utf16_offset_to_python_index(text, entity.offset + entity.length)
         url = entity.url if entity.type == "text_link" else text[start:end]
         if url and URL_RE.fullmatch(url):
+            # Telegram may auto-link just the domain or the first part of a
+            # catalog slug. An explicit text_link always owns its destination.
+            visible = URL_RE.match(text, start)
+            if (visible and visible.end() > end and "?" not in text[start:end] and "#" not in text[start:end]
+                    and _WRAPPED_QTICKETS.fullmatch(visible[0])):
+                end = visible.end()
+                if entity.type == "url":
+                    url = visible[0]
             label = re.sub(r"^[^\w]+|[^\w]+$", "", text[start:end])
             line_start = text.rfind("\n", 0, start) + 1
             line_end = text.find("\n", end)
+            if entity.type == "text_link" and is_supported_source_url(url):
+                line = text[line_start:line_end if line_end != -1 else len(text)]
+                if re.fullmatch(r"[^\w]*билеты\s+здесь[^\w]*", line, re.IGNORECASE):
+                    links.append((url, (line_start, line_start + len(line))))
+                    continue
             outside = text[line_start:start] + text[end:line_end if line_end != -1 else len(text)]
             standalone = not any(char.isalnum() for char in outside)
             ticket_cta = standalone and is_supported_source_url(url) and TICKET_CTA_RE.match(label)

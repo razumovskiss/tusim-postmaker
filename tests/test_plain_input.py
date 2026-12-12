@@ -6,12 +6,14 @@ from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.methods import AnswerCallbackQuery, DeleteMessage, SendMessage, SendPhoto
 from aiogram.types import InlineKeyboardMarkup
 
+from app.bot.handlers import START_TEXT
 from app.bot.states import EventStates
 from app.models import DraftStatus
 from test_draft_handlers import chat
 
 
 pytestmark = pytest.mark.asyncio
+TICKET = "https://qtickets.ru/event/test?utm_source=abc"
 
 
 def poster_state(chat, poster=10):
@@ -21,6 +23,95 @@ def poster_state(chat, poster=10):
 def choice(menu, text):
     assert isinstance(menu.reply_markup, InlineKeyboardMarkup)
     return next(row[0].callback_data for row in menu.reply_markup.inline_keyboard if text in row[0].text)
+
+
+@pytest.mark.parametrize("concurrent", [False, True])
+async def test_link_sent_before_the_first_question_is_retained(chat, concurrent):
+    chat.services.parser.parse.return_value.event_url = None
+    loading, release = asyncio.Event(), asyncio.Event()
+
+    async def download(*_):
+        loading.set()
+        await release.wait()
+        return "poster.jpg"
+
+    chat.services.images.save_photo.side_effect = download
+    poster = asyncio.create_task(chat.send_poster())
+    await asyncio.wait_for(loading.wait(), 2)
+    if not concurrent:
+        release.set()
+        await poster
+    link = asyncio.create_task(chat.send(11, text=TICKET))
+    try:
+        if concurrent:
+            await asyncio.wait_for(chat.send(12, text="/retry_preview"), 2)
+    finally:
+        release.set()
+        await asyncio.gather(poster, link)
+    chat.services.sources.fetch.assert_awaited_once_with(TICKET)
+    data = await poster_state(chat).get_data()
+    assert data["pending"]["event_url"] == TICKET
+    assert {10, 11} <= set(data["pending"]["workflow_message_ids"])
+    assert 12 not in data["pending"]["workflow_message_ids"]
+
+
+async def test_clean_link_selects_only_between_open_link_questions(chat):
+    await chat.send_poster(9)
+    await chat.click(chat.outgoing[-1][0], "source:edit:artist")
+    chat.services.parser.parse.return_value.event_url = None
+    await chat.send_poster(10)
+    await chat.send_poster(11)
+    chat.services.sources.fetch.reset_mock()
+    await chat.send(12, text=TICKET)
+    menu_id, menu = chat.outgoing[-1]
+    assert len(menu.reply_markup.inline_keyboard) == 2
+    await chat.click(menu_id, choice(menu, "Ссылка"))
+    chat.services.sources.fetch.assert_awaited_once_with(TICKET)
+    assert await poster_state(chat, 11).get_state() == EventStates.waiting_url.state
+    assert await poster_state(chat, 9).get_state() == EventStates.waiting_artist.state
+
+
+async def test_two_fast_poster_link_pairs_ignore_photos_sent_after_the_link(chat):
+    chat.services.parser.parse.return_value.event_url = None
+    # Both uploads finished before the first link's route lookup.
+    await chat.send_poster(10)
+    await chat.send_poster(12)
+    await chat.send(11, text=TICKET)
+    chat.services.sources.fetch.assert_awaited_once_with(TICKET)
+    assert (await poster_state(chat, 10).get_data())["pending"]["event_url"] == TICKET
+    assert await poster_state(chat, 12).get_state() == EventStates.waiting_url.state
+    other = "https://example.qtickets.events/123456-other"
+    await chat.send(13, text=other)
+    assert (await poster_state(chat, 12).get_data())["pending"]["event_url"] == other
+
+
+async def test_early_link_does_not_override_a_repeated_prompt_or_another_field(chat):
+    await chat.send_poster(9)
+    await chat.click(chat.outgoing[-1][0], "source:edit:artist")
+    chat.services.sources.fetch.reset_mock()
+    await chat.send(2001, text=TICKET)
+    assert await poster_state(chat, 9).get_state() == EventStates.waiting_artist.state
+    chat.services.parser.parse.return_value.event_url = None
+    await chat.send_poster(10)
+    await chat.reply(2002, "не ссылка")
+    await chat.send(11, text=TICKET)
+    chat.services.sources.fetch.assert_not_awaited()
+    assert await poster_state(chat, 10).get_state() == EventStates.waiting_url.state
+
+
+@pytest.mark.parametrize("original", ["/start", "Твой город: Иркутск.\n\n" + START_TEXT, "Пришли исправленный пост целиком."])
+async def test_linked_poster_can_quote_start_but_not_a_stale_edit(chat, original):
+    chat.services.parser.parse.return_value.event_url = TICKET
+    await chat.send_poster(2001, caption=TICKET, reply_to_message={
+        **chat.message_fields, "message_id": 8, "text": original,
+        "from": {"id": chat.bot.id, "is_bot": True, "first_name": "Бот"},
+    })
+    if original.startswith("Пришли"):
+        chat.services.sources.fetch.assert_not_awaited()
+        assert "устарел" in chat.outgoing[-1][1].text
+    else:
+        chat.services.sources.fetch.assert_awaited_once_with(TICKET)
+        assert await poster_state(chat, 2001).get_state() == EventStates.waiting_source_confirmation.state
 
 
 async def test_plain_link_and_correction_do_not_need_replies(chat):
