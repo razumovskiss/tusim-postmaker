@@ -2,16 +2,26 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 
+import aiosqlite
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatMemberStatus, ChatType
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import (
+    TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramNotFound, TelegramRetryAfter,
+)
 from aiogram.types import Message
 
+from app.db.ban_journal import BanJournal
 from app.services.entities import utf16_offset_to_python_index
 
 
 logger = logging.getLogger(__name__)
+REJECTED = (TelegramBadRequest, TelegramForbiddenError, TelegramNotFound, TelegramRetryAfter)
+
+
+def telegram_timestamp(value: int | datetime) -> int:
+    return int(value.timestamp()) if isinstance(value, datetime) else int(value)
 
 
 def authored_text(message: Message) -> str:
@@ -31,7 +41,11 @@ def authored_text(message: Message) -> str:
     return text.strip()
 
 
-def build_moderation_router(chat_id: int, owner_id: int, check: Callable[[str], Awaitable[bool]]) -> Router:
+def build_moderation_router(
+    chat_id: int, owner_id: int, check: Callable[[str], Awaitable[bool]], journal: BanJournal,
+) -> Router:
+    if journal.chat_id != chat_id:
+        raise ValueError("Mismatched moderation chat")
     router = Router(name="discussion_moderation")
     target = (F.chat.id == chat_id) & (F.chat.type == ChatType.SUPERGROUP)
 
@@ -47,14 +61,31 @@ def build_moderation_router(chat_id: int, owner_id: int, check: Callable[[str], 
         if not text or not await check(text):
             return
         try:
-            membership = await bot.get_chat_member(chat_id=chat_id, user_id=author.id)
-            if membership.status not in (ChatMemberStatus.MEMBER, ChatMemberStatus.RESTRICTED):
-                return
-            if membership.status == ChatMemberStatus.RESTRICTED and not membership.is_member:
-                return
-            # Telegram revokes the banned user's messages in supergroups as part of this call.
-            await bot.ban_chat_member(chat_id=chat_id, user_id=author.id, revoke_messages=True)
-        except TelegramAPIError:
-            logger.warning("Telegram could not confirm group moderation")
+            source_date = telegram_timestamp(message.edit_date or message.date)
+            async with journal.checking_member(bot.id, author.id, source_date) as changed:
+                membership = await bot.get_chat_member(chat_id=chat_id, user_id=author.id)
+                if changed.is_set() or getattr(getattr(membership, "user", None), "id", None) != author.id:
+                    return
+                status = getattr(membership, "status", None)
+                if status not in (ChatMemberStatus.MEMBER, ChatMemberStatus.RESTRICTED):
+                    return
+                if status == ChatMemberStatus.RESTRICTED and getattr(membership, "is_member", None) is not True:
+                    return
+                ban_id = await journal.begin(bot.id, author.id, message.message_id, author.full_name, source_date)
+                if ban_id is None:
+                    return
+                if changed.is_set():
+                    await journal.finish(ban_id, "banning", "failed")
+                    return
+                try:
+                    result = await bot.ban_chat_member(chat_id=chat_id, user_id=author.id, revoke_messages=True)
+                except REJECTED:
+                    result = False
+                # Only a positive Telegram receipt can become an actionable card.
+                if isinstance(result, bool):
+                    state = "external" if changed.is_set() else "open"
+                    await journal.finish(ban_id, "banning", state if result else "failed")
+        except (TelegramAPIError, OSError, aiosqlite.Error, RuntimeError):
+            logger.warning("Could not confirm group moderation")
 
     return router

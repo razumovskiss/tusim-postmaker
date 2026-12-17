@@ -14,6 +14,7 @@ from aiohttp.test_utils import TestServer
 
 from app.bot.moderation import build_moderation_router
 from app.config import Settings
+from app.db.ban_journal import BanJournal
 from app.services.antispam import MAX_CONCURRENT_CHECKS, MAX_REPLY_BYTES, SpamChecker, is_actionable
 
 
@@ -35,10 +36,10 @@ def update(kind="message", *, chat_id=CHAT, chat_type="supergroup", sender=SENDE
 
 
 @pytest.fixture
-def moderation():
+def moderation(database):
     check = AsyncMock(return_value=True)
     dispatcher = Dispatcher()
-    dispatcher.include_router(build_moderation_router(CHAT, OWNER, check))
+    dispatcher.include_router(build_moderation_router(CHAT, OWNER, check, BanJournal(database, CHAT)))
     return dispatcher, check
 
 
@@ -54,7 +55,8 @@ async def test_ban_and_revoke_uses_only_telegram_author(moderation, kind, conten
     replied = update(text="quoted content").message.model_dump(by_alias=True, exclude_none=True)
     replied["from"]["id"] = 999
     bot = Bot("123:test")
-    with patch.object(bot, "get_chat_member", AsyncMock(return_value=SimpleNamespace(status="member"))) as get_member, \
+    member = SimpleNamespace(status="member", user=SimpleNamespace(id=SENDER))
+    with patch.object(bot, "get_chat_member", AsyncMock(return_value=member)) as get_member, \
             patch.object(bot, "ban_chat_member", AsyncMock(return_value=True)) as ban:
         await dispatcher.feed_update(bot, update(kind, reply_to_message=replied, **content))
     check.assert_awaited_once_with(content.get("text") or content["caption"])
@@ -86,7 +88,8 @@ async def test_out_of_scope_never_classified(moderation, event):
 async def test_protected_and_absent_members_never_banned(moderation, status):
     dispatcher, _ = moderation
     bot = Bot("123:test")
-    with patch.object(bot, "get_chat_member", AsyncMock(return_value=SimpleNamespace(status=status))), \
+    member = SimpleNamespace(status=status, user=SimpleNamespace(id=SENDER))
+    with patch.object(bot, "get_chat_member", AsyncMock(return_value=member)), \
             patch.object(bot, "ban_chat_member", AsyncMock()) as ban:
         await dispatcher.feed_update(bot, update(text="sample"))
     ban.assert_not_awaited()
@@ -374,12 +377,25 @@ async def test_normal_startup_registers_group_checks_only_when_ready(mode, monke
         await click("source:cancel", group=True)
         assert len(requests) == before
 
+        if mode != "off":
+            # Checking moderation mid-conversation must not consume the promo prompt.
+            await dispatcher.feed_update(bot, update(**private, message_id=190, text="/bans"))
+            assert len(requests) == before
+            await dispatcher.feed_update(bot, update(
+                chat_id=OWNER, chat_type="private", sender=OWNER, text=f"/mod_add {SENDER}",
+            ))
+            await dispatcher.feed_update(bot, update(**private, message_id=191, text="/banstats"))
+            assert "Всего автобанов: 0" in sent[-1].text
+            await dispatcher.feed_update(bot, update(
+                chat_id=OWNER, chat_type="private", sender=OWNER, text=f"/mod_remove {SENDER}",
+            ))
+
         await dispatcher.feed_update(bot, update(**private, message_id=201, text="TESTCODE"))
         assert "Промокод: TESTCODE" in sent[-1].text
         await click("source:cancel")
         deleted, = [method for method in requests if isinstance(method, DeleteMessages)]
         assert deleted.chat_id == SENDER and {32, 201} <= set(deleted.message_ids)
-        assert {MESSAGE, 31, sent[-1].message_id}.isdisjoint(deleted.message_ids)
+        assert {MESSAGE, 31, 190, 191, sent[-1].message_id}.isdisjoint(deleted.message_ids)
         receipt, = [method for method in requests if isinstance(method, EditMessageText)]
         assert receipt.chat_id == SENDER and receipt.message_id == sent[-1].message_id
         assert receipt.reply_markup is None and "отменена" in receipt.text

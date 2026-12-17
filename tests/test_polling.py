@@ -70,7 +70,7 @@ async def test_startup_installs_polling_retry_and_closes_resources(
         venues_seed_path=tmp_path / "venues.json", template_path=tmp_path / "template.json",
         images_dir=tmp_path / "images", default_time="19:00", caption_limit=1024,
     )
-    bot = SimpleNamespace(session=SimpleNamespace(middleware=Mock(), close=AsyncMock()), delete_webhook=AsyncMock())
+    bot = SimpleNamespace(id=123, session=SimpleNamespace(middleware=Mock(), close=AsyncMock()), delete_webhook=AsyncMock())
     database = SimpleNamespace(connect=AsyncMock(), initialize=AsyncMock(), clear_request_prompts=AsyncMock(), close=AsyncMock())
     dispatcher = SimpleNamespace(include_router=Mock(), resolve_used_update_types=lambda: ["message"], start_polling=AsyncMock())
     if polling_fails:
@@ -106,6 +106,7 @@ async def test_startup_installs_polling_retry_and_closes_resources(
         moderation_router.assert_not_called()
     else:
         runtime.return_value.__aexit__.assert_awaited_once()
-        chat_id, owner, checker = moderation_router.call_args.args
+        chat_id, owner, checker, journal = moderation_router.call_args.args
+        assert journal.chat_id == chat_id and journal.database is database
         assert (chat_id, owner) == (antispam_chat_id, settings.allowed_telegram_user_id)
         assert checker.session.closed

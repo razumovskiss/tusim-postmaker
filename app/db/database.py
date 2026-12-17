@@ -79,6 +79,21 @@ class Database:
             CREATE TABLE IF NOT EXISTS editors (
                 user_id INTEGER PRIMARY KEY, city TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS ban_moderators (
+                grant_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL, bot_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+                UNIQUE(chat_id, bot_id, user_id)
+            );
+            CREATE TABLE IF NOT EXISTS ban_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL, bot_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL, source_date INTEGER NOT NULL,
+                display_name TEXT NOT NULL, created_at INTEGER NOT NULL,
+                state TEXT NOT NULL, superseded INTEGER NOT NULL DEFAULT 0,
+                reviewer_id INTEGER, reviewed_at INTEGER,
+                UNIQUE(chat_id, bot_id, user_id, message_id)
+            );
+            CREATE INDEX IF NOT EXISTS ban_history_queue ON ban_history(chat_id, state, id);
             CREATE TABLE IF NOT EXISTS cities (
                 normalized_name TEXT PRIMARY KEY, display_name TEXT NOT NULL
             );
