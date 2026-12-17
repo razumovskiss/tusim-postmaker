@@ -83,6 +83,8 @@ async def antispam_runtime():
         env = {"SystemRoot": os.environ["SystemRoot"], "TEMP": temporary, "TMP": temporary, "SERVER_AUTH": password}
         args = [
             str(executable), "--server.enabled", f"--server.listen=127.0.0.1:{port}",
+            # Keep private owner samples out of the disposable directory, even on a crash.
+            "--db=sqlite://file:tusim?mode=memory&cache=shared",
             "--files.samples=.", "--files.dynamic=.", "--max-backups=0", "--cas.api=", "--paranoid",
             "--min-probability=95", "--similarity-threshold=0.50", "--min-msg-len=25",
         ]

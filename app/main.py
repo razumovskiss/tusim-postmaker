@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 
 import aiohttp
 from aiogram import Bot, Dispatcher
@@ -16,11 +16,13 @@ from app.agent.provider import create_agent
 from app.bot.ban_review import build_ban_review_router
 from app.bot.handlers import build_router
 from app.bot.moderation import build_moderation_router
+from app.bot.spam_training import build_training_router
 from app.bot.polling import PollingRetryAfterMiddleware
 from app.config import Settings
 from app.container import AppServices
 from app.db.ban_journal import BanJournal
 from app.db.database import Database
+from app.db.spam_samples import SampleStore
 from app.services.antispam import SpamChecker
 from app.services.antispam_runtime import antispam_runtime
 from app.services.event_parser import EventParser
@@ -29,6 +31,7 @@ from app.services.generation_queue import GenerationQueue
 from app.services.image_service import ImageService
 from app.services.post_builder import PostBuilder
 from app.services.source_events import SourceEventClient
+from app.services.spam_learning import LearningFilter
 from app.services.template_service import TemplateService
 from app.services.venue_service import VenueService
 
@@ -46,25 +49,33 @@ def configure_logging(settings: Settings) -> None:
     )
 
 
+@asynccontextmanager
+async def _classifier():
+    async with antispam_runtime() as endpoint, aiohttp.ClientSession(
+        trust_env=False, cookie_jar=aiohttp.DummyCookieJar(), auto_decompress=False,
+    ) as session:
+        yield SpamChecker(session, endpoint.port, endpoint.password, endpoint.alive)
+
+
 async def _include_moderation(
     dispatcher: Dispatcher, settings: Settings, stack: AsyncExitStack, database: Database, bot_id: int,
 ) -> None:
+    store = SampleStore(database, bot_id, settings.antispam_chat_id)
+    learning = LearningFilter(store, _classifier)
+    ready = await learning.start(stack)
+    dispatcher.include_router(build_training_router(
+        settings.allowed_telegram_user_id, learning if ready else None,
+    ))
     if settings.antispam_chat_id is None:
         return
     journal = BanJournal(database, settings.antispam_chat_id)
     stack.push_async_callback(journal.retry_changes, bot_id)
     dispatcher.include_router(build_ban_review_router(journal, settings.allowed_telegram_user_id))
-    try:
-        endpoint = await stack.enter_async_context(antispam_runtime())
-    except (OSError, ValueError, RuntimeError):
-        logger.error("Group moderation unavailable. Check the local TG-Spam installation.")
+    if not ready:
         return
-    session = await stack.enter_async_context(aiohttp.ClientSession(
-        trust_env=False, cookie_jar=aiohttp.DummyCookieJar(), auto_decompress=False,
-    ))
-    checker = SpamChecker(session, endpoint.port, endpoint.password, endpoint.alive)
     dispatcher.include_router(build_moderation_router(
-        settings.antispam_chat_id, settings.allowed_telegram_user_id, checker, journal,
+        settings.antispam_chat_id, settings.allowed_telegram_user_id, learning, journal,
+        revision=learning.revision,
     ))
     logger.info("Group moderation ready")
 

@@ -235,6 +235,35 @@ async def test_check_posts_literal_text_only_to_local_service(response_mode):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["ok", "redirect", "wrong_text", "negative", "oversized", "exit"])
+async def test_training_requires_exact_authenticated_receipt(mode, caplog):
+    calls = []
+
+    async def train(request):
+        body = await request.json()
+        calls.append((request.path, body, request.headers["Authorization"]))
+        if mode == "redirect":
+            return web.Response(status=307, headers={"Location": "/update/ham"})
+        if mode == "oversized":
+            return web.Response(body=b" " * (MAX_REPLY_BYTES + 1), content_type="application/json")
+        return web.json_response({"updated": mode != "negative", "msg": "other" if mode == "wrong_text" else body["msg"]})
+
+    app = web.Application()
+    app.router.add_post("/update/spam", train)
+    async with TestServer(app, host="127.0.0.1") as server, aiohttp.ClientSession() as session:
+        checker = SpamChecker(session, server.port, "test-password", lambda: mode != "exit" or not calls)
+        if mode == "ok":
+            await checker.learn("spam", "private-sample")
+        else:
+            with pytest.raises(RuntimeError):
+                await checker.learn("spam", "private-sample")
+        with pytest.raises(RuntimeError):
+            await checker.learn("../check", "private-sample")
+    assert calls == [("/update/spam", {"msg": "private-sample"}, "Basic dGctc3BhbTp0ZXN0LXBhc3N3b3Jk")]
+    assert "private-sample" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_dead_filter_logs_once_and_shutdown_is_quiet(caplog):
     async with aiohttp.ClientSession() as session:
         checker = SpamChecker(session, 1, "never-in-logs", lambda: False)

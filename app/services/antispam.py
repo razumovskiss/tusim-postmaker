@@ -63,7 +63,7 @@ def is_actionable(result: object, text: str = "") -> bool:
 class SpamChecker:
     def __init__(self, session: aiohttp.ClientSession, port: int, password: str, alive: Callable[[], bool]):
         self.session = session
-        self.url = f"http://127.0.0.1:{port}/check"
+        self.url = f"http://127.0.0.1:{port}"
         self.headers = auth_headers(password)
         self.alive = alive
         self.capacity = asyncio.Semaphore(MAX_CONCURRENT_CHECKS)
@@ -86,23 +86,32 @@ class SpamChecker:
         async with self.capacity:
             return await self._check(text)
 
+    async def learn(self, label: str, text: str) -> None:
+        """Train a fresh process. Never retry a lost receipt in place."""
+        if label not in ("spam", "ham") or not self._available():
+            raise RuntimeError("Training unavailable")
+        data = await self._post("/update/" + label, {"msg": text})
+        if not (isinstance(data, dict) and data.get("updated") is True
+                and data.get("msg") == text and self._available()):
+            raise RuntimeError("Training unconfirmed")
+
     async def _check(self, text: str) -> bool:
+        verdict = await self._post("/check", {"msg": text, "check_only": True})
+        return self._available() and is_actionable(verdict, text)
+
+    async def _post(self, path: str, payload: dict) -> object:
         try:
             async with self.session.post(
-                self.url, headers=self.headers, json={"msg": text, "check_only": True},
+                self.url + path, headers=self.headers, json=payload,
                 allow_redirects=False, timeout=aiohttp.ClientTimeout(total=3),
             ) as response:
                 if response.status != 200 or response.content_type != "application/json":
-                    logger.warning("Local spam check returned an unusable response")
-                    return False
+                    return None
                 body = bytearray()
                 async for chunk in response.content.iter_chunked(8192):
                     if len(body) + len(chunk) > MAX_REPLY_BYTES:
-                        return False
+                        return None
                     body.extend(chunk)
-            verdict = json.loads(body)
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, RecursionError):
-            if self._available():
-                logger.warning("Local spam check unavailable")
-            return False
-        return self._available() and is_actionable(verdict, text)
+            return json.loads(body)
+        except (aiohttp.ClientError, TimeoutError, ValueError, RecursionError):
+            return None

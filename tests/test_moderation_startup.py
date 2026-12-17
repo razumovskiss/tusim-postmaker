@@ -122,11 +122,16 @@ async def test_live_router_order_roles_and_review_across_restarts(tmp_path, monk
             assert str(MOD) in wire.cards[OWNER].text
             await wire.send(EDITOR, "/start")
             assert "Москва" in wire.cards[EDITOR].text
+            await wire.send(EDITOR, "/help")
+            assert "/spam" not in wire.cards[EDITOR].text
+            await wire.send(OWNER, "/help")
+            assert "/spam" in wire.cards[OWNER].text and "/ham" in wire.cards[OWNER].text
             limit = len(wire.requests)
             for uid in (EDITOR, OUTSIDER):
-                for command in ("/bans", "/banstats", "/mods", f"/mod_add {uid}"):
+                for command in ("/bans", "/banstats", "/mods", f"/mod_add {uid}", "/spam", "/ham", "/forget"):
                     await wire.send(uid, command)
-            for command in ("/editor_add 88 Город", "/editors", "/mod_add 88", "/setup_template"):
+            for command in ("/editor_add 88 Город", "/editors", "/mod_add 88", "/setup_template",
+                            "/spam", "/ham", "/forget"):
                 await wire.send(MOD, command)
             await wire.send(OUTSIDER, "/start")
             await wire.send(OUTSIDER, "/help")
