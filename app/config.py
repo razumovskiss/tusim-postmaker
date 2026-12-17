@@ -21,6 +21,7 @@ class Settings(BaseSettings):
 
     telegram_bot_token: SecretStr = Field(alias="TELEGRAM_BOT_TOKEN")
     allowed_telegram_user_id: int = Field(alias="ALLOWED_TELEGRAM_USER_ID")
+    antispam_chat_id: int | None = Field(default=None, lt=0, alias="ANTISPAM_CHAT_ID")
     agent_provider: Literal["api", "deepseek", "codex"] = Field(default="api", alias="AGENT_PROVIDER")
     aikeys_api_key: SecretStr | None = Field(
         default=None, validation_alias=AliasChoices("AIKEYS_API_KEY", "DEEPSEEK_API_KEY"),

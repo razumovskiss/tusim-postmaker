@@ -1,6 +1,6 @@
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from aiogram.exceptions import TelegramRetryAfter, TelegramServerError
@@ -60,9 +60,13 @@ async def test_other_errors_and_methods_keep_existing_handling(method, error_typ
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("polling_fails", [False, True])
-async def test_startup_installs_polling_retry_and_closes_resources(monkeypatch, tmp_path, polling_fails):
+@pytest.mark.parametrize("antispam_chat_id", [None, -42])
+async def test_startup_installs_polling_retry_and_closes_resources(
+    monkeypatch, tmp_path, polling_fails, antispam_chat_id,
+):
     settings = SimpleNamespace(
         telegram_bot_token=SecretStr("123:test"), database_path=tmp_path / "drafts.db",
+        allowed_telegram_user_id=72, antispam_chat_id=antispam_chat_id,
         venues_seed_path=tmp_path / "venues.json", template_path=tmp_path / "template.json",
         images_dir=tmp_path / "images", default_time="19:00", caption_limit=1024,
     )
@@ -79,6 +83,11 @@ async def test_startup_installs_polling_retry_and_closes_resources(monkeypatch, 
     monkeypatch.setattr(main, "Dispatcher", lambda **kwargs: dispatcher)
     monkeypatch.setattr(main, "build_router", Mock())
     monkeypatch.setattr(main, "create_agent", Mock())
+    runtime = MagicMock()
+    runtime.return_value.__aenter__.return_value = SimpleNamespace(port=1, password="test", alive=lambda: True)
+    moderation_router = Mock()
+    monkeypatch.setattr(main, "antispam_runtime", runtime)
+    monkeypatch.setattr(main, "build_moderation_router", moderation_router)
 
     if polling_fails:
         with pytest.raises(RuntimeError, match="polling failed"):
@@ -92,3 +101,11 @@ async def test_startup_installs_polling_retry_and_closes_resources(monkeypatch, 
     dispatcher.start_polling.assert_awaited_once_with(bot, allowed_updates=["message"])
     database.close.assert_awaited_once()
     bot.session.close.assert_awaited_once()
+    if antispam_chat_id is None:
+        runtime.assert_not_called()
+        moderation_router.assert_not_called()
+    else:
+        runtime.return_value.__aexit__.assert_awaited_once()
+        chat_id, owner, checker = moderation_router.call_args.args
+        assert (chat_id, owner) == (antispam_chat_id, settings.allowed_telegram_user_id)
+        assert checker.session.closed
