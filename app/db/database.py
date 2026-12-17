@@ -50,6 +50,7 @@ class Database:
         await self.connection.executescript(
             """
             PRAGMA foreign_keys = ON;
+            PRAGMA secure_delete = ON;
             CREATE TABLE IF NOT EXISTS drafts (
                 id TEXT PRIMARY KEY, telegram_user_id INTEGER NOT NULL,
                 telegram_message_id INTEGER, artist TEXT NOT NULL,
@@ -94,6 +95,13 @@ class Database:
                 UNIQUE(chat_id, bot_id, user_id, message_id)
             );
             CREATE INDEX IF NOT EXISTS ban_history_queue ON ban_history(chat_id, state, id);
+            CREATE TABLE IF NOT EXISTS spam_samples (
+                bot_id INTEGER NOT NULL, chat_id INTEGER NOT NULL,
+                body TEXT NOT NULL, label TEXT NOT NULL CHECK(label IN ('spam', 'ham')),
+                expires_at INTEGER NOT NULL,
+                PRIMARY KEY(bot_id, chat_id, body)
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS spam_samples_expiry ON spam_samples(expires_at);
             CREATE TABLE IF NOT EXISTS cities (
                 normalized_name TEXT PRIMARY KEY, display_name TEXT NOT NULL
             );

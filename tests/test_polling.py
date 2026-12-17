@@ -71,7 +71,9 @@ async def test_startup_installs_polling_retry_and_closes_resources(
         images_dir=tmp_path / "images", default_time="19:00", caption_limit=1024,
     )
     bot = SimpleNamespace(id=123, session=SimpleNamespace(middleware=Mock(), close=AsyncMock()), delete_webhook=AsyncMock())
-    database = SimpleNamespace(connect=AsyncMock(), initialize=AsyncMock(), clear_request_prompts=AsyncMock(), close=AsyncMock())
+    database = main.Database(settings.database_path)
+    database.clear_request_prompts = AsyncMock(wraps=database.clear_request_prompts)
+    database.close = AsyncMock(wraps=database.close)
     dispatcher = SimpleNamespace(include_router=Mock(), resolve_used_update_types=lambda: ["message"], start_polling=AsyncMock())
     if polling_fails:
         dispatcher.start_polling.side_effect = RuntimeError("polling failed")
@@ -88,6 +90,8 @@ async def test_startup_installs_polling_retry_and_closes_resources(
     moderation_router = Mock()
     monkeypatch.setattr(main, "antispam_runtime", runtime)
     monkeypatch.setattr(main, "build_moderation_router", moderation_router)
+    checker_factory = Mock(wraps=main.SpamChecker)
+    monkeypatch.setattr(main, "SpamChecker", checker_factory)
 
     if polling_fails:
         with pytest.raises(RuntimeError, match="polling failed"):
@@ -109,4 +113,5 @@ async def test_startup_installs_polling_retry_and_closes_resources(
         chat_id, owner, checker, journal = moderation_router.call_args.args
         assert journal.chat_id == chat_id and journal.database is database
         assert (chat_id, owner) == (antispam_chat_id, settings.allowed_telegram_user_id)
-        assert checker.session.closed
+        assert checker.current is None
+        assert checker_factory.call_args.args[0].closed

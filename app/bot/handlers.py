@@ -162,6 +162,17 @@ def build_router(services: AppServices) -> Router:
     async def help_command(message: Message, editor_city: str) -> None:
         venues = await services.venues.for_city(editor_city).list_venues()
         venue_names = ", ".join(venue.name for venue in venues)
+        training = ""
+        if (message.from_user.id == services.settings.allowed_telegram_user_id
+                and services.settings.antispam_chat_id is not None):
+            training = (
+                "\n\nАнтиспам · только для владельца\n"
+                "/spam — научить распознавать рассылку\n"
+                "/ham — показать обычное сообщение\n"
+                "/forget — удалить пример\n"
+                "Скопируй текст до удаления сообщения. Пришли его после команды "
+                "и подтверди выбор. Примеры хранятся 15 дней."
+            )
         await message.answer(
             "Пришли одну афишу со ссылкой на QTickets, Яндекс Афишу, Афишу.ру или Ticketscloud.\n"
             "Данные страницы появятся одной карточкой для проверки.\n\n"
@@ -176,6 +187,7 @@ def build_router(services: AppServices) -> Router:
             "/retry_delete позволяет закончить удаление черновика.\n"
             "Если карточка заявки не появилась, отправь /retry_request.\n"
             "Уточнения присылай обычными сообщениями. Если открыто несколько вопросов, я предложу выбрать афишу."
+            + training
         )
 
     @router.message(Command("retry_preview"))

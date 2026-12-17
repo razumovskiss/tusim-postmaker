@@ -43,6 +43,7 @@ def authored_text(message: Message) -> str:
 
 def build_moderation_router(
     chat_id: int, owner_id: int, check: Callable[[str], Awaitable[bool]], journal: BanJournal,
+    *, revision: Callable[[], object | None] | None = None,
 ) -> Router:
     if journal.chat_id != chat_id:
         raise ValueError("Mismatched moderation chat")
@@ -58,6 +59,7 @@ def build_moderation_router(
             return
         # Never append someone else's reply, quote or linked page to the author's text.
         text = authored_text(message)
+        checked_with = revision() if revision else None
         if not text or not await check(text):
             return
         try:
@@ -74,7 +76,8 @@ def build_moderation_router(
                 ban_id = await journal.begin(bot.id, author.id, message.message_id, author.full_name, source_date)
                 if ban_id is None:
                     return
-                if changed.is_set():
+                # The owner may correct a label, or a sample may expire during the lookup.
+                if changed.is_set() or (revision and (checked_with is None or revision() is not checked_with)):
                     await journal.finish(ban_id, "banning", "failed")
                     return
                 try:
