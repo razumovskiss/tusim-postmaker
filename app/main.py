@@ -13,11 +13,13 @@ from aiogram.utils.token import TokenValidationError
 from pydantic import ValidationError
 
 from app.agent.provider import create_agent
+from app.bot.ban_review import build_ban_review_router
 from app.bot.handlers import build_router
 from app.bot.moderation import build_moderation_router
 from app.bot.polling import PollingRetryAfterMiddleware
 from app.config import Settings
 from app.container import AppServices
+from app.db.ban_journal import BanJournal
 from app.db.database import Database
 from app.services.antispam import SpamChecker
 from app.services.antispam_runtime import antispam_runtime
@@ -44,9 +46,14 @@ def configure_logging(settings: Settings) -> None:
     )
 
 
-async def _include_moderation(dispatcher: Dispatcher, settings: Settings, stack: AsyncExitStack) -> None:
+async def _include_moderation(
+    dispatcher: Dispatcher, settings: Settings, stack: AsyncExitStack, database: Database, bot_id: int,
+) -> None:
     if settings.antispam_chat_id is None:
         return
+    journal = BanJournal(database, settings.antispam_chat_id)
+    stack.push_async_callback(journal.retry_changes, bot_id)
+    dispatcher.include_router(build_ban_review_router(journal, settings.allowed_telegram_user_id))
     try:
         endpoint = await stack.enter_async_context(antispam_runtime())
     except (OSError, ValueError, RuntimeError):
@@ -57,7 +64,7 @@ async def _include_moderation(dispatcher: Dispatcher, settings: Settings, stack:
     ))
     checker = SpamChecker(session, endpoint.port, endpoint.password, endpoint.alive)
     dispatcher.include_router(build_moderation_router(
-        settings.antispam_chat_id, settings.allowed_telegram_user_id, checker,
+        settings.antispam_chat_id, settings.allowed_telegram_user_id, checker, journal,
     ))
     logger.info("Group moderation ready")
 
@@ -98,7 +105,7 @@ async def run() -> None:
         dispatcher = Dispatcher(storage=MemoryStorage())
         async with AsyncExitStack() as stack:
             # The editor middleware stops processing non-private messages.
-            await _include_moderation(dispatcher, settings, stack)
+            await _include_moderation(dispatcher, settings, stack, database, bot.id)
             dispatcher.include_router(build_router(services))
             logger.info("TUSIM bot startup")
             await bot.delete_webhook(drop_pending_updates=False)

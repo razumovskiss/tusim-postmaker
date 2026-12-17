@@ -12,6 +12,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, TelegramObject
 
+from app.bot.access import command_name, direct_command, private_actor
 from app.bot.states import EventStates
 from app.db.database import Database
 from app.models import DEFAULT_CITY
@@ -175,8 +176,11 @@ class AllowedUserMiddleware(BaseMiddleware):
         data: dict[str, Any],
     ) -> Any:
         user = event.from_user
-        message = event.message if isinstance(event, CallbackQuery) else event
-        if user is None or not isinstance(message, Message) or message.chat.type != "private":
+        if not private_actor(event):
+            return None
+        if (isinstance(event, Message) and command_name(event) in {
+            "/editor_add", "/editor_remove", "/editors", "/setup_template",
+        } and (user.id != self.owner_id or not direct_command(event))):
             return None
         if (isinstance(event, Message) and event.photo and not event.reply_to_message and not event.media_group_id
                 and not (event.caption or "").strip() and data.get("raw_state") != EventStates.waiting_template.state):

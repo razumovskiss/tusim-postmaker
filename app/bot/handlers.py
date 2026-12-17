@@ -24,6 +24,7 @@ from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardMarkup, Mess
 
 from app.agent.client import AgentResponseError, AgentUnavailableError, agent_error_message
 from app.agent.schemas import AgentRequest
+from app.bot.access import telegram_id
 from app.bot.keyboards import (
     DEFAULT_PROMO,
     cancellation_retry_keyboard,
@@ -126,7 +127,7 @@ def build_router(services: AppServices) -> Router:
         await state.clear()
         await message.answer(f"Твой город: {editor_city}.\n\n{START_TEXT}")
 
-    @router.message(Command("editor_add", "editor_remove", "editors"))
+    @router.message(F.text, Command("editor_add", "editor_remove", "editors"))
     async def manage_editors(message: Message, is_owner: bool) -> None:
         if not is_owner:
             return
@@ -139,8 +140,8 @@ def build_router(services: AppServices) -> Router:
             return
         adding = command == "/editor_add"
         try:
-            user_id = int(args[0])
-            if not 0 < user_id < 2**52 or user_id == services.settings.allowed_telegram_user_id:
+            user_id = telegram_id(args[0])
+            if user_id is None or user_id == services.settings.allowed_telegram_user_id:
                 raise ValueError
             if len(args) != (2 if adding else 1):
                 raise ValueError
@@ -280,7 +281,7 @@ def build_router(services: AppServices) -> Router:
         else:
             await message.answer("❌ Шаблон ещё не настроен\nИспользуй /setup_template")
 
-    @router.message(Command("setup_template"))
+    @router.message(F.text, Command("setup_template"))
     async def setup_template(message: Message, state: FSMContext, is_owner: bool) -> None:
         if not is_owner:
             await message.answer("Шаблон настраивает владелец бота.")
@@ -289,7 +290,10 @@ def build_router(services: AppServices) -> Router:
         await message.answer("Перешли мне пост из канала, который будем использовать как шаблон.")
 
     @router.message(EventStates.waiting_template)
-    async def receive_template(message: Message, state: FSMContext) -> None:
+    async def receive_template(message: Message, state: FSMContext, is_owner: bool) -> None:
+        if not is_owner:
+            await state.clear()
+            return
         text = message.text or message.caption
         entities = message.entities if message.text else message.caption_entities
         try:
