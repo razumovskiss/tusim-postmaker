@@ -1,4 +1,4 @@
-"""Run the pinned Windows classifier on a private loopback port."""
+"""Run the pinned classifier on a private loopback port."""
 
 from __future__ import annotations
 
@@ -8,14 +8,14 @@ import secrets
 import socket
 import subprocess
 import tempfile
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import aiohttp
 
 from app.services.antispam import auth_headers
-from app.services.antispam_assets import prepare_run
+from app.services.antispam_assets import LINUX, prepare_run
 from app.services.windows_job import kill_on_parent_exit
 
 
@@ -29,9 +29,35 @@ class CheckerEndpoint:
         return self.process.poll() is None
 
 
+def linux_owns_listener(port: int, pid: int, proc: Path = Path("/proc")) -> bool:
+    # /proc/PID/net/tcp contains the entire network namespace, not just this process.
+    # Match the listening socket inode to an actual descriptor of our child.
+    process = proc / str(pid)
+    address = f"0100007F:{port:04X}"
+    try:
+        listeners = set()
+        for line in (process / "net/tcp").read_text(encoding="ascii").splitlines():
+            fields = line.split()
+            if len(fields) >= 10 and fields[1] == address and fields[3] == "0A":
+                listeners.add(f"socket:[{fields[9]}]")
+        if not listeners:
+            return False
+        for fd in (process / "fd").iterdir():
+            try:
+                if os.readlink(fd) in listeners:
+                    return True
+            except FileNotFoundError:
+                continue
+    except OSError:
+        return False
+    return False
+
+
 def owns_listener(port: int, pid: int) -> bool:
-    # The Go server can stay alive after a failed bind. Verify Windows' socket
+    # The Go server can stay alive after a failed bind. Verify socket
     # owner before sending the generated credential or any chat text.
+    if LINUX:
+        return linux_owns_listener(port, pid)
     netstat = Path(os.environ["SystemRoot"]) / "System32" / "netstat.exe"
     output = subprocess.check_output(
         [netstat, "-ano", "-p", "tcp"], timeout=3, creationflags=subprocess.CREATE_NO_WINDOW,
@@ -68,8 +94,6 @@ async def wait_until_ready(endpoint: CheckerEndpoint) -> None:
 
 @asynccontextmanager
 async def antispam_runtime():
-    if os.name != "nt":
-        raise RuntimeError("TG-Spam requires Windows x64")
     async with _run_directory() as temporary:
         directory = Path(temporary)
         try:
@@ -80,7 +104,11 @@ async def antispam_runtime():
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
         password = secrets.token_urlsafe(32)
-        env = {"SystemRoot": os.environ["SystemRoot"], "TEMP": temporary, "TMP": temporary, "SERVER_AUTH": password}
+        env = {"SERVER_AUTH": password}
+        if LINUX:
+            env.update(HOME=temporary, TMPDIR=temporary)
+        else:
+            env.update(SystemRoot=os.environ["SystemRoot"], TEMP=temporary, TMP=temporary)
         args = [
             str(executable), "--server.enabled", f"--server.listen=127.0.0.1:{port}",
             # Keep private owner samples out of the disposable directory, even on a crash.
@@ -90,12 +118,13 @@ async def antispam_runtime():
         ]
         process = subprocess.Popen(
             args,
-            env=env, cwd=directory, creationflags=subprocess.CREATE_NO_WINDOW,
+            env=env, cwd=directory, creationflags=0 if LINUX else subprocess.CREATE_NO_WINDOW,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         endpoint = CheckerEndpoint(port, password, process)
         try:
-            with kill_on_parent_exit(process):
+            # Linux runs under systemd with KillMode=control-group.
+            with nullcontext() if LINUX else kill_on_parent_exit(process):
                 try:
                     await wait_until_ready(endpoint)
                 except (aiohttp.ClientError, TimeoutError, subprocess.SubprocessError, KeyError, TypeError, ValueError) as exc:
