@@ -1,6 +1,7 @@
 import hashlib
 import io
 import os
+import tarfile
 import subprocess
 import sys
 from pathlib import Path
@@ -10,7 +11,7 @@ import pytest
 
 from app.services import antispam_assets as assets
 from app.services.antispam import SpamChecker
-from app.services.antispam_runtime import antispam_runtime
+from app.services.antispam_runtime import antispam_runtime, linux_owns_listener
 from app.services.windows_job import kill_on_parent_exit
 
 
@@ -34,7 +35,42 @@ def test_damaged_archive_does_not_produce_an_executable(tmp_path, monkeypatch):
     (tmp_path / assets.ARCHIVE).write_bytes(b"changed")
     with pytest.raises(ValueError, match="checksum"):
         assets.prepare_run(tmp_path)
-    assert not (tmp_path / "tg-spam.exe").exists()
+    assert not (tmp_path / assets.EXECUTABLE).exists()
+
+
+@pytest.mark.parametrize("address,state,inode,expected", [
+    ("0100007F:12AB", "0A", "123", True),
+    ("0100007F:12AB", "0A", "456", False),
+    ("00000000:12AB", "0A", "123", False),
+    ("0100007F:12AB", "01", "123", False),
+    ("0100007F:12AC", "0A", "123", False),
+])
+def test_linux_requires_child_owned_listening_loopback_only(tmp_path, monkeypatch, address, state, inode, expected):
+    child = tmp_path / "100"
+    (child / "net").mkdir(parents=True)
+    (child / "fd").mkdir()
+    (child / "fd/7").touch()
+    (child / "net/tcp").write_text(f"0: {address} 00000000:0000 {state} 0 0 0 0 0 {inode}\n")
+    monkeypatch.setattr(os, "readlink", lambda fd: "socket:[123]")
+    assert linux_owns_listener(0x12AB, 100, tmp_path) is expected
+    assert not linux_owns_listener(0x12AB, 101, tmp_path)
+
+
+def test_linux_executable_rejects_archive_link(tmp_path, monkeypatch):
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w:gz") as archive:
+        entry = tarfile.TarInfo("tg-spam")
+        entry.type = tarfile.SYMTYPE
+        entry.linkname = "/bin/false"
+        archive.addfile(entry)
+    monkeypatch.setattr(assets, "LINUX", True)
+    monkeypatch.setattr(assets, "EXECUTABLE", "tg-spam")
+    monkeypatch.setattr(assets, "ASSET_DIR", tmp_path)
+    monkeypatch.setattr(assets, "HASHES", {assets.ARCHIVE: hashlib.sha256(data.getvalue()).hexdigest()})
+    (tmp_path / assets.ARCHIVE).write_bytes(data.getvalue())
+    with pytest.raises(ValueError, match="executable"):
+        assets.prepare_run(tmp_path)
+    assert not (tmp_path / "tg-spam").exists()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows job object")
@@ -51,8 +87,8 @@ def test_closing_job_terminates_the_owned_child():
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(os.name != "nt" or not (assets.ASSET_DIR / assets.ARCHIVE).is_file(),
-                    reason="run the pinned Windows asset installer for the offline integration test")
+@pytest.mark.skipif(not (assets.ASSET_DIR / assets.ARCHIVE).is_file(),
+                    reason="run the pinned asset installer for the offline integration test")
 async def test_installed_classifier_and_process_cleanup(monkeypatch):
     # These ambient TG-Spam options would change behaviour if passed to the child.
     monkeypatch.setenv("LUA_PLUGINS_ENABLED", "true")

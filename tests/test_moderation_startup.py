@@ -1,6 +1,5 @@
 """Exercise the actual startup router order, SQLite and an isolated Telegram transport."""
 
-import os
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -23,7 +22,7 @@ OWNER, MOD, EDITOR, OUTSIDER = 51, 52, 53, 54
 GROUP = -100900
 SPAM = "Набираем людей на работу. График свободный, зарплата от 7000 в день. Подробности в лс."
 NORMAL = "Отдам два билета на концерт за 4500 рублей, передам у входа."
-INSTALLED = os.name == "nt" and (assets.ASSET_DIR / assets.ARCHIVE).is_file()
+INSTALLED = (assets.ASSET_DIR / assets.ARCHIVE).is_file()
 
 
 def actor(uid):
@@ -97,7 +96,7 @@ class TelegramDouble:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("real_filter", [
     False,
-    pytest.param(True, marks=pytest.mark.skipif(not INSTALLED, reason="Pinned Windows TG-Spam assets required")),
+    pytest.param(True, marks=pytest.mark.skipif(not INSTALLED, reason="Pinned TG-Spam assets required")),
 ])
 async def test_live_router_order_roles_and_review_across_restarts(tmp_path, monkeypatch, caplog, real_filter):
     wire = TelegramDouble()

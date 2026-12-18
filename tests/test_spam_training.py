@@ -246,7 +246,7 @@ async def test_sqlite_error_does_not_confirm_or_train(tmp_path, models, monkeypa
         assert "testbonus" not in caplog.text
 
 
-@pytest.mark.skipif(not INSTALLED, reason="Pinned Windows TG-Spam assets required")
+@pytest.mark.skipif(not INSTALLED, reason="Pinned TG-Spam assets required")
 async def test_real_tg_spam_new_variant_and_ham_survive_process_restarts(tmp_path, caplog):
     async with startup(tmp_path) as wire:
         for uid, text in enumerate((EXAMPLE, VARIANT, NORMAL), 71):
