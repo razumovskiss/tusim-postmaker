@@ -310,7 +310,7 @@ async def test_busy_checker_skips_overflow_and_releases_slots():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["off", "on", "bad_assets"])
-async def test_normal_startup_registers_group_checks_only_when_ready(mode, monkeypatch, tmp_path, caplog):
+async def test_normal_startup_registers_configured_checks_and_pauses_when_unready(mode, monkeypatch, tmp_path, caplog):
     from app import main
     from app.services.source_events import SourceEvent
 
@@ -348,12 +348,13 @@ async def test_normal_startup_registers_group_checks_only_when_ready(mode, monke
             calls.append("stop")
 
     checker = AsyncMock(return_value=False)
+    checker.alive = lambda: True
     monkeypatch.setattr(main, "antispam_runtime", runtime)
     monkeypatch.setattr(main, "SpamChecker", lambda *args: checker)
     monkeypatch.setattr(Bot, "delete_webhook", AsyncMock())
 
     async def polling(dispatcher, bot, *, allowed_updates):
-        assert ("edited_message" in allowed_updates) is (mode == "on")
+        assert ("edited_message" in allowed_updates) is (mode != "off")
         assert {"message", "callback_query"} <= set(allowed_updates)
         requests, sent = [], []
 
