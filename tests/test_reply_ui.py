@@ -9,7 +9,7 @@ from aiogram.methods import AnswerCallbackQuery, DeleteMessages, EditMessageRepl
 from aiogram.types import InlineKeyboardMarkup, Message, Update
 
 from app.bot.handlers import _answer_for_event, _answer_for_pending, _store_pending, build_router
-from app.bot.keyboards import source_confirmation_keyboard
+from app.bot.keyboards import question_keyboard, source_confirmation_keyboard
 from app.bot.states import EventStates
 from app.models import PendingEvent
 from app.services.active_operations import ActiveOperations
@@ -43,7 +43,7 @@ async def test_reply_ui_and_prompt_routing(kind):
         database.remember_prompt.assert_awaited_once_with(1, 20, 10)
     assert pending.workflow_message_ids == [20]
     if kind == "confirmation":
-        assert calls == [("send", keyboard)]
+        assert calls == [("send", question_keyboard(keyboard))]
     elif kind == "question":
         assert calls[0][1].inline_keyboard[-1][0].callback_data == "source:cancel"
     else:

@@ -44,9 +44,14 @@ class VenueService:
         candidates: list[tuple[int, Venue, tuple[int, int]]] = []
         for venue in await self.list_venues():
             for alias in [venue.name, *venue.aliases]:
-                match = re.search(rf"(?<![\wа-яё]){re.escape(alias)}(?![\wа-яё])", text, re.IGNORECASE)
+                pattern = r"[^\S\r\n]+".join(re.escape(part) for part in re.split(r"[ \t]+", alias))
+                # Short names at the start of another hall's name ("КСК Олимп")
+                # must not silently supply the address of the known venue.
+                if alias.casefold() in {"кск", "ksk", "кроп", "krop"}:
+                    pattern += r"(?![ \t«“\"'–—-]*\w)"
+                match = re.search(rf"(?<!\w){pattern}(?!\w)", text, re.IGNORECASE)
                 if match:
-                    candidates.append((len(alias), venue, match.span()))
+                    candidates.append((len(match[0]), venue, match.span()))
         if not candidates:
             return None
         _, venue, span = max(candidates, key=lambda candidate: candidate[0])
