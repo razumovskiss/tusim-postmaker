@@ -39,6 +39,9 @@ class FakeFilter:
         self.closed = False
         self.matches = True
 
+    def alive(self):
+        return not self.closed
+
     async def learn(self, label, text):
         self.samples.append((label, text))
 
@@ -103,6 +106,7 @@ async def test_real_private_flow_confirmation_relabel_duplicate_and_forget(tmp_p
         assert not await wire.store.active()
         token = wire.button(OWNER, "Подтвердить")
         await wire.click(OWNER, token)
+        assert "Фильтр обучен." in wire.cards[OWNER].text
         assert models[0].closed and models[1].samples == [("spam", normalize(EXAMPLE))]
         first, = await wire.store.active()
         assert first.expires_at == clock.now + 15 * 86400
@@ -246,6 +250,15 @@ async def test_sqlite_error_does_not_confirm_or_train(tmp_path, models, monkeypa
         assert "testbonus" not in caplog.text
 
 
+async def test_saved_sample_without_active_filter_does_not_claim_training(tmp_path, models, monkeypatch):
+    async with startup(tmp_path) as wire:
+        monkeypatch.setattr(FakeFilter, "learn", AsyncMock(side_effect=RuntimeError("test")))
+        await submit(wire, "spam", EXAMPLE)
+        assert len(await wire.store.active()) == 1
+        assert "Фильтр обучен" not in wire.cards[OWNER].text
+        assert "Повторю загрузку автоматически" in wire.cards[OWNER].text
+
+
 @pytest.mark.skipif(not INSTALLED, reason="Pinned TG-Spam assets required")
 async def test_real_tg_spam_new_variant_and_ham_survive_process_restarts(tmp_path, caplog):
     async with startup(tmp_path) as wire:
@@ -278,6 +291,102 @@ async def test_live_cleanup_runs_without_new_messages(tmp_path, models, monkeypa
                 await asyncio.sleep(0.05)
         assert not await wire.store.database.connection.execute_fetchall("SELECT * FROM spam_samples")
         assert b"testbonus" not in (tmp_path / "training.db").read_bytes()
+
+
+async def test_dead_filter_invalidates_verdict_and_recovers_without_traffic(database, models, monkeypatch):
+    monkeypatch.setattr(spam_learning, "HEALTH_INTERVAL", 0.02, raising=False)
+    store = SampleStore(database, 123, GROUP)
+    training = LearningFilter(store, main._classifier)
+    async with AsyncExitStack() as stack:
+        await training.start(stack)
+        await training.change("spam", EXAMPLE)
+        await training.change("ham", NORMAL)
+        old = training.revision()
+        models[-1].closed = True
+        assert training.revision() is None
+        assert not await training(EXAMPLE)
+        async with asyncio.timeout(2):
+            while training.revision() is None:
+                await asyncio.sleep(0.01)
+        assert training.revision() is not old
+        assert sorted(models[-1].samples) == [("ham", normalize(NORMAL)), ("spam", normalize(EXAMPLE))]
+        assert await training(VARIANT) and not await training(NORMAL)
+    assert all(model.closed for model in models)
+
+
+@pytest.mark.skipif(not INSTALLED, reason="Pinned TG-Spam assets required")
+async def test_real_child_exit_recovers_samples_and_releases_old_directory(database, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.setattr(spam_learning, "HEALTH_INTERVAL", 0.1)
+    store = SampleStore(database, 123, GROUP)
+    await store.change("spam", EXAMPLE)
+    await store.change("ham", SPAM)
+    endpoints = []
+    original = main.antispam_runtime
+
+    @asynccontextmanager
+    async def record_child():
+        async with original() as child:
+            endpoints.append(child)
+            yield child
+
+    monkeypatch.setattr(main, "antispam_runtime", record_child)
+    training = LearningFilter(store, main._classifier)
+    async with AsyncExitStack() as stack:
+        assert await training.start(stack)
+        assert await training(VARIANT) and not await training(SPAM)
+        old = training.revision()
+        child, = endpoints
+        child.process.kill()
+        await asyncio.to_thread(child.process.wait, timeout=5)
+        assert training.revision() is not old
+        async with asyncio.timeout(30):
+            while training.revision() is None:
+                await asyncio.sleep(0.05)
+        assert len(endpoints) == 2 and endpoints[1].alive()
+        assert not Path(child.process.args[0]).parent.exists()
+        assert await training(VARIANT) and not await training(SPAM)
+    assert not any(e.alive() for e in endpoints)
+
+
+async def test_exit_during_member_lookup_prevents_stale_ban(tmp_path, models):
+    from aiogram.methods import GetChatMember
+
+    async with startup(tmp_path) as wire:
+        async def stop_during_lookup(bot, method, **kwargs):
+            if isinstance(method, GetChatMember):
+                models[-1].closed = True
+            return await wire.request(bot, method, **kwargs)
+
+        wire.bot.session.make_request = stop_during_lookup
+        await wire.send(OUTSIDER, SPAM, group=GROUP)
+        assert models[-1].closed and not wire.banned
+
+
+async def test_failed_first_start_retries_and_routes_without_restart(tmp_path, monkeypatch):
+    monkeypatch.setattr(spam_learning, "RETRY_INTERVAL", 0.06, raising=False)
+    attempts = []
+    ready = asyncio.Event()
+
+    @asynccontextmanager
+    async def factory():
+        attempts.append(asyncio.get_running_loop().time())
+        if len(attempts) < 3:
+            raise RuntimeError("unavailable")
+        ready.set()
+        yield FakeFilter()
+
+    monkeypatch.setattr(main, "_classifier", factory)
+    async with startup(tmp_path) as wire:
+        await wire.send(OUTSIDER, SPAM, group=GROUP)
+        assert not wire.banned
+        await asyncio.wait_for(ready.wait(), 2)
+        assert len(attempts) == 3 and attempts[-1] - attempts[0] >= 0.10
+        await wire.send(OUTSIDER, SPAM, group=GROUP)
+        assert wire.banned == {OUTSIDER}
+        await submit(wire, "ham", NORMAL)
+        assert len(await wire.store.active()) == 1
 
 
 async def test_ham_during_membership_lookup_cancels_stale_ban(tmp_path, models):

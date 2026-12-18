@@ -25,6 +25,7 @@ from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardMarkup, Mess
 from app.agent.client import AgentResponseError, AgentUnavailableError, agent_error_message
 from app.agent.schemas import AgentRequest
 from app.bot.access import telegram_id
+from app.bot.commands import CommandMenus
 from app.bot.keyboards import (
     DEFAULT_PROMO,
     cancellation_retry_keyboard,
@@ -89,10 +90,12 @@ START_TEXT = """Отправь афишу со ссылкой на QTickets, Я�
 ссылка
 
 Время можно не писать — по умолчанию поставлю 19:00.
-Перенос и промокод можно добавить на карточке перед генерацией."""
+Перенос и промокод можно добавить на карточке перед генерацией.
+
+Введи / для подсказок или /help для примеров."""
 
 
-def build_router(services: AppServices) -> Router:
+def build_router(services: AppServices, menus: CommandMenus | None = None) -> Router:
     router = Router(name="tusim")
     allowed = AllowedUserMiddleware(services.settings.allowed_telegram_user_id, services.database)
     router.message.outer_middleware(allowed)
@@ -156,39 +159,9 @@ def build_router(services: AppServices) -> Router:
                 return
             city = await services.database.canonical_city(name)
         await services.database.set_editor(user_id, city)
+        if menus:
+            await menus.sync(user_id)
         await message.answer(f"Редактор {user_id}: {city}." if city else f"Доступ редактора {user_id} отозван.")
-
-    @router.message(Command("help"))
-    async def help_command(message: Message, editor_city: str) -> None:
-        venues = await services.venues.for_city(editor_city).list_venues()
-        venue_names = ", ".join(venue.name for venue in venues)
-        training = ""
-        if (message.from_user.id == services.settings.allowed_telegram_user_id
-                and services.settings.antispam_chat_id is not None):
-            training = (
-                "\n\nАнтиспам · только для владельца\n"
-                "/spam — научить распознавать рассылку\n"
-                "/ham — показать обычное сообщение\n"
-                "/forget — удалить пример\n"
-                "Скопируй текст до удаления сообщения. Пришли его после команды "
-                "и подтверди выбор. Примеры хранятся 15 дней."
-            )
-        await message.answer(
-            "Пришли одну афишу со ссылкой на QTickets, Яндекс Афишу, Афишу.ру или Ticketscloud.\n"
-            "Данные страницы появятся одной карточкой для проверки.\n\n"
-            "«Перенос» добавляет старую дату рядом с новой. «Промокод» — код под билетами.\n"
-            "Если источник не отдаст часть данных, я задам только недостающие вопросы.\n"
-            "Если времени нет, поставлю 19:00.\n\n"
-            f"Площадки: {venue_names}.\n"
-            "✅ Проверено оставляет чистовой пост и убирает переписку по нему.\n"
-            "🔄 Новый текст меняет только описание. 📝 Редактировать даёт прислать весь caption заново.\n"
-            "/retry_preview показывает черновики, для которых можно повторить генерацию или отправку.\n"
-            "/retry_verification позволяет завершить прерванную проверку.\n"
-            "/retry_delete позволяет закончить удаление черновика.\n"
-            "Если карточка заявки не появилась, отправь /retry_request.\n"
-            "Уточнения присылай обычными сообщениями. Если открыто несколько вопросов, я предложу выбрать афишу."
-            + training
-        )
 
     @router.message(Command("retry_preview"))
     async def show_pending_previews(message: Message) -> None:

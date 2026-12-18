@@ -14,6 +14,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import CallbackQuery, ChatMemberUpdated, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from app.bot.access import command_name, direct_command, private_actor, telegram_id
+from app.bot.commands import CommandMenus
 from app.bot.moderation import REJECTED, telegram_timestamp
 from app.db.ban_journal import BanJournal
 
@@ -86,7 +87,7 @@ async def _unban(bot: Bot, journal: BanJournal, row: aiosqlite.Row, actor: int, 
     return "Бан снят." if result else "Telegram отклонил разбан."
 
 
-def build_ban_review_router(journal: BanJournal, owner_id: int) -> Router:
+def build_ban_review_router(journal: BanJournal, owner_id: int, menus: CommandMenus | None = None) -> Router:
     router = Router(name="ban_review")
     cards: dict[int, Card] = {}
 
@@ -178,6 +179,8 @@ def build_ban_review_router(journal: BanJournal, owner_id: int) -> Router:
                     adding = command == "/mod_add"
                     await journal.set_moderator(bot.id, target, adding)
                     cards.pop(target, None)
+                    if menus:
+                        await menus.sync(target)
                     await message.answer(f"Модератор {target} добавлен." if adding else f"Модератор {target} удалён.")
                 elif args:
                     await message.answer(f"Используй {command} без аргументов.")

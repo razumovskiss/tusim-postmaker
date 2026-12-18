@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from app.agent.provider import create_agent
 from app.bot.ban_review import build_ban_review_router
+from app.bot.commands import CommandMenus
 from app.bot.handlers import build_router
 from app.bot.moderation import build_moderation_router
 from app.bot.spam_training import build_training_router
@@ -59,25 +60,27 @@ async def _classifier():
 
 async def _include_moderation(
     dispatcher: Dispatcher, settings: Settings, stack: AsyncExitStack, database: Database, bot_id: int,
+    menus: CommandMenus | None = None,
 ) -> None:
     store = SampleStore(database, bot_id, settings.antispam_chat_id)
     learning = LearningFilter(store, _classifier)
     ready = await learning.start(stack)
     dispatcher.include_router(build_training_router(
-        settings.allowed_telegram_user_id, learning if ready else None,
+        settings.allowed_telegram_user_id, learning if settings.antispam_chat_id is not None else None,
     ))
     if settings.antispam_chat_id is None:
         return
     journal = BanJournal(database, settings.antispam_chat_id)
     stack.push_async_callback(journal.retry_changes, bot_id)
-    dispatcher.include_router(build_ban_review_router(journal, settings.allowed_telegram_user_id))
-    if not ready:
-        return
+    dispatcher.include_router(build_ban_review_router(journal, settings.allowed_telegram_user_id, menus))
+    # Keep receiving edits after a failed first start. The checker refuses
+    # sanctions until a fresh process has loaded every active sample.
     dispatcher.include_router(build_moderation_router(
         settings.antispam_chat_id, settings.allowed_telegram_user_id, learning, journal,
         revision=learning.revision,
     ))
-    logger.info("Group moderation ready")
+    if ready:
+        logger.info("Group moderation ready")
 
 
 async def run() -> None:
@@ -116,8 +119,10 @@ async def run() -> None:
         dispatcher = Dispatcher(storage=MemoryStorage())
         async with AsyncExitStack() as stack:
             # The editor middleware stops processing non-private messages.
-            await _include_moderation(dispatcher, settings, stack, database, bot.id)
-            dispatcher.include_router(build_router(services))
+            menus = CommandMenus(bot, database, settings.allowed_telegram_user_id, settings.antispam_chat_id)
+            await _include_moderation(dispatcher, settings, stack, database, bot.id, menus)
+            dispatcher.include_router(menus.router())
+            dispatcher.include_router(build_router(services, menus))
             logger.info("TUSIM bot startup")
             await bot.delete_webhook(drop_pending_updates=False)
             await dispatcher.start_polling(bot, allowed_updates=dispatcher.resolve_used_update_types())

@@ -9,7 +9,7 @@ from aiogram import Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.methods import (
     AnswerCallbackQuery, BanChatMember, DeleteWebhook, EditMessageReplyMarkup, EditMessageText,
-    GetChatMember, SendMessage, UnbanChatMember,
+    DeleteMyCommands, GetChatMember, SendMessage, SetMyCommands, UnbanChatMember,
 )
 from aiogram.types import ChatMemberBanned, ChatMemberMember, Message, Update
 
@@ -37,9 +37,18 @@ class TelegramDouble:
         self.requests = []
         self.cards = {}
         self.sequence = 0
+        self.menus = {}
 
     async def request(self, bot, method, **kwargs):
         self.requests.append(method)
+        if isinstance(method, (SetMyCommands, DeleteMyCommands)):
+            assert method.scope.type == "chat" and method.scope.chat_id > 0
+            assert method.scope.chat_id in {OWNER, EDITOR, MOD}
+            if isinstance(method, SetMyCommands):
+                self.menus[method.scope.chat_id] = [c.command for c in method.commands]
+            else:
+                self.menus.pop(method.scope.chat_id, None)
+            return True
         if isinstance(method, (DeleteWebhook, AnswerCallbackQuery)):
             return True
         if isinstance(method, (GetChatMember, BanChatMember, UnbanChatMember)):
@@ -117,6 +126,8 @@ async def test_live_router_order_roles_and_review_across_restarts(tmp_path, monk
             assert {"chat_member", "edited_message", "message", "callback_query"} <= set(allowed_updates)
             await wire.send(OWNER, f"/editor_add {EDITOR} Москва")
             await wire.send(OWNER, f"/mod_add {MOD}")
+            assert "venues" in wire.menus[EDITOR] and "spam" not in wire.menus[EDITOR]
+            assert "bans" in wire.menus[MOD] and "venues" not in wire.menus[MOD]
             await wire.send(OWNER, "/mods")
             assert str(MOD) in wire.cards[OWNER].text
             await wire.send(EDITOR, "/start")
@@ -169,7 +180,7 @@ async def test_live_router_order_roles_and_review_across_restarts(tmp_path, monk
             await wire.send(OWNER, "/bans")
             assert "Нет автобанов" in wire.cards[OWNER].text
         else:
-            assert "edited_message" not in allowed_updates
+            assert "edited_message" in allowed_updates
             await wire.click(MOD, wire.old_confirm)
             assert wire.banned == {91, 92}
             await wire.send(MOD, "/bans")
@@ -179,6 +190,7 @@ async def test_live_router_order_roles_and_review_across_restarts(tmp_path, monk
             await wire.click(MOD, wire.button(MOD, "Разбанить"))
             confirm = wire.button(MOD, "Подтвердить разбан")
             await wire.send(OWNER, f"/mod_remove {MOD}")
+            assert MOD not in wire.menus
             limit = len(wire.requests)
             await wire.click(MOD, confirm)
             await wire.send(MOD, "/banstats")
@@ -204,7 +216,9 @@ async def test_live_router_order_roles_and_review_across_restarts(tmp_path, monk
         monkeypatch.setattr(main, "Settings", lambda: settings)
         if mode != "ready" or not real_filter:
             monkeypatch.setattr(main, "antispam_runtime", fake_runtime)
-            monkeypatch.setattr(main, "SpamChecker", lambda *args: AsyncMock(side_effect=lambda text: text == SPAM))
+            monkeypatch.setattr(main, "SpamChecker", lambda *args: AsyncMock(
+                side_effect=lambda text: text == SPAM, alive=lambda: True,
+            ))
         await main.run()
     assert SPAM not in caplog.text
     assert SPAM.encode() not in settings.database_path.read_bytes()

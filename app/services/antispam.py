@@ -75,7 +75,7 @@ class SpamChecker:
         if self.alive():
             return True
         if not self.reported_exit:
-            logger.error("Local TG-Spam process stopped. Restart TUSIM to resume group moderation.")
+            logger.error("Local TG-Spam process stopped. Group moderation paused until automatic restart.")
             self.reported_exit = True
         return False
 

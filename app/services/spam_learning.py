@@ -17,6 +17,8 @@ from app.services.spam_signals import REPORT_OR_DISCUSSION
 
 logger = logging.getLogger(__name__)
 ERRORS = (OSError, RuntimeError, ValueError, aiosqlite.Error)
+HEALTH_INTERVAL = 5
+RETRY_INTERVAL = 30
 
 
 @dataclass(frozen=True)
@@ -27,7 +29,7 @@ class Snapshot:
     learned_spam: bool
 
     def valid(self) -> bool:
-        return self.deadline is None or time.time() < self.deadline
+        return (self.deadline is None or time.time() < self.deadline) and self.checker.alive()
 
 
 class LearningFilter:
@@ -53,7 +55,8 @@ class LearningFilter:
                 await self._replace()
         except ERRORS:
             logger.error("Group moderation unavailable. Check SQLite and the local TG-Spam installation.")
-            self._next = 0  # Retry housekeeping even when the classifier could not start.
+            self._retry = self.store.chat_id is not None
+            self._next = int(time.time()) + RETRY_INTERVAL
         self._task = asyncio.create_task(self._maintain())
         return self.current is not None
 
@@ -82,7 +85,7 @@ class LearningFilter:
                 any(s.label == "spam" for s in samples),
             )
             if not snapshot.valid():
-                raise RuntimeError("Training snapshot expired during reload")
+                raise RuntimeError("Classifier unavailable or samples expired during reload")
             self._process = staging.pop_all()
             self.current = snapshot
 
@@ -110,26 +113,32 @@ class LearningFilter:
     async def expire(self) -> None:
         async with self._lock:
             self._next = await self.store.purge()
-            if self._retry or (self.current and not self.current.valid()):
+            if self.store.chat_id is not None and not self._closing and (
+                self._retry or self.current is None or not self.current.valid()
+            ):
                 self._retry = True
                 await self._replace()
                 self._retry = False
+                logger.info("Group moderation ready after classifier reload")
 
     async def _maintain(self) -> None:
         while not self._closing:
             self._wake.clear()
-            delay = 30 if self._retry else 60
+            delay = RETRY_INTERVAL if self._retry else (HEALTH_INTERVAL if self.current else 60)
             if self._next is not None and not self._retry:
                 delay = min(delay, max(0, self._next - time.time()))
             try:
                 await asyncio.wait_for(self._wake.wait(), timeout=delay)
             except TimeoutError:
-                if self._retry or (self._next is not None and time.time() >= self._next):
+                inactive = self.current is not None and not self.current.valid()
+                if self._retry or inactive or (self._next is not None and time.time() >= self._next):
+                    if inactive and not self.current.checker.alive():
+                        logger.warning("Local TG-Spam exited. Reloading classifier and active samples.")
                     try:
                         await self.expire()
                     except ERRORS:
-                        logger.warning("Could not refresh training examples. Retrying shortly.")
-                        self._next = int(time.time()) + 30
+                        logger.warning("Classifier or sample refresh failed. Retrying shortly.")
+                        self._next = int(time.time()) + RETRY_INTERVAL
 
     def revision(self) -> Snapshot | None:
         return self.current if self.current and self.current.valid() else None

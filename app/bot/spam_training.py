@@ -15,6 +15,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from app.bot.access import command_name, direct_command, private_actor
+from app.bot.commands import TRAINING, example_text
 from app.db.spam_samples import normalize
 from app.services.spam_learning import LearningFilter
 
@@ -53,7 +54,8 @@ def build_training_router(owner_id: int, learning: LearningFilter | None) -> Rou
         token = secrets.token_urlsafe(16)
         buttons = []
         if text is None:
-            notice = "Пришли скопированный текст одним сообщением в течение 5 минут."
+            hint = next(h for h in TRAINING if h.name == command[1:])
+            notice = "Пришли скопированный текст одним сообщением в течение 5 минут.\n\n" + example_text(hint)
         else:
             if len(text) > 4096 or "\x00" in text or len(text) < 25 or not any(c.isalpha() for c in text):
                 await message.answer("Нужен текст с буквами от 25 до 4096 символов. Повтори команду с текстом.")
@@ -62,7 +64,7 @@ def build_training_router(owner_id: int, learning: LearningFilter | None) -> Rou
             notice = (
                 f"Удалить этот пример из обучения? Длина текста — {len(text)} символов."
                 if removing else
-                f"Сохранить текст локально на 15 дней? Длина — {len(text)} символов. "
+                f"Обучить фильтр на этом примере? Текст сохранится на 15 дней. Длина — {len(text)} символов. "
                 "Если была другая метка, я заменю её. Прошлые баны не изменятся."
             )
             buttons.append(InlineKeyboardButton(
@@ -84,20 +86,23 @@ def build_training_router(owner_id: int, learning: LearningFilter | None) -> Rou
                 return
             raise SkipHandler
         async with lock:
-            if command in ACTIONS:
+            if command in ACTIONS or command == "/cancel":
                 if not direct_command(message):
                     return
                 head, *args = message.text.split(maxsplit=1)
                 if "@" in head and head.lower() != f"{command}@{(await bot.me()).username}".lower():
                     return
+                if command == "/cancel":
+                    if not pending:
+                        await message.answer("Нет активного запроса на обучение.")
+                        return
+                    clear()
+                    await message.answer("Обучение отменено.")
+                    return
                 if learning is None:
                     await message.answer("Обучение недоступно. Проверь ANTISPAM_CHAT_ID и запуск TG-Spam.")
                     return
                 await prompt(message, command, args[0] if args else None)
-                return
-            if pending and command == "/cancel" and direct_command(message):
-                clear()
-                await message.answer("Обучение отменено.")
                 return
             if pending is None or pending.text is not None:
                 raise SkipHandler
@@ -143,7 +148,9 @@ def build_training_router(owner_id: int, learning: LearningFilter | None) -> Rou
                     if card.command == "/forget":
                         notice = "Пример удалён." if changed else "Такого примера нет."
                     elif changed:
-                        notice = f"Метка «{ACTIONS[card.command]}» сохранена на 15 дней."
+                        notice = f"Пример «{ACTIONS[card.command]}» сохранён на 15 дней."
+                        if ready:
+                            notice = "Фильтр обучен. " + notice
                     else:
                         notice = "Эта метка уже есть. Срок хранения не изменился."
                     if not ready:
