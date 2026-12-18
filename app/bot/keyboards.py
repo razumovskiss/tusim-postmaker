@@ -16,6 +16,21 @@ def with_cancel(
     ])
 
 
+def question_keyboard(keyboard: InlineKeyboardMarkup | None = None) -> InlineKeyboardMarkup:
+    rows = with_cancel(keyboard).inline_keyboard
+    if any(button.callback_data == "source:back" for row in rows for button in row):
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+    return InlineKeyboardMarkup(inline_keyboard=[
+        *rows[:-1], [InlineKeyboardButton(text="⬅️ Прошлый этап", callback_data="source:back")], rows[-1],
+    ])
+
+
+def poster_confirmation_keyboard() -> InlineKeyboardMarkup:
+    return with_cancel(InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Продолжить с этой афишей", callback_data="source:keep_poster")],
+    ]))
+
+
 def draft_keyboard(draft_id: str, *, allow_regeneration: bool = True) -> InlineKeyboardMarkup:
     edit_row = [InlineKeyboardButton(text="📝 Редактировать", callback_data=f"edit:{draft_id}")]
     if allow_regeneration:
@@ -132,7 +147,6 @@ def event_option_keyboard(*, promo: bool, enabled: bool) -> InlineKeyboardMarkup
             text="Убрать промокод" if promo else "Убрать перенос",
             callback_data="source:promo:clear" if promo else "source:reschedule:clear",
         )])
-    rows.append([InlineKeyboardButton(text="Назад", callback_data="source:options:back")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

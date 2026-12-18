@@ -5,6 +5,7 @@ REPLACEMENT_POSTER_PROMPT = "Пришли фото той же афиши без
 
 
 class EventStates(StatesGroup):
+    waiting_poster_confirmation = State()
     waiting_source_choice = State()
     waiting_source_confirmation = State()
     waiting_source_city = State()

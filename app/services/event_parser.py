@@ -395,7 +395,7 @@ class EventParser:
         spans.extend(schedule.spans)
 
         venues = self._venues.for_city(city) if city else self._venues
-        venue_result = await venues.find_in_text(caption_text)
+        venue_result = await venues.find_in_text(self._remove_spans(caption_text, schedule.spans))
         venue = None
         unknown_venue_name = None
         if venue_result:

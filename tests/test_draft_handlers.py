@@ -378,7 +378,7 @@ async def test_unavailable_afisha_replacement_reopens_choice_and_accepts_hidden_
     card_id, card = chat.outgoing[-1]
     assert ("сеанса изменились" if session_changed else "Сеанс из ссылки больше не найден") in card.text
     actions = [row[0].callback_data for row in chat.preview_keyboard(card_id).inline_keyboard]
-    assert actions == ["source:pick:0", "source:change_url", "source:cancel"]
+    assert actions == ["source:pick:0", "source:change_url", "source:back", "source:cancel"]
     chat.agent.generate_event_post.assert_not_awaited()
     await chat.click(card_id, "source:pick:0")
     url = base + f"?priorityDates={selector}"
@@ -591,7 +591,7 @@ async def test_structured_locality_cannot_hide_a_conflicting_city_in_street_addr
     card_id, card = chat.outgoing[-1]
     assert "разные города" in card.text and "Иркутск" in card.text and "Москва" in card.text
     assert [row[0].callback_data for row in chat.preview_keyboard(card_id).inline_keyboard] == [
-        "source:change_url", "source:cancel",
+        "source:change_url", "source:back", "source:cancel",
     ]
     chat.agent.generate_event_post.assert_not_awaited()
 
@@ -1204,7 +1204,9 @@ async def test_yandex_public_schedule_routes_to_choice_or_manual_date(chat, venu
     await chat.send(10, photo=photo)
     if title_date:
         markup = chat.preview_keyboard(chat.outgoing[-1][0])
-        assert [row[0].text for row in markup.inline_keyboard] == ["1 декабря · 18:00", "1 декабря · 21:00", "❌ Отмена"]
+        assert [row[0].text for row in markup.inline_keyboard] == [
+            "1 декабря · 18:00", "1 декабря · 21:00", "⬅️ Прошлый этап", "❌ Отмена",
+        ]
     else:
         assert chat.outgoing[-1][1].text == "Какая дата мероприятия?"
     chat.agent.generate_event_post.assert_not_awaited()
@@ -1228,7 +1230,9 @@ async def test_yandex_asks_for_time_after_selecting_venue_without_linked_showtim
     photo = [{"file_id": "file", "file_unique_id": "unique", "width": 1, "height": 1}]
     await chat.send(10, photo=photo)
     markup = chat.preview_keyboard(chat.outgoing[-1][0])
-    assert [row[0].text for row in markup.inline_keyboard] == ["1 декабря · Зал А", "1 декабря · Зал Б", "❌ Отмена"]
+    assert [row[0].text for row in markup.inline_keyboard] == [
+        "1 декабря · Зал А", "1 декабря · Зал Б", "⬅️ Прошлый этап", "❌ Отмена",
+    ]
     card_id = chat.outgoing[-1][0]
 
     async def lose_button_removal_reply(method):
@@ -1937,7 +1941,7 @@ async def test_unavailable_event_requires_another_ticket_link(chat, venue_servic
     card_id, card = chat.outgoing[-1]
     assert "Пришли ссылку на действующий сеанс" in card.text
     assert [row[0].callback_data for row in chat.preview_keyboard(card_id).inline_keyboard] == [
-        "source:change_url", "source:cancel",
+        "source:change_url", "source:back", "source:cancel",
     ]
     chat.agent.generate_event_post.assert_not_awaited()
 
@@ -1965,7 +1969,7 @@ async def test_qtickets_duplicate_cannot_offer_a_cancelled_session_as_active(
     card_id, card = chat.outgoing[-1]
     assert "Пришли ссылку на действующий сеанс" in card.text
     assert [row[0].callback_data for row in chat.preview_keyboard(card_id).inline_keyboard] == [
-        "source:change_url", "source:cancel",
+        "source:change_url", "source:back", "source:cancel",
     ]
     chat.agent.generate_event_post.assert_not_awaited()
 

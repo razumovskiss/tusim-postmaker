@@ -33,6 +33,7 @@ from app.bot.keyboards import (
     draft_delete_retry_keyboard,
     draft_keyboard,
     event_option_keyboard,
+    question_keyboard,
     source_artist_keyboard,
     source_choice,
     source_choice_keyboard,
@@ -45,6 +46,7 @@ from app.bot.keyboards import (
 )
 from app.bot.middleware import AllowedUserMiddleware
 from app.bot.states import EventStates, REPLACEMENT_POSTER_PROMPT
+from app.bot.steps import opening_steps, record_step, URL_REQUEST_TEXT
 from app.container import AppServices
 from app.db.database import Database
 from app.models import DraftStatus, EventDraft, PendingEvent, PreparedPreview, TemplateData, VerificationCleanup
@@ -64,8 +66,6 @@ from app.services.venue_service import normalize_venue_key
 
 logger = logging.getLogger(__name__)
 Result = TypeVar("Result")
-
-URL_REQUEST_TEXT = "🔗 Пришли одну ссылку на билеты отдельным сообщением."
 
 DELIVERY_RETRY_TEXT = "Превью готово, но Telegram не подтвердил отправку. Нажми «Повторить отправку»."
 
@@ -90,6 +90,7 @@ START_TEXT = """Отправь афишу со ссылкой на QTickets, Я�
 ссылка
 
 Время можно не писать — по умолчанию поставлю 19:00.
+«Прошлый этап» вернёт к предыдущему вопросу без ответа на текущий.
 Перенос и промокод можно добавить на карточке перед генерацией.
 
 Введи / для подсказок или /help для примеров."""
@@ -362,7 +363,9 @@ def build_router(services: AppServices, menus: CommandMenus | None = None) -> Ro
             workflow_message_ids=upload.workflow_message_ids,
         )
         logger.info("Incoming event message id=%s", message.message_id)
-        if suggestion := getattr(parsed, "suggested_url", None):
+        suggestion = getattr(parsed, "suggested_url", None)
+        await state.update_data(poster_steps=opening_steps(pending, has_link=bool(pending.event_url or suggestion)))
+        if suggestion:
             await offer_url(message, state, pending, suggestion)
             return
         await _enrich_or_advance(message, state, pending, services)
@@ -549,8 +552,6 @@ def build_router(services: AppServices, menus: CommandMenus | None = None) -> Ro
 
     @router.callback_query(EventStates.waiting_promo, F.data.in_({"source:promo:default", "source:promo:clear"}))
     @router.callback_query(EventStates.waiting_reschedule, F.data == "source:reschedule:clear")
-    @router.callback_query(StateFilter(EventStates.waiting_reschedule, EventStates.waiting_promo),
-                           F.data == "source:options:back")
     async def choose_event_option(callback: CallbackQuery, state: FSMContext) -> None:
         if callback.message is None:
             await callback.answer("Сообщение недоступно", show_alert=True)
@@ -609,6 +610,8 @@ def build_router(services: AppServices, menus: CommandMenus | None = None) -> Ro
             return
         pending.user_fields = list(dict.fromkeys([*pending.user_fields, "venue"]))
         known = await services.venues.for_city(pending.city).find(name, address=pending.venue_address)
+        if known:
+            name = known.name
         if pending.venue_address:
             if known and same_venue_address(known.address, pending.venue_address, pending.city):
                 pending.venue_key = known.key
@@ -789,6 +792,51 @@ def build_router(services: AppServices, menus: CommandMenus | None = None) -> Ro
         await _advance_or_generate(callback.message, state, services, pending=pending)
         if (await state.get_data()).get("prompt_message_id") != callback.message.message_id:
             await _remove_card_buttons(callback.message)
+
+    @router.callback_query(EventStates.waiting_poster_confirmation, F.data == "source:keep_poster")
+    async def keep_poster(callback: CallbackQuery, state: FSMContext) -> None:
+        if callback.message is None:
+            return
+        await _answer_for_pending(
+            callback.message, services.database, state, await _pending(state),
+            URL_REQUEST_TEXT, next_state=EventStates.waiting_url,
+        )
+        if (await state.get_data()).get("prompt_message_id") != callback.message.message_id:
+            await _remove_card_buttons(callback.message)
+        with suppress(TelegramAPIError):
+            await callback.answer()
+
+    @router.callback_query(F.data == "source:back")
+    async def previous_question(callback: CallbackQuery, state: FSMContext) -> None:
+        data = await state.get_data()
+        steps = data.get("poster_steps", [])
+        if callback.message is None or len(steps) < 2:
+            await callback.answer("Это первый этап.", show_alert=True)
+            return
+        target = steps[-2]
+        pending = PendingEvent.model_validate(target["pending"])
+        pending.workflow_message_ids = list(data["pending"]["workflow_message_ids"])
+        try:
+            sent = await _answer_for_event(
+                callback.message, pending, target["text"],
+                reply_markup=InlineKeyboardMarkup.model_validate(target["keyboard"]),
+                disable_web_page_preview=True if target["context"]["suggested_url"] else None,
+            )
+        except TelegramAPIError:
+            with suppress(TelegramAPIError):
+                await callback.answer("Не удалось вернуться. Нажми ещё раз.", show_alert=True)
+            return
+        # Commit only after Telegram accepts the new prompt. The poster lock
+        # and fresh message ID make a second click on the older card stale.
+        await services.database.remember_prompt(pending.telegram_user_id, sent.message_id, pending.telegram_message_id)
+        await state.update_data(
+            **target["context"], pending=pending.model_dump(mode="json"), prompt_message_id=sent.message_id,
+            poster_steps=steps[:-1], first_link_prompt=False, card_retry=None,
+        )
+        await state.set_state(target["state"])
+        with suppress(TelegramAPIError):
+            await callback.answer()
+        await _remove_card_buttons(callback.message)
 
     @router.callback_query(F.data == "source:cancel")
     async def cancel_source_event(callback: CallbackQuery, state: FSMContext) -> None:
@@ -1981,7 +2029,7 @@ async def _answer_for_pending(
     state_updates: dict[str, Any] | None = None,
     **kwargs: Any,
 ) -> Message | None:
-    keyboard = kwargs["reply_markup"] = with_cancel(kwargs.get("reply_markup"))
+    keyboard = kwargs["reply_markup"] = question_keyboard(kwargs.get("reply_markup"))
     if state_updates and state_updates.get("suggested_url"):
         kwargs["disable_web_page_preview"] = True
     try:
@@ -2018,9 +2066,14 @@ async def _answer_for_pending(
         })
         return None
     await database.remember_prompt(pending.telegram_user_id, sent.message_id, pending.telegram_message_id)
+    updates = {"suggested_url": None, "source_retry": False, "first_link_prompt": False, **(state_updates or {})}
+    if next_state is not None:
+        state_name = next_state.state if isinstance(next_state, State) else next_state
+        if state_name == EventStates.waiting_source_choice.state:
+            updates.setdefault("source_candidates", [])
+        updates["poster_steps"] = record_step({**await state.get_data(), **updates}, state_name, pending, text, keyboard)
     await state.update_data(pending=pending.model_dump(mode="json"), prompt_message_id=sent.message_id,
-                            card_retry=None, **{"suggested_url": None, "source_retry": False, "first_link_prompt": False,
-                                               **(state_updates or {})})
+                            card_retry=None, **updates)
     if next_state is not None:
         await state.set_state(next_state)
     return sent
