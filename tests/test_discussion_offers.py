@@ -16,6 +16,7 @@ from test_spam_training import FORWARDED, GROUP, OWNER, startup, submit
 SALE = "Продам Ray-Ban второго поколения за 29к, не вскрытые, любые проверки."
 JOB = "Большой заработок без вложений! 🔥\n2–3 часа в день и 18 000 рублей на руки.\nЗа трудоустройством: @example_job"
 TICKET = "Продам два билета на концерт за 4к. Пишите в личку."
+SHIFT = "Добрый день, 3–4 человека на завтра к 10 утра на подработку. Оплата 7500 по факту, писать в личные"
 PITCHES = [
     "Реальный шанс начать зарабатывать от 18.000р в день уже сегодня, пиши @example_job",
     "Нужен человек на подработку, со свободным графиком, ежедневной оплатой в 6 тысяч. Писать в лс",
@@ -46,6 +47,74 @@ def verdict(spam):
     return {"spam": spam, "checks": [
         {"name": name, "spam": spam} for name in ("classifier", "similarity")
     ]}
+
+
+@pytest.mark.asyncio
+async def test_same_classifier_input_across_line_breaks(tmp_path, classifier):
+    classifier._post.return_value = verdict(False)
+    parts = ["Встречаемся", "на площади", "после обеда."]
+    async with startup(tmp_path) as wire:
+        for uid, sep in enumerate((" ", "\n", "\r\n", " \n\n\t", "\u2028", "\u00a0", "\\\n"), 400):
+            await wire.send(uid, sep.join(parts), group=GROUP)
+            classifier._post.assert_awaited_with("/check", {"msg": " ".join(parts), "check_only": True})
+        assert classifier._post.await_count == 7
+
+
+@pytest.mark.asyncio
+async def test_paid_shift_pitches_without_classifier_support(tmp_path, classifier):
+    classifier._post.return_value = verdict(False)
+    async with startup(tmp_path) as wire:
+        for uid, text in enumerate((
+            SHIFT, SHIFT.replace(" ", "\r\n"), SHIFT + "\\\nБерём всех",
+            "На подработку сегодня нужно двое ребят. Платим 6 500 руб сразу, в лс",
+            "Пишите в личку, на завтра ищем 5 человек на разгрузку. За смену 8000",
+            "На смену нужны люди, расчёт 7к на руки, подробности @example_jobs",
+            "Подработка завтра к 9:00, оплата от 5.5 тыс. В личные сообщения",
+            "Требуются грузчики, выплата 9000 за смену. Для связи t.me/example_jobs",
+            "Пара человек на подработку, 6500 за день, пишите в л.с.",
+        ), 410):
+            await wire.send(uid, text, group=GROUP)
+            assert uid in wire.banned
+        classifier._post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_shift_rule_requires_a_recruitment_offer(tmp_path, classifier):
+    classifier._post.return_value = verdict(False)
+    async with startup(tmp_path) as wire:
+        for uid, text in enumerate((
+            "Нужно 3 человека на завтра, оплата такси 1500, писать в личные",
+            "Нужны два человека на подработку завтра, пишите в лс",
+            "Подработка завтра в 12, оплата 5500 по факту",
+            "Подработка на завтра, оплата в 11:00, пишите в лс",
+            "Едем на подработку в 9, перевод за такси 1500, писать в личку",
+            "Ищу подработку на завтра, оплата от 5000, писать в личные",
+            "Нужна подработка завтра, оплата от 4000, предложения в лс",
+            "Ищу себе подработку на выходные. Оплата 5000, пишите в личку",
+            "Завтра с подработки сразу домой, зарплата 35000. Напиши мне",
+            "Оплата 6000 за смену, кто сколько получает?",
+        ), 430):
+            await wire.send(uid, text, group=GROUP)
+        assert not wire.banned
+
+
+@pytest.mark.asyncio
+async def test_shift_exemptions_even_with_positive_classifier(tmp_path, classifier):
+    classifier._post.return_value = verdict(True)
+    async with startup(tmp_path) as wire:
+        for uid, text in enumerate((
+            "Мне прислали такое сообщение:\n" + SHIFT, "Осторожно, спам!\n" + SHIFT,
+            "Это развод?\n" + SHIFT, "Админы, удалите спам " + SHIFT,
+            "Ищу подработку на завтра, оплата от 5000, писать в личные",
+            "Подработка на фестивале, нужны 3 человека, оплата 7000 за смену, пишите в лс",
+            "Нужны 2 человека на монтаж сцены завтра, платим 6000 за смену, пишите в лс",
+            "Продам два билета на завтра, оплата 6500 по факту, писать в личные",
+        ), 450):
+            await wire.send(uid, text, group=GROUP)
+        await submit(wire, "ham", SHIFT)
+        await wire.send(470, SHIFT.replace(" ", "\n"), group=GROUP)
+        await wire.send(471, SHIFT.replace(" ", "\\\n"), group=GROUP)
+        assert not wire.banned
 
 
 @pytest.mark.asyncio
