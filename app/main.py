@@ -13,6 +13,7 @@ from aiogram.utils.token import TokenValidationError
 from pydantic import ValidationError
 
 from app.agent.provider import create_agent
+from app.agent.spam_review import LunaClient
 from app.bot.ban_review import build_ban_review_router
 from app.bot.commands import CommandMenus
 from app.bot.handlers import build_router
@@ -33,6 +34,7 @@ from app.services.image_service import ImageService
 from app.services.post_builder import PostBuilder
 from app.services.source_events import SourceEventClient
 from app.services.spam_learning import LearningFilter
+from app.services.spam_review import SpamReview
 from app.services.template_service import TemplateService
 from app.services.venue_service import VenueService
 
@@ -73,6 +75,18 @@ async def _include_moderation(
     journal = BanJournal(database, settings.antispam_chat_id)
     stack.push_async_callback(journal.retry_changes, bot_id)
     counters = ModerationCounters(learning.revision, guard=learning.guard.stats)
+    if getattr(settings, "antispam_luna_enabled", False):
+        if settings.aikeys_api_key and settings.aikeys_api_key.get_secret_value():
+            session = await stack.enter_async_context(aiohttp.ClientSession(
+                trust_env=False, cookie_jar=aiohttp.DummyCookieJar(), auto_decompress=False,
+                skip_auto_headers={"Accept-Encoding"},
+            ))
+            client = LunaClient(session, settings.aikeys_api_key)
+            learning.guard.review = SpamReview(store, client.classify)
+            counters.review = learning.guard.review
+            logger.info("Luna spam review enabled")
+        else:
+            logger.warning("Luna spam review disabled: no API key")
     dispatcher.include_router(build_ban_review_router(
         journal, settings.allowed_telegram_user_id, menus, counters=counters,
     ))

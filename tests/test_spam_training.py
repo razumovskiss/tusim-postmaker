@@ -67,7 +67,7 @@ def models(monkeypatch):
 
 
 @asynccontextmanager
-async def startup(tmp_path, group=GROUP, *, token="123:test"):
+async def startup(tmp_path, group=GROUP, *, token="123:test", luna_key=None):
     wire = TelegramDouble()
     wire.bot = Bot(token)
     wire.bot.session.make_request = wire.request
@@ -78,7 +78,8 @@ async def startup(tmp_path, group=GROUP, *, token="123:test"):
         await db.connect()
         stack.push_async_callback(db.close)
         await db.initialize()
-        settings = SimpleNamespace(antispam_chat_id=group, allowed_telegram_user_id=OWNER)
+        settings = SimpleNamespace(antispam_chat_id=group, allowed_telegram_user_id=OWNER,
+                                   antispam_luna_enabled=luna_key is not None, aikeys_api_key=luna_key)
         await main._include_moderation(wire.dispatcher, settings, stack, db, wire.bot.id)
         wire.store = SampleStore(db, wire.bot.id, group)
         wire.editor_texts = []
