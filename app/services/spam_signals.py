@@ -123,6 +123,10 @@ SHIFT_TIMING = re.compile(
     r"\b(?:сегодня|завтра|послезавтра|на выходные|на утро|сразу|по факту|за смену|в конце смены|"
     r"(?:к|на|с|в) \d{1,2}(?::\d\d| часов| утра| вечера))\b"
 )
+WORK_COMMUTE = re.compile(
+    r"\b(?:с|после) (?:подработки|работы|смены)\b.{0,32}\b(?:домой|еду|иду|поеду|пойду)\b"
+    r"|\b(?:еду|иду|вернул(?:ся|ась)|возвращаюсь|выш(?:ел|ла))\b.{0,24}\bс (?:подработки|работы|смены)\b"
+)
 
 
 def _paid_shift(text: str) -> bool:
@@ -174,6 +178,10 @@ def offer_decision(normalized: str) -> bool | None:
     text = normalized.replace("ё", "е").replace("\\", " ")
     event = TICKET.search(text) or EVENT_CONTEXT.search(text)
     if IMPLICIT_TICKET.search(text) or (TRADE.search(text) and event):
+        return False
+    # A worker talking about their own shift can mention pay and a contact
+    # without offering anyone a job. Protect this even on a strong score.
+    if WORK_COMMUTE.search(text) and not SHIFT_RECRUIT.search(text):
         return False
     sale = SELLER.match(text)
     if not sale and not _recruitment_pitch(text):
