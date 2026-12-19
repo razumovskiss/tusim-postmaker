@@ -1,0 +1,35 @@
+[Unit]
+Description=TUSIM local RuBERT spam scoring
+Before=tusim.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+User=tusim-rubert
+Group=tusimbot
+RuntimeDirectory=tusim-rubert
+RuntimeDirectoryMode=0750
+UMask=0007
+Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false
+ExecStart=/opt/tusim/rubert-88a492e/venv/bin/python -IB /opt/tusim/current/app/services/rubert_worker.py /opt/tusim/rubert-88a492e /run/tusim-rubert/score.sock
+Restart=always
+RestartSec=5
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+NoNewPrivileges=yes
+InaccessiblePaths=/var/lib/tusim /var/log/tusim /etc/tusim
+CapabilityBoundingSet=
+LimitCORE=0
+MemoryMax=380M
+CPUQuota=50%
+TasksMax=24
+
+[Install]
+WantedBy=multi-user.target

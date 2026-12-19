@@ -119,7 +119,7 @@ class BanJournal:
         )
 
     async def begin(self, bot_id: int, user_id: int, message_id: int, name: str, source_date: int) -> int | None:
-        # Called under the target's lock after confirming they are a current member.
+        # Called under the target's lock after checking the author's current status.
         await self.flush_changes(bot_id)
         prior = await self._read(
             "SELECT id,state,source_date FROM ban_history WHERE chat_id=? AND bot_id=? AND user_id=? AND message_id=?",

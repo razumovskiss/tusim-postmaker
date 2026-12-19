@@ -13,6 +13,7 @@ import aiosqlite
 
 from app.db.spam_samples import SampleStore, normalize
 from app.services.antispam import SpamChecker
+from app.services.discussion_guard import DiscussionGuard
 from app.services.spam_signals import REPORT_OR_DISCUSSION, offer_decision
 
 
@@ -44,6 +45,7 @@ class LearningFilter:
         self, store: SampleStore, factory: Callable[[], AbstractAsyncContextManager[SpamChecker]],
     ):
         self.store = store
+        self.guard = DiscussionGuard(store)
         self.factory = factory
         self.current: Snapshot | None = None
         self._process = AsyncExitStack()
@@ -150,19 +152,26 @@ class LearningFilter:
     def revision(self) -> Snapshot | None:
         return self.current if self.current and self.current.valid() else None
 
-    async def __call__(self, text: str) -> bool:
+    async def __call__(self, text: str, author: int | None = None, message: int | None = None) -> bool:
         snapshot = self.current
         if not snapshot or not snapshot.valid():
             return False
         # Preserve the classifier's existing case and punctuation features.
         text = _single_line(text)
         normalized = normalize(text)
+        scoped = author is not None and message is not None
+        early = scoped and await self.guard.early(author, message)
+        self.guard.stats.early += int(early)
         if normalized in snapshot.ham:
             return False
         # A reported scam can look almost identical to the owner's sample.
         if snapshot.learned_spam and REPORT_OR_DISCUSSION.search(normalized):
             return False
+        repeated = scoped and self.guard.repeated(normalized, author)
+        self.guard.stats.repeats += int(repeated)
         matched = offer_decision(normalized)
         if matched is None:
             matched = await snapshot.checker(text)
+            if not matched and scoped:
+                matched = await self.guard.classify(text, normalized, early or repeated)
         return bool(matched and self.current is snapshot and snapshot.valid())

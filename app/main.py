@@ -72,7 +72,7 @@ async def _include_moderation(
         return
     journal = BanJournal(database, settings.antispam_chat_id)
     stack.push_async_callback(journal.retry_changes, bot_id)
-    counters = ModerationCounters(learning.revision)
+    counters = ModerationCounters(learning.revision, guard=learning.guard.stats)
     dispatcher.include_router(build_ban_review_router(
         journal, settings.allowed_telegram_user_id, menus, counters=counters,
     ))

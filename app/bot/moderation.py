@@ -14,6 +14,7 @@ from aiogram.exceptions import (
 from aiogram.types import Message
 
 from app.db.ban_journal import BanJournal
+from app.services.discussion_guard import GuardStats
 from app.services.entities import utf16_offset_to_python_index
 
 
@@ -32,6 +33,8 @@ class ModerationCounters:
     flagged: int = 0
     attempts: int = 0
     rejected: int = 0
+    guests: int = 0
+    guard: GuardStats | None = None
 
     def summary(self) -> str:
         status = "готов" if self.revision() is not None else "недоступен"
@@ -43,7 +46,9 @@ class ModerationCounters:
             f"Пропущено при недоступном фильтре: {self.paused}\n"
             f"Срабатываний: {self.flagged}\n"
             f"Запросов на бан: {self.attempts}\n"
+            f"Из них без вступления: {self.guests}\n"
             f"Отказов Telegram: {self.rejected}"
+            + (self.guard.summary() if self.guard else "")
         )
 
 
@@ -69,7 +74,7 @@ def authored_text(message: Message) -> str:
 
 
 def build_moderation_router(
-    chat_id: int, owner_id: int, check: Callable[[str], Awaitable[bool]], journal: BanJournal,
+    chat_id: int, owner_id: int, check: Callable[[str, int, int], Awaitable[bool]], journal: BanJournal,
     *, revision: Callable[[], object | None] | None = None,
     counters: ModerationCounters | None = None,
 ) -> Router:
@@ -98,7 +103,7 @@ def build_moderation_router(
             return
         if counters:
             counters.submitted += 1
-        if not await check(text):
+        if not await check(text, author.id, message.message_id):
             return
         if counters:
             counters.flagged += 1
@@ -109,9 +114,10 @@ def build_moderation_router(
                 if changed.is_set() or getattr(getattr(membership, "user", None), "id", None) != author.id:
                     return
                 status = getattr(membership, "status", None)
-                if status not in (ChatMemberStatus.MEMBER, ChatMemberStatus.RESTRICTED):
+                if status not in (ChatMemberStatus.MEMBER, ChatMemberStatus.RESTRICTED, ChatMemberStatus.LEFT):
                     return
-                if status == ChatMemberStatus.RESTRICTED and getattr(membership, "is_member", None) is not True:
+                is_member = getattr(membership, "is_member", None)
+                if status == ChatMemberStatus.RESTRICTED and type(is_member) is not bool:
                     return
                 ban_id = await journal.begin(bot.id, author.id, message.message_id, author.full_name, source_date)
                 if ban_id is None:
@@ -122,6 +128,8 @@ def build_moderation_router(
                     return
                 if counters:
                     counters.attempts += 1
+                    if status == ChatMemberStatus.LEFT or (status == ChatMemberStatus.RESTRICTED and not is_member):
+                        counters.guests += 1
                 try:
                     result = await bot.ban_chat_member(chat_id=chat_id, user_id=author.id, revoke_messages=True)
                 except REJECTED as error:
