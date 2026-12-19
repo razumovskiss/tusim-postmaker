@@ -72,16 +72,16 @@ async def test_quota_persists_on_failure_and_resets_at_midnight_moscow(tmp_path,
     api = AsyncMock(return_value=None)
     async with startup(tmp_path) as wire:
         reviewer = SpamReview(wire.store, api)
-        for _ in range(49):
+        for _ in range(99):
             assert not await reviewer.check(NOVEL)
-        assert reviewer.errors == 49
+        assert reviewer.errors == 99
     async with startup(tmp_path) as wire:
         reviewer = SpamReview(wire.store, api)
         await asyncio.gather(reviewer.check(NOVEL), reviewer.check(NOVEL))
-        assert api.await_count == 50 and reviewer.skipped == 1
+        assert api.await_count == 100 and reviewer.skipped == 1
         now.return_value += 1
         assert not await reviewer.check(NOVEL)
-        assert api.await_count == 51
+        assert api.await_count == 101
 
 
 @pytest.mark.asyncio
@@ -115,6 +115,7 @@ async def test_real_router_calls_luna_only_for_unresolved_candidates(tmp_path, m
         await wire.send(OWNER, "/banstats")
         stats = wire.cards[OWNER].text
         assert "Luna запросов: 2" in stats and "example_team" not in stats
+        assert "Лимит Luna: 100 запросов в сутки по Москве" in stats
 
 
 @pytest.mark.asyncio

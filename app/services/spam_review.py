@@ -9,7 +9,7 @@ import aiosqlite
 
 from app.db.spam_samples import SampleStore
 
-DAILY_LIMIT = 50
+DAILY_LIMIT = 100
 
 
 class SpamReview:

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 import aiosqlite
 
-from app.db.spam_samples import SampleStore
+from app.db.spam_samples import SampleStore, normalize
 from app.services import spam_signals as signals
 from app.services.spam_review import SpamReview
 
@@ -94,6 +94,8 @@ async def local_score(text: str) -> float | None:
 class GuardStats:
     early: int = 0
     repeats: int = 0
+    crossposts: int = 0
+    repeated_offers: int = 0
     scored: int = 0
     unavailable: int = 0
     matches: int = 0
@@ -102,9 +104,54 @@ class GuardStats:
         return (
             f"\nПроверок первых пяти сообщений: {self.early}"
             f"\nПовторов у разных авторов: {self.repeats}"
+            f"\nПовторов автора под разными постами: {self.crossposts}"
+            f"\nПовторных объявлений о найме: {self.repeated_offers}"
             f"\nRuBERT проверил: {self.scored}, сработал: {self.matches}"
             f"\nБез ответа RuBERT: {self.unavailable}"
         )
+
+
+@dataclass
+class Comment:
+    seen: float
+    author: int
+    message: int
+    thread: int | None
+    digest: bytes
+    removed: bool = False
+    ban_id: int | None = None
+
+
+class RecentComments:
+    """Short-lived index for one discussion. No message bodies or quoted posts."""
+
+    def __init__(self):
+        self.posts: OrderedDict[int, Comment] = OrderedDict()
+
+    def remember(self, text: str, author: int, message: int, thread: int | None) -> Comment:
+        now = time.monotonic()
+        while self.posts and next(iter(self.posts.values())).seen <= now - WINDOW:
+            self.posts.popitem(last=False)
+        digest = hashlib.sha256(normalize(text).encode()).digest()
+        prior = self.posts.get(message)
+        if prior and prior.author == author and prior.digest == digest and prior.thread == thread:
+            return prior
+        item = Comment(now, author, message, thread, digest)
+        self.posts[message] = item
+        self.posts.move_to_end(message)
+        if len(self.posts) > MAX_RECENT:
+            self.posts.popitem(last=False)
+        return item
+
+    def copies(self, item: Comment) -> list[Comment]:
+        return [post for post in self.posts.values()
+                if post.author == item.author and post.digest == item.digest]
+
+    def cross_posted(self, item: Comment) -> bool:
+        return bool(item.thread and any(
+            post.thread and post.thread != item.thread and post.message != item.message
+            for post in self.copies(item)
+        ))
 
 
 class DiscussionGuard:
@@ -147,11 +194,18 @@ class DiscussionGuard:
             self.recent.popitem(last=False)
         return previous is not None and previous[1] != author
 
-    async def classify(self, text: str, normalized: str, enhanced: bool) -> bool:
+    async def classify(self, text: str, normalized: str, enhanced: bool, *, crosspost: bool = False) -> bool:
         clean = normalized.replace("ё", "е").replace("\\", "")
         if protected(clean):
             return False
-        signs = independent_signs(clean, enhanced=enhanced)
+        staffing = signals.paid_staffing(clean)
+        # A repeated paid recruitment pitch in distinct discussions is a
+        # group rule. No need to wait for another paid review of the copy.
+        if crosspost and staffing:
+            self.stats.repeated_offers += 1
+            return True
+        enhanced = enhanced or crosspost
+        signs = staffing or independent_signs(clean, enhanced=enhanced)
         if not signs and not self.review:
             return False
         if self.capacity.locked():

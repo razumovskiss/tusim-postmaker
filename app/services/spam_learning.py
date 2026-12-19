@@ -152,7 +152,9 @@ class LearningFilter:
     def revision(self) -> Snapshot | None:
         return self.current if self.current and self.current.valid() else None
 
-    async def __call__(self, text: str, author: int | None = None, message: int | None = None) -> bool:
+    async def __call__(
+        self, text: str, author: int | None = None, message: int | None = None, crosspost: bool = False,
+    ) -> bool:
         snapshot = self.current
         if not snapshot or not snapshot.valid():
             return False
@@ -169,9 +171,10 @@ class LearningFilter:
             return False
         repeated = scoped and self.guard.repeated(normalized, author)
         self.guard.stats.repeats += int(repeated)
+        self.guard.stats.crossposts += int(crosspost)
         matched = offer_decision(normalized)
         if matched is None:
             matched = await snapshot.checker(text)
             if not matched and scoped:
-                matched = await self.guard.classify(text, normalized, early or repeated)
+                matched = await self.guard.classify(text, normalized, early or repeated, crosspost=crosspost)
         return bool(matched and self.current is snapshot and snapshot.valid())

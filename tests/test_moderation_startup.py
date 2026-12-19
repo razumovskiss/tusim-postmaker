@@ -8,7 +8,7 @@ import pytest
 from aiogram import Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.methods import (
-    AnswerCallbackQuery, BanChatMember, DeleteWebhook, EditMessageReplyMarkup, EditMessageText,
+    AnswerCallbackQuery, BanChatMember, DeleteMessage, DeleteWebhook, EditMessageReplyMarkup, EditMessageText,
     DeleteMyCommands, GetChatMember, SendMessage, SetMyCommands, UnbanChatMember,
 )
 from aiogram.types import ChatMemberBanned, ChatMemberMember, Message, Update
@@ -34,6 +34,7 @@ class TelegramDouble:
 
     def __init__(self):
         self.banned = set()
+        self.deleted = []
         self.requests = []
         self.cards = {}
         self.sequence = 0
@@ -50,6 +51,10 @@ class TelegramDouble:
                 self.menus.pop(method.scope.chat_id, None)
             return True
         if isinstance(method, (DeleteWebhook, AnswerCallbackQuery)):
+            return True
+        if isinstance(method, DeleteMessage):
+            assert method.chat_id == GROUP
+            self.deleted.append(method.message_id)
             return True
         if isinstance(method, (GetChatMember, BanChatMember, UnbanChatMember)):
             assert method.chat_id == GROUP
