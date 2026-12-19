@@ -54,7 +54,7 @@ TG-Spam, explicit rules and owner feedback keep working independently.
 
 An extra ban requires independent offer signals and a score of at least
 0.995. During the first five observed text messages or captions per author,
-or when another author repeats a normalized message within ten minutes,
+or for repeats across authors or discussion roots within ten minutes,
 the threshold is 0.99 and more combinations of signals qualify. Previous
 authors are never sanctioned retroactively. A high score is not a calibrated
 probability. Ticket sales, reports and owner ham have dedicated safeguards.
