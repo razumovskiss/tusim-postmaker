@@ -128,13 +128,23 @@ async def test_duplicates_scope_restart_old_buttons_and_no_body(review, database
 
 @pytest.mark.parametrize("lookup", [
     None, SimpleNamespace(status="member"), membership(MOD, "member"),
-    membership(status="restricted"), SimpleNamespace(status="restricted", user=SimpleNamespace(id=TARGET), is_member=False),
+    membership(status="restricted"), SimpleNamespace(status="restricted", user=SimpleNamespace(id=TARGET), is_member=0),
     ChatMemberMember.model_validate({"status": "member", "user": user(TARGET)}),
 ])
-async def test_ban_requires_confirmed_membership_of_the_actual_sender(review, lookup):
+async def test_ban_requires_verified_status_of_the_actual_sender(review, lookup):
     review.bot.get_chat_member.side_effect = [lookup]
     await review.spam()
     assert review.bot.ban_chat_member.await_count == int(isinstance(lookup, ChatMemberMember))
+
+
+@pytest.mark.parametrize("status", ["left", "restricted"])
+async def test_guest_spam_is_banned_and_reviewable(review, status):
+    review.bot.get_chat_member.side_effect = [
+        SimpleNamespace(status=status, user=SimpleNamespace(id=TARGET), is_member=False)
+    ]
+    await review.spam()
+    review.bot.ban_chat_member.assert_awaited_once_with(chat_id=CHAT, user_id=TARGET, revoke_messages=True)
+    assert await review.journal.counts(BOT) == {"open": 1}
 
 
 @pytest.mark.parametrize("stage", ["lookup", "intent", "promoted"])

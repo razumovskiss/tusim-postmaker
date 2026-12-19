@@ -59,7 +59,7 @@ async def test_ban_and_revoke_uses_only_telegram_author(moderation, kind, conten
     with patch.object(bot, "get_chat_member", AsyncMock(return_value=member)) as get_member, \
             patch.object(bot, "ban_chat_member", AsyncMock(return_value=True)) as ban:
         await dispatcher.feed_update(bot, update(kind, reply_to_message=replied, **content))
-    check.assert_awaited_once_with(content.get("text") or content["caption"])
+    check.assert_awaited_once_with(content.get("text") or content["caption"], SENDER, MESSAGE)
     get_member.assert_awaited_once_with(chat_id=CHAT, user_id=SENDER)
     ban.assert_awaited_once_with(chat_id=CHAT, user_id=SENDER, revoke_messages=True)
 
@@ -84,8 +84,8 @@ async def test_out_of_scope_never_classified(moderation, event):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["creator", "administrator", "kicked", "left"])
-async def test_protected_and_absent_members_never_banned(moderation, status):
+@pytest.mark.parametrize("status", ["creator", "administrator", "kicked", "unknown"])
+async def test_protected_and_unknown_members_never_banned(moderation, status):
     dispatcher, _ = moderation
     bot = Bot("123:test")
     member = SimpleNamespace(status=status, user=SimpleNamespace(id=SENDER))
@@ -119,7 +119,7 @@ async def test_reporter_is_judged_only_on_unquoted_text(moderation):
         caption="🎫 Жалоба. Цитата",
         caption_entities=[{"type": "expandable_blockquote", "offset": 11, "length": 6}],
     ))
-    check.assert_awaited_once_with("🎫 Жалоба.")
+    check.assert_awaited_once_with("🎫 Жалоба.", SENDER, MESSAGE)
 
 
 @pytest.mark.parametrize("payload", [

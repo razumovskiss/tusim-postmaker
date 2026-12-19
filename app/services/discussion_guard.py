@@ -1,0 +1,136 @@
+"""Extra evidence for discussion spam. One guard belongs to one bot and group."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import re
+import sys
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
+
+import aiosqlite
+
+from app.db.spam_samples import SampleStore
+from app.services import spam_signals as signals
+
+SOCKET = "/run/tusim-rubert/score.sock"
+WINDOW = 600
+MAX_RECENT = 4096
+PITCH = re.compile(
+    r"\b(?:подработ\w+|ваканси\w*|зарабат\w*|заработ\w*|выплат\w*|удаленк\w*|"
+    r"удаленная работа|пассивный доход|без вложений|набираем (?:людей|команду)|"
+    r"бонус за регистрацию|быстрый доход|легкие деньги|раскрутка счета)\b"
+)
+REDIRECT = re.compile(r"\b(?:пиши(?:те)?|писать|стучать|подробности|условия|ссылка)\b.{0,30}\b(?:личн\w*|лс|профил\w*|био)\b")
+PROTECTED = re.compile(r"\b(?:мерч\w*|спам\w*|скам\w*|обман\w*|предупреждени\w*|цитир\w*)\b")
+
+
+def independent_signs(text: str, *, enhanced: bool) -> bool:
+    # Called only after the owner's ham and explicit offer_decision vetoes.
+    text = text.replace("ё", "е").replace("\\", " ")
+    if "?" in text or any(pattern.search(text) for pattern in (
+        signals.REPORT_PREFIX, signals.REPORT_OR_DISCUSSION, signals.TICKET,
+        signals.EVENT_CONTEXT, signals.CHATTER, signals.WORK_COMMUTE, PROTECTED,
+    )):
+        return False
+    contact = (signals.TELEGRAM_CONTACT.search(text) or signals.CONTACT.search(text)
+               or REDIRECT.search(text) or signals.SHIFT_CONTACT.search(text))
+    pay = signals.PAYOUT.search(text) or signals.SHIFT_PAY.search(text)
+    pitch = PITCH.search(text) or signals.ADULT_OFFER.search(text) or signals.ILLICIT_JOB.search(text)
+    if contact and (pay or (pitch and (enhanced or signals.HIRING.search(text)))):
+        return True
+    return bool(enhanced and pitch and pay and (signals.VAGUE_WORK.search(text) or signals.HIRING.search(text)))
+
+
+async def local_score(text: str) -> float | None:
+    if sys.platform != "linux":
+        return None
+    try:
+        async with asyncio.timeout(1):
+            reader, writer = await asyncio.open_unix_connection(SOCKET, limit=64)
+            try:
+                writer.write(json.dumps(text, ensure_ascii=False).encode() + b"\n")
+                await writer.drain()
+                value = json.loads(await reader.readuntil(b"\n"))
+                if type(value) in (float, int) and 0 <= value <= 1:
+                    return float(value)
+            finally:
+                writer.close()
+    except (OSError, ValueError, EOFError, asyncio.LimitOverrunError):
+        pass
+    return None
+
+
+@dataclass
+class GuardStats:
+    early: int = 0
+    repeats: int = 0
+    scored: int = 0
+    unavailable: int = 0
+    matches: int = 0
+
+    def summary(self) -> str:
+        return (
+            f"\nПроверок первых пяти сообщений: {self.early}"
+            f"\nПовторов у разных авторов: {self.repeats}"
+            f"\nRuBERT проверил: {self.scored}, сработал: {self.matches}"
+            f"\nБез ответа RuBERT: {self.unavailable}"
+        )
+
+
+class DiscussionGuard:
+    def __init__(self, store: SampleStore):
+        self.store = store
+        self.stats = GuardStats()
+        self.recent: OrderedDict[bytes, tuple[float, int]] = OrderedDict()
+        self.capacity = asyncio.Semaphore(8)
+
+    async def early(self, author: int, message: int) -> bool:
+        db = self.store.database.connection
+        key = (self.store.bot_id, self.store.chat_id, author)
+        try:
+            # One atomic capped insert. Re-delivery or an edit consumes no slot.
+            await db.execute(
+                """INSERT OR IGNORE INTO first_messages(bot_id,chat_id,user_id,message_id)
+                   SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM first_messages
+                   WHERE bot_id=? AND chat_id=? AND user_id=?) < 5""", (*key, message, *key),
+            )
+            await db.commit()
+            async with db.execute(
+                """SELECT 1 FROM first_messages
+                   WHERE bot_id=? AND chat_id=? AND user_id=? AND message_id=?""", (*key, message),
+            ) as cursor:
+                return await cursor.fetchone() is not None
+        except aiosqlite.Error:
+            return False
+
+    def repeated(self, text: str, author: int) -> bool:
+        now = time.monotonic()
+        while self.recent and next(iter(self.recent.values()))[0] <= now - WINDOW:
+            self.recent.popitem(last=False)
+        if len(text) < 30:
+            return False
+        key = hashlib.sha256(text.encode()).digest()
+        previous = self.recent.pop(key, None)
+        self.recent[key] = (now, author)
+        if len(self.recent) > MAX_RECENT:
+            self.recent.popitem(last=False)
+        return previous is not None and previous[1] != author
+
+    async def classify(self, text: str, normalized: str, enhanced: bool) -> bool:
+        if not independent_signs(normalized, enhanced=enhanced):
+            return False
+        if self.capacity.locked():
+            self.stats.unavailable += 1
+            return False
+        async with self.capacity:
+            score = await local_score(text)
+        if score is None:
+            self.stats.unavailable += 1
+            return False
+        self.stats.scored += 1
+        matched = score >= (0.99 if enhanced else 0.995)
+        self.stats.matches += int(matched)
+        return matched

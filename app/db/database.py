@@ -51,6 +51,11 @@ class Database:
             """
             PRAGMA foreign_keys = ON;
             PRAGMA secure_delete = ON;
+            CREATE TABLE IF NOT EXISTS first_messages (
+                bot_id INTEGER NOT NULL, chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+                PRIMARY KEY(bot_id,chat_id,user_id,message_id)
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS drafts (
                 id TEXT PRIMARY KEY, telegram_user_id INTEGER NOT NULL,
                 telegram_message_id INTEGER, artist TEXT NOT NULL,
