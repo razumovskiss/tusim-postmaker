@@ -1,4 +1,4 @@
-"""Corroborate a positive statistical verdict on unfamiliar Russian solicitations."""
+"""Recognize explicit offers and corroborate statistical spam verdicts."""
 
 import re
 import unicodedata
@@ -16,7 +16,8 @@ REPORT_OR_DISCUSSION = re.compile(
     r"\b(?:осторожно|мошенни\w*|жалоб\w*|пожалова\w*|спамер\w*|цитирую|цитата|обсужда\w*|"
     r"заблокируйте|забаньте|удалите|предупреждаю|не ведитесь|не отвечайте|не переходите|"
     r"не пишите|не соглашайтесь|(?:мне|нам) (?:опять |снова )?(?:писали|прислали|предлагали|написали)|"
-    r"я (?:раньше |когда-то )?(?:работал[аи]?|подрабатывал[аи]?)|ищу (?:работу|подработку)|"
+    r"я (?:раньше |когда-то )?(?:работал[аи]?|подрабатывал[аи]?)|ищу (?:себе )?(?:работу|подработку)|"
+    r"(?:мне )?нужна (?:работа|подработка)|в поисках (?:работы|подработки)|"
     r"в (?:фильме|спектакле|новостях|песне)|текст песни)\b"
 )
 EVENT_CONTEXT = re.compile(
@@ -100,6 +101,45 @@ DIRECT_HIRE = re.compile(r"\b(?:за трудоустройством|по во�
 CHATTER = re.compile(r"\b(?:перевод объявления|кто-то написал|мне написали|не доверяйте|это спам|развод)\b")
 
 
+# Keep the amount tied to pay, so times and headcounts do not count as wages.
+WAGE = (
+    r"(?:\d{1,3}[ .]\d{3}|\d{3,6}|\d{1,2}(?:[.,]\d)?\s*(?:[кk]|тыс\w*))"
+    r"(?:\s*(?:₽|руб\w*|р\.?))?(?!\w|:\d)"
+)
+SHIFT_PAY = re.compile(
+    rf"\b(?:оплат[аыу]|выплат[аыу]|расчет|платим|плачу|заплачу|заплатим|ставка|за смену|за день)\b"
+    rf"[\s:—–=-]*(?:(?:от|до|по|сразу|по факту|за смену|на руки|в конце смены) ){{0,2}}{WAGE}"
+    rf"|\b{WAGE}\s*(?:за смену|за день|в день|по факту|на руки)\b"
+)
+SHIFT_CONTACT = re.compile(r"\bв (?:личные|личку|л\.? ?с|директ)\b")
+SHIFT_WORK = re.compile(
+    r"\b(?:подработк[ауи]|на смену|разов\w* работ\w*|на (?:разгрузку|погрузку|демонтаж|уборку))\b"
+)
+SHIFT_RECRUIT = re.compile(
+    r"\b(?:нужен|нужна|нужны|нужно|требуются|требуется|ищем|набираем|приглашаем|"
+    r"(?:\d{1,2}|два|три|двое|пара|пару) (?:чел(?:овек[а]?)?|ребят|парней|девушек|людей))\b"
+)
+SHIFT_TIMING = re.compile(
+    r"\b(?:сегодня|завтра|послезавтра|на выходные|на утро|сразу|по факту|за смену|в конце смены|"
+    r"(?:к|на|с|в) \d{1,2}(?::\d\d| часов| утра| вечера))\b"
+)
+WORK_COMMUTE = re.compile(
+    r"\b(?:с|после) (?:подработки|работы|смены)\b.{0,32}\b(?:домой|еду|иду|поеду|пойду)\b"
+    r"|\b(?:еду|иду|вернул(?:ся|ась)|возвращаюсь|выш(?:ел|ла))\b.{0,24}\bс (?:подработки|работы|смены)\b"
+)
+
+
+def _paid_shift(text: str) -> bool:
+    if not SHIFT_PAY.search(text):
+        return False
+    if not (SHIFT_CONTACT.search(text) or TELEGRAM_CONTACT.search(text) or CONTACT.search(text)):
+        return False
+    recruiting = SHIFT_RECRUIT.search(text)
+    if SHIFT_WORK.search(text):
+        return bool(recruiting or SHIFT_TIMING.search(text))
+    return bool(recruiting and "за смену" in text)
+
+
 def _recruitment_pitch(text: str) -> bool:
     # Match combinations of promises and solicitations, never a language,
     # a single mention, or a salary on its own.
@@ -109,6 +149,8 @@ def _recruitment_pitch(text: str) -> bool:
             return True
         if ("小额bc" in text and "兑换" in text and "白姿" in text and "堵姿" in text):
             return True
+    if _paid_shift(text):
+        return True
     daily = DAILY.search(text)
     amount = JOB_AMOUNT.search(text)
     if not amount and not (daily and re.search(r"\b\d{4,6}\s+за смену\b", text)):
@@ -136,6 +178,10 @@ def offer_decision(normalized: str) -> bool | None:
     text = normalized.replace("ё", "е").replace("\\", " ")
     event = TICKET.search(text) or EVENT_CONTEXT.search(text)
     if IMPLICIT_TICKET.search(text) or (TRADE.search(text) and event):
+        return False
+    # A worker talking about their own shift can mention pay and a contact
+    # without offering anyone a job. Protect this even on a strong score.
+    if WORK_COMMUTE.search(text) and not SHIFT_RECRUIT.search(text):
         return False
     sale = SELLER.match(text)
     if not sale and not _recruitment_pitch(text):

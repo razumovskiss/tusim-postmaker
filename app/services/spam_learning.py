@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
@@ -19,6 +20,12 @@ logger = logging.getLogger(__name__)
 ERRORS = (OSError, RuntimeError, ValueError, aiosqlite.Error)
 HEALTH_INTERVAL = 5
 RETRY_INTERVAL = 30
+
+
+def _single_line(text: str) -> str:
+    # Keep stored sample keys stable. Some pasted messages escape a line
+    # break with a literal backslash, followed by whitespace.
+    return " ".join(re.sub(r"\\(?=\s)", "", text).split())
 
 
 @dataclass(frozen=True)
@@ -78,10 +85,10 @@ class LearningFilter:
             checker = await staging.enter_async_context(self.factory())
             async with asyncio.timeout(30):
                 for sample in samples:
-                    await checker.learn(sample.label, sample.text)
+                    await checker.learn(sample.label, _single_line(sample.text))
             snapshot = Snapshot(
                 checker, samples[0].expires_at if samples else None,
-                frozenset(s.text for s in samples if s.label == "ham"),
+                frozenset(_single_line(s.text) for s in samples if s.label == "ham"),
                 any(s.label == "spam" for s in samples),
             )
             if not snapshot.valid():
@@ -147,6 +154,8 @@ class LearningFilter:
         snapshot = self.current
         if not snapshot or not snapshot.valid():
             return False
+        # Preserve the classifier's existing case and punctuation features.
+        text = _single_line(text)
         normalized = normalize(text)
         if normalized in snapshot.ham:
             return False
