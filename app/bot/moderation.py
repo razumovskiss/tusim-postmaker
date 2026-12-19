@@ -96,7 +96,9 @@ def build_moderation_router(
         key = (bot.id, message.message_id)
         if previous := pending.get(key):
             prior, stale = previous
-            if (prior.edit_date or prior.date) > (message.edit_date or message.date) or prior == message:
+            old_time = telegram_timestamp(prior.edit_date or prior.date)
+            new_time = telegram_timestamp(message.edit_date or message.date)
+            if old_time > new_time or prior == message:
                 return
             stale.set()
         replaced = asyncio.Event()
