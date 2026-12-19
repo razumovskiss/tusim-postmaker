@@ -51,6 +51,10 @@ class Database:
             """
             PRAGMA foreign_keys = ON;
             PRAGMA secure_delete = ON;
+            CREATE TABLE IF NOT EXISTS luna_usage (
+                bot_id INTEGER NOT NULL, day INTEGER NOT NULL, used INTEGER NOT NULL,
+                PRIMARY KEY(bot_id,day)
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS first_messages (
                 bot_id INTEGER NOT NULL, chat_id INTEGER NOT NULL,
                 user_id INTEGER NOT NULL, message_id INTEGER NOT NULL,

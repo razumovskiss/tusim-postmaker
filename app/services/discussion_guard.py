@@ -14,6 +14,7 @@ import aiosqlite
 
 from app.db.spam_samples import SampleStore
 from app.services import spam_signals as signals
+from app.services.spam_review import SpamReview
 
 SOCKET = "/run/tusim-rubert/score.sock"
 WINDOW = 600
@@ -25,21 +26,47 @@ PITCH = re.compile(
 )
 REDIRECT = re.compile(r"\b(?:пиши(?:те)?|писать|стучать|подробности|условия|ссылка)\b.{0,30}\b(?:личн\w*|лс|профил\w*|био)\b")
 PROTECTED = re.compile(r"\b(?:мерч\w*|спам\w*|скам\w*|обман\w*|предупреждени\w*|цитир\w*)\b")
+INCOME = re.compile(
+    r"\b(?:получа(?:й|ть|йте)|получить|доход\w*|зарабат\w*|заработ\w*)\b.{0,50}?\d[\d .,]{0,12}"
+    r"(?:[ктk]\.?\s*(?:р\.?)?|тыс\w*\.?|руб\w*\.?|₽|р\.?)?\s*(?:руб\w*\.?\s*)?"
+    r"(?:в|за)\s+(?:день|месяц|неделю|час|смену)\b"
+)
+ACTION = re.compile(
+    r"\b(?:(?:на)?пиш(?:и|ите)|писать|обращайтесь|стучись|свяжись|жми|переходи(?:те)?|"
+    r"подписывай(?:ся|тесь)|регистрируй(?:ся|тесь)|подробности|заказывай(?:те)?)\b"
+)
+PROMOTION = re.compile(
+    r"\b(?:казино|букмекер\w*|промокод\w*|ставки на спорт|бесплатн\w* бонус\w*|"
+    r"инвестиц\w*|крипт\w*|оптов\w*|прайс\w*|скидк\w*|наркотик\w*|мефедрон\w*|гашиш\w*)\b"
+)
+LINK = re.compile(r"(?:https?://|www\.|t\.me/|@\w{4,})", re.ASCII)
+TRAVEL_EXPENSE = re.compile(
+    r"\b(?:оплат\w*|перевод|скидываемся)\s+(?:за |на )?(?:такси|проезд|бензин)\b"
+)
+
+
+def protected(text: str) -> bool:
+    return any(pattern.search(text) for pattern in (
+        signals.REPORT_PREFIX, signals.REPORT_OR_DISCUSSION, signals.TICKET,
+        signals.EVENT_CONTEXT, signals.CHATTER, signals.WORK_COMMUTE,
+        signals.ASKING_ABOUT_AD, PROTECTED, TRAVEL_EXPENSE,
+    ))
 
 
 def independent_signs(text: str, *, enhanced: bool) -> bool:
     # Called only after the owner's ham and explicit offer_decision vetoes.
-    text = text.replace("ё", "е").replace("\\", " ")
-    if "?" in text or any(pattern.search(text) for pattern in (
-        signals.REPORT_PREFIX, signals.REPORT_OR_DISCUSSION, signals.TICKET,
-        signals.EVENT_CONTEXT, signals.CHATTER, signals.WORK_COMMUTE, PROTECTED,
-    )):
-        return False
     contact = (signals.TELEGRAM_CONTACT.search(text) or signals.CONTACT.search(text)
                or REDIRECT.search(text) or signals.SHIFT_CONTACT.search(text))
-    pay = signals.PAYOUT.search(text) or signals.SHIFT_PAY.search(text)
+    pay = signals.PAYOUT.search(text) or signals.SHIFT_PAY.search(text) or INCOME.search(text)
     pitch = PITCH.search(text) or signals.ADULT_OFFER.search(text) or signals.ILLICIT_JOB.search(text)
-    if contact and (pay or (pitch and (enhanced or signals.HIRING.search(text)))):
+    if "подработ" in text and not signals.TELEGRAM_CONTACT.search(text):
+        # A shift time can look like pay. A vague reference to a shift
+        # without an actual wage and contact needs separate review.
+        if not (contact and (signals.SHIFT_PAY.search(text) or INCOME.search(text))):
+            return False
+    if contact and (pay or (pitch and (enhanced or signals.HIRING.search(text) or ACTION.search(text)))):
+        return True
+    if ACTION.search(text) and (contact or LINK.search(text)) and PROMOTION.search(text):
         return True
     return bool(enhanced and pitch and pay and (signals.VAGUE_WORK.search(text) or signals.HIRING.search(text)))
 
@@ -86,6 +113,7 @@ class DiscussionGuard:
         self.stats = GuardStats()
         self.recent: OrderedDict[bytes, tuple[float, int]] = OrderedDict()
         self.capacity = asyncio.Semaphore(8)
+        self.review: SpamReview | None = None
 
     async def early(self, author: int, message: int) -> bool:
         db = self.store.database.connection
@@ -120,7 +148,11 @@ class DiscussionGuard:
         return previous is not None and previous[1] != author
 
     async def classify(self, text: str, normalized: str, enhanced: bool) -> bool:
-        if not independent_signs(normalized, enhanced=enhanced):
+        clean = normalized.replace("ё", "е").replace("\\", "")
+        if protected(clean):
+            return False
+        signs = independent_signs(clean, enhanced=enhanced)
+        if not signs and not self.review:
             return False
         if self.capacity.locked():
             self.stats.unavailable += 1
@@ -129,8 +161,21 @@ class DiscussionGuard:
             score = await local_score(text)
         if score is None:
             self.stats.unavailable += 1
+        else:
+            self.stats.scored += 1
+            if signs and score >= (0.99 if enhanced else 0.995):
+                self.stats.matches += 1
+                return True
+        if not self.review:
             return False
-        self.stats.scored += 1
-        matched = score >= (0.99 if enhanced else 0.995)
-        self.stats.matches += int(matched)
-        return matched
+        # A separate route for novel wording. No keyword list or punctuation
+        # gate can prevent a high neural score from reaching the reviewer.
+        redirect = LINK.search(clean) or signals.CONTACT.search(clean) or REDIRECT.search(clean)
+        lure = PITCH.search(clean) or PROMOTION.search(clean) or signals.ILLICIT_JOB.search(clean)
+        if signs or (score is not None and score >= 0.90) or (redirect and (ACTION.search(clean) or lure)):
+            confirmed = await self.review.check(text)
+            # A broad neural suspicion can request review. Sanctions also
+            # require corroboration from the message or a strong local score.
+            return bool(confirmed and (signs or (redirect and (ACTION.search(clean) or lure))
+                                       or (score is not None and score >= 0.99)))
+        return False

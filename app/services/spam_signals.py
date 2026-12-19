@@ -17,7 +17,8 @@ REPORT_OR_DISCUSSION = re.compile(
     r"заблокируйте|забаньте|удалите|предупреждаю|не ведитесь|не отвечайте|не переходите|"
     r"не пишите|не соглашайтесь|(?:мне|нам) (?:опять |снова )?(?:писали|прислали|предлагали|написали)|"
     r"я (?:раньше |когда-то )?(?:работал[аи]?|подрабатывал[аи]?)|ищу (?:себе )?(?:работу|подработку)|"
-    r"(?:мне )?нужна (?:работа|подработка)|в поисках (?:работы|подработки)|"
+    r"мне нужна (?:работа|подработка)|нужна (?:работа|подработка)(?!\s*[?❓]+\s*(?:на)?пиш(?:и|ите)\b)|"
+    r"в поисках (?:работы|подработки)|"
     r"в (?:фильме|спектакле|новостях|песне)|текст песни)\b"
 )
 EVENT_CONTEXT = re.compile(
@@ -69,6 +70,8 @@ TRADE = re.compile(
     r"ищу|лишн\w*|в наличии|продаж[аеуи])\b"
 )
 IMPLICIT_TICKET = re.compile(
+    r"\b(?:уступ\w*|продаст|продает|отдаст|куплю|ищу|возьму)\b.{0,30}?\bмест(?:о|а|ечко)\b"
+    r"|\b(?:попасть|проход|вход|пойти|иду|идем) на (?:шоу|выступление|вечеринку|выставку)\b|"
     r"\b(?:продам|продаю|куплю|отдам|уступлю)\s+"
     r"(?:[1-9]|один|два|три|четыре|пару)\s+(?:на|в|за)\b"
 )
@@ -99,6 +102,12 @@ LIGHT_TASKS = re.compile(r"^[^\w]*(?:легкие|простые|несложн�
 CREW = re.compile(r"\b(?:нужн[оы]|ищем|набираем)\s+(?:\d{1,2}\s+)?(?:человек[а]?|люд(?:и|ей))\b")
 DIRECT_HIRE = re.compile(r"\b(?:за трудоустройством|по вопросам трудоустройства)\b")
 CHATTER = re.compile(r"\b(?:перевод объявления|кто-то написал|мне написали|не доверяйте|это спам|развод)\b")
+ASKING_ABOUT_AD = re.compile(
+    r"\b(?:кто(?:-нибудь)? (?:проверял\w*|знает|сталкивался|получал\w*)|кто сколько|"
+    r"это (?:правда|реально|обман|развод|спам)|реально ли|стоит ли|или лучше|"
+    r"(?:мне|вам|нам|тебе) (?:тоже |снова )?(?:предлагают|пишут|пришло|прислали|отправили)|"
+    r"пишут про|как думаете|кто-то пишет|не (?:пиши|пишите|переходи|переходите))\b"
+)
 
 
 # Keep the amount tied to pay, so times and headcounts do not count as wages.
@@ -186,10 +195,14 @@ def offer_decision(normalized: str) -> bool | None:
     sale = SELLER.match(text)
     if not sale and not _recruitment_pitch(text):
         return None
-    if "?" in text or REPORT_PREFIX.match(text) or REPORT_OR_DISCUSSION.search(text) or CHATTER.search(text):
+    if REPORT_PREFIX.match(text) or REPORT_OR_DISCUSSION.search(text) or CHATTER.search(text):
         return False
-    if event or re.search(r"\bмерч\w*\b", text):
+    if event or ASKING_ABOUT_AD.search(text) or re.search(r"\bмерч\w*\b", text):
         return False
+    # Questions can be either an ad or a genuine inquiry. Defer ambiguous
+    # offers to the classifiers instead of treating punctuation as a veto.
+    if "?" in text or "❓" in text:
+        return None
     if sale:
         item = text[sale.end():]
         price = PRICE.search(item)

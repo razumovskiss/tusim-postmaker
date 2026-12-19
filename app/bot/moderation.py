@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from aiogram.types import Message
 
 from app.db.ban_journal import BanJournal
 from app.services.discussion_guard import GuardStats
+from app.services.spam_review import SpamReview
 from app.services.entities import utf16_offset_to_python_index
 
 
@@ -35,6 +37,7 @@ class ModerationCounters:
     rejected: int = 0
     guests: int = 0
     guard: GuardStats | None = None
+    review: SpamReview | None = None
 
     def summary(self) -> str:
         status = "готов" if self.revision() is not None else "недоступен"
@@ -49,6 +52,7 @@ class ModerationCounters:
             f"Из них без вступления: {self.guests}\n"
             f"Отказов Telegram: {self.rejected}"
             + (self.guard.summary() if self.guard else "")
+            + (self.review.summary() if self.review else "")
         )
 
 
@@ -82,10 +86,30 @@ def build_moderation_router(
         raise ValueError("Mismatched moderation chat")
     router = Router(name="discussion_moderation")
     target = (F.chat.id == chat_id) & (F.chat.type == ChatType.SUPERGROUP)
+    pending: dict[tuple[int, int], tuple[Message, asyncio.Event]] = {}
 
     @router.message(target)
     @router.edited_message(target)
     async def moderate(message: Message, bot: Bot) -> None:
+        # A later edit can arrive while a paid review or Telegram lookup
+        # is still in flight. Its predecessor must no longer issue a ban.
+        key = (bot.id, message.message_id)
+        if previous := pending.get(key):
+            prior, stale = previous
+            old_time = telegram_timestamp(prior.edit_date or prior.date)
+            new_time = telegram_timestamp(message.edit_date or message.date)
+            if old_time > new_time or prior == message:
+                return
+            stale.set()
+        replaced = asyncio.Event()
+        pending[key] = message, replaced
+        try:
+            await evaluate(message, bot, replaced)
+        finally:
+            if not replaced.is_set():
+                pending.pop(key)
+
+    async def evaluate(message: Message, bot: Bot, replaced: asyncio.Event) -> None:
         if counters:
             counters.received += 1
         author = message.from_user
@@ -103,7 +127,7 @@ def build_moderation_router(
             return
         if counters:
             counters.submitted += 1
-        if not await check(text, author.id, message.message_id):
+        if not await check(text, author.id, message.message_id) or replaced.is_set():
             return
         if counters:
             counters.flagged += 1
@@ -111,7 +135,7 @@ def build_moderation_router(
             source_date = telegram_timestamp(message.edit_date or message.date)
             async with journal.checking_member(bot.id, author.id, source_date) as changed:
                 membership = await bot.get_chat_member(chat_id=chat_id, user_id=author.id)
-                if changed.is_set() or getattr(getattr(membership, "user", None), "id", None) != author.id:
+                if replaced.is_set() or changed.is_set() or getattr(getattr(membership, "user", None), "id", None) != author.id:
                     return
                 status = getattr(membership, "status", None)
                 if status not in (ChatMemberStatus.MEMBER, ChatMemberStatus.RESTRICTED, ChatMemberStatus.LEFT):
@@ -123,7 +147,7 @@ def build_moderation_router(
                 if ban_id is None:
                     return
                 # The owner may correct a label, or a sample may expire during the lookup.
-                if changed.is_set() or (revision and (checked_with is None or revision() is not checked_with)):
+                if replaced.is_set() or changed.is_set() or (revision and revision() is not checked_with):
                     await journal.finish(ban_id, "banning", "failed")
                     return
                 if counters:

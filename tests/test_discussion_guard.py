@@ -11,6 +11,7 @@ from test_spam_training import GROUP, OUTSIDER, OWNER, models, startup, submit
 pytestmark = pytest.mark.asyncio
 AD = "Удаленка без опыта, выплаты на карту каждый день. Пишите в лс."
 SOFT = "Пассивный доход без вложений, инструкция в профиле @example"
+INCOME = "Интересно получать от 250т.р. в месяц, без вложений ? пиши https://t.me/example_work"
 
 
 @pytest.fixture
@@ -76,10 +77,77 @@ async def test_no_ban_by_score_or_duplicate_alone(tmp_path, models, score):
         models[-1].matches = False
         for uid in (200, 201):
             for text in [AD, "Продам билеты за 5000 рублей. Пишите в лс.", "На концерт " + AD,
-                         "Это спам " + AD, "Жалоба " + AD, SOFT + "?",
+                         "Это спам " + AD, "Жалоба " + AD, "Кто проверял? " + SOFT,
                          "Увидимся на площади, за подробностями пишите @example"]:
                 await wire.send(uid, text, group=GROUP)
         score.assert_not_awaited()
+        assert not wire.banned
+
+
+@pytest.mark.parametrize("offer", [
+    INCOME, INCOME.replace("https:", "https\\:"), INCOME.replace("?", ""),
+    INCOME.replace("?", "❓\n"), INCOME.replace(" ", "\\\n"),
+    "Хочешь зарабатывать от 7к в день? Пиши в лс",
+    "Хочешь зарабатывать от 5000 рублей в день? Пиши @example_work",
+    "Интересен доход от 15 000 ₽ в неделю без опыта? Напишите @example_work",
+    "Кто хочет получать от 300к в месяц? Пишите в личку",
+    "Нужна подработка? Напиши @example_work",
+    "Нужен кладмен? За подробностями пиши в лс",
+    "Ищешь работу? Набираем наркокурьеров, пиши @example_work",
+    "Хочешь забрать бонус за регистрацию? Переходи https://t.me/example_work",
+])
+async def test_promotional_question_reaches_model_for_any_author(tmp_path, models, score, offer):
+    async with startup(tmp_path) as wire:
+        models[-1].matches = False
+        for _ in range(5):
+            await wire.send(201, "Всем привет", group=GROUP)
+        for uid in (201, 200):
+            await wire.send(uid, offer, group=GROUP)
+        assert wire.banned == {200, 201}
+        assert score.await_count == 2
+
+
+async def test_questions_about_ads_and_reports_are_protected(tmp_path, models, score):
+    async with startup(tmp_path) as wire:
+        models[-1].matches = False
+        for uid, text in enumerate((
+            "Вам тоже предлагают получать от 300к в месяц? Пиши @example_work",
+            "Кто проверял это объявление? " + INCOME,
+            "Мне прислали такое сообщение: " + INCOME,
+            "Это развод? " + INCOME, "Админы, удалите спам " + INCOME,
+            "Хочешь билет за 3000 рублей? Пиши @example_work",
+            "Как устроиться на работу с доходом от 50 тысяч в месяц?",
+            "Кто-нибудь знает, сколько платят за смену? Пишите мне",
+            "Слышали про наркокурьеров? Это мошенники, не пишите @example_work",
+            "А реально получать от 300к в месяц без вложений? Кто проверял @example_work?",
+        ), 300):
+            await wire.send(uid, text, group=GROUP)
+        assert not wire.banned
+
+
+async def test_high_model_score_is_not_enough_for_shift_or_taxi(tmp_path, models, score):
+    async with startup(tmp_path) as wire:
+        models[-1].matches = False
+        for uid, text in enumerate((
+            "Нужно 3 человека на завтра, оплата такси 1500, писать в личные",
+            "Нужны два человека на подработку завтра, пишите в лс",
+            "Подработка завтра в 12, оплата 5500 по факту",
+            "Подработка на завтра, оплата в 11:00, пишите в лс",
+        ), 400):
+            await wire.send(uid, text, group=GROUP)
+        assert not wire.banned
+
+
+async def test_income_still_needs_high_score_and_respects_ham(tmp_path, models, score):
+    async with startup(tmp_path) as wire:
+        models[-1].matches = False
+        score.return_value = .97
+        await wire.send(200, INCOME, group=GROUP)
+        score.assert_awaited_once_with(INCOME)
+        await submit(wire, "ham", INCOME)
+        score.return_value = .999
+        await wire.send(201, INCOME, group=GROUP)
+        score.assert_awaited_once()
         assert not wire.banned
 
 
