@@ -86,7 +86,7 @@ def build_moderation_router(
         raise ValueError("Mismatched moderation chat")
     router = Router(name="discussion_moderation")
     target = (F.chat.id == chat_id) & (F.chat.type == ChatType.SUPERGROUP)
-    pending: dict[tuple[int, int], asyncio.Event] = {}
+    pending: dict[tuple[int, int], tuple[Message, asyncio.Event]] = {}
 
     @router.message(target)
     @router.edited_message(target)
@@ -95,12 +95,16 @@ def build_moderation_router(
         # is still in flight. Its predecessor must no longer issue a ban.
         key = (bot.id, message.message_id)
         if previous := pending.get(key):
-            previous.set()
-        replaced = pending[key] = asyncio.Event()
+            prior, stale = previous
+            if (prior.edit_date or prior.date) > (message.edit_date or message.date) or prior == message:
+                return
+            stale.set()
+        replaced = asyncio.Event()
+        pending[key] = message, replaced
         try:
             await evaluate(message, bot, replaced)
         finally:
-            if pending.get(key) is replaced:
+            if not replaced.is_set():
                 pending.pop(key)
 
     async def evaluate(message: Message, bot: Bot, replaced: asyncio.Event) -> None:

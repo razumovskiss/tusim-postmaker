@@ -125,6 +125,19 @@ async def test_questions_about_ads_and_reports_are_protected(tmp_path, models, s
         assert not wire.banned
 
 
+async def test_high_model_score_is_not_enough_for_shift_or_taxi(tmp_path, models, score):
+    async with startup(tmp_path) as wire:
+        models[-1].matches = False
+        for uid, text in enumerate((
+            "Нужно 3 человека на завтра, оплата такси 1500, писать в личные",
+            "Нужны два человека на подработку завтра, пишите в лс",
+            "Подработка завтра в 12, оплата 5500 по факту",
+            "Подработка на завтра, оплата в 11:00, пишите в лс",
+        ), 400):
+            await wire.send(uid, text, group=GROUP)
+        assert not wire.banned
+
+
 async def test_income_still_needs_high_score_and_respects_ham(tmp_path, models, score):
     async with startup(tmp_path) as wire:
         models[-1].matches = False

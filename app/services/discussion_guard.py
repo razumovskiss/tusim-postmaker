@@ -40,13 +40,16 @@ PROMOTION = re.compile(
     r"инвестиц\w*|крипт\w*|оптов\w*|прайс\w*|скидк\w*|наркотик\w*|мефедрон\w*|гашиш\w*)\b"
 )
 LINK = re.compile(r"(?:https?://|www\.|t\.me/|@\w{4,})", re.ASCII)
+TRAVEL_EXPENSE = re.compile(
+    r"\b(?:оплат\w*|перевод|скидываемся)\s+(?:за |на )?(?:такси|проезд|бензин)\b"
+)
 
 
 def protected(text: str) -> bool:
     return any(pattern.search(text) for pattern in (
         signals.REPORT_PREFIX, signals.REPORT_OR_DISCUSSION, signals.TICKET,
         signals.EVENT_CONTEXT, signals.CHATTER, signals.WORK_COMMUTE,
-        signals.ASKING_ABOUT_AD, PROTECTED,
+        signals.ASKING_ABOUT_AD, PROTECTED, TRAVEL_EXPENSE,
     ))
 
 
@@ -56,6 +59,11 @@ def independent_signs(text: str, *, enhanced: bool) -> bool:
                or REDIRECT.search(text) or signals.SHIFT_CONTACT.search(text))
     pay = signals.PAYOUT.search(text) or signals.SHIFT_PAY.search(text) or INCOME.search(text)
     pitch = PITCH.search(text) or signals.ADULT_OFFER.search(text) or signals.ILLICIT_JOB.search(text)
+    if "подработ" in text and not signals.TELEGRAM_CONTACT.search(text):
+        # A shift time can look like pay. A vague reference to a shift
+        # without an actual wage and contact needs separate review.
+        if not (contact and (signals.SHIFT_PAY.search(text) or INCOME.search(text))):
+            return False
     if contact and (pay or (pitch and (enhanced or signals.HIRING.search(text) or ACTION.search(text)))):
         return True
     if ACTION.search(text) and (contact or LINK.search(text)) and PROMOTION.search(text):
