@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime
 
 import aiosqlite
@@ -18,6 +19,32 @@ from app.services.entities import utf16_offset_to_python_index
 
 logger = logging.getLogger(__name__)
 REJECTED = (TelegramBadRequest, TelegramForbiddenError, TelegramNotFound, TelegramRetryAfter)
+
+
+@dataclass
+class ModerationCounters:
+    """Aggregate diagnostics for one running group router, without message data."""
+
+    revision: Callable[[], object | None]
+    received: int = 0
+    submitted: int = 0
+    paused: int = 0
+    flagged: int = 0
+    attempts: int = 0
+    rejected: int = 0
+
+    def summary(self) -> str:
+        status = "готов" if self.revision() is not None else "недоступен"
+        return (
+            f"Фильтр сейчас: {status}\n"
+            "С запуска бота\n"
+            f"Сообщений и правок из группы: {self.received}\n"
+            f"Передано на проверку: {self.submitted}\n"
+            f"Пропущено при недоступном фильтре: {self.paused}\n"
+            f"Срабатываний: {self.flagged}\n"
+            f"Запросов на бан: {self.attempts}\n"
+            f"Отказов Telegram: {self.rejected}"
+        )
 
 
 def telegram_timestamp(value: int | datetime) -> int:
@@ -44,6 +71,7 @@ def authored_text(message: Message) -> str:
 def build_moderation_router(
     chat_id: int, owner_id: int, check: Callable[[str], Awaitable[bool]], journal: BanJournal,
     *, revision: Callable[[], object | None] | None = None,
+    counters: ModerationCounters | None = None,
 ) -> Router:
     if journal.chat_id != chat_id:
         raise ValueError("Mismatched moderation chat")
@@ -53,15 +81,27 @@ def build_moderation_router(
     @router.message(target)
     @router.edited_message(target)
     async def moderate(message: Message, bot: Bot) -> None:
+        if counters:
+            counters.received += 1
         author = message.from_user
         if (author is None or author.id in (owner_id, bot.id) or message.sender_chat is not None
                 or message.is_automatic_forward or message.forward_origin is not None):
             return
         # Never append someone else's reply, quote or linked page to the author's text.
         text = authored_text(message)
-        checked_with = revision() if revision else None
-        if not text or not await check(text):
+        if not text:
             return
+        checked_with = revision() if revision else None
+        if revision and checked_with is None:
+            if counters:
+                counters.paused += 1
+            return
+        if counters:
+            counters.submitted += 1
+        if not await check(text):
+            return
+        if counters:
+            counters.flagged += 1
         try:
             source_date = telegram_timestamp(message.edit_date or message.date)
             async with journal.checking_member(bot.id, author.id, source_date) as changed:
@@ -80,14 +120,21 @@ def build_moderation_router(
                 if changed.is_set() or (revision and (checked_with is None or revision() is not checked_with)):
                     await journal.finish(ban_id, "banning", "failed")
                     return
+                if counters:
+                    counters.attempts += 1
                 try:
                     result = await bot.ban_chat_member(chat_id=chat_id, user_id=author.id, revoke_messages=True)
-                except REJECTED:
+                except REJECTED as error:
+                    logger.warning("Telegram rejected group ban (%s)", type(error).__name__)
                     result = False
                 # Only a positive Telegram receipt can become an actionable card.
                 if isinstance(result, bool):
+                    if not result and counters:
+                        counters.rejected += 1
                     state = "external" if changed.is_set() else "open"
                     await journal.finish(ban_id, "banning", state if result else "failed")
+                    if result:
+                        logger.info("Telegram confirmed group ban")
         except (TelegramAPIError, OSError, aiosqlite.Error, RuntimeError):
             logger.warning("Could not confirm group moderation")
 

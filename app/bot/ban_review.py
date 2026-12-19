@@ -15,7 +15,7 @@ from aiogram.types import CallbackQuery, ChatMemberUpdated, InlineKeyboardButton
 
 from app.bot.access import command_name, direct_command, private_actor, telegram_id
 from app.bot.commands import CommandMenus
-from app.bot.moderation import REJECTED, telegram_timestamp
+from app.bot.moderation import REJECTED, ModerationCounters, telegram_timestamp
 from app.db.ban_journal import BanJournal
 
 
@@ -87,7 +87,9 @@ async def _unban(bot: Bot, journal: BanJournal, row: aiosqlite.Row, actor: int, 
     return "Бан снят." if result else "Telegram отклонил разбан."
 
 
-def build_ban_review_router(journal: BanJournal, owner_id: int, menus: CommandMenus | None = None) -> Router:
+def build_ban_review_router(
+    journal: BanJournal, owner_id: int, menus: CommandMenus | None = None, *, counters: ModerationCounters | None = None,
+) -> Router:
     router = Router(name="ban_review")
     cards: dict[int, Card] = {}
 
@@ -194,7 +196,8 @@ def build_ban_review_router(journal: BanJournal, owner_id: int, menus: CommandMe
                     await journal.flush_changes(bot.id)
                     stats = await journal.counts(bot.id)
                     if await access(bot, actor) == grant:
-                        await message.answer(_statistics(stats))
+                        diagnostic = "\n\n" + counters.summary() if counters else ""
+                        await message.answer(_statistics(stats) + diagnostic)
                 else:
                     await journal.flush_changes(bot.id)
                     await show(message, bot, grant)

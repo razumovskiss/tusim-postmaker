@@ -58,6 +58,101 @@ ADULT_OFFER = re.compile(
 )
 
 
+# A ticket transaction is allowed even if it resembles a known advertisement.
+TICKET = re.compile(
+    r"\b(?:билет\w*|тикет\w*|tickets?|проходк\w*|входн(?:ой|ые|ых)|"
+    r"фан[ -]?зон\w*|танцпол\w*|партер\w*|гостев(?:ой|ые)|пригласительн\w*)\b"
+)
+TRADE = re.compile(
+    r"\b(?:продам|прода[ею]\w*|куплю|покупаю|отдам|отдаю|передам|уступлю|меняю|обменяю|"
+    r"ищу|лишн\w*|в наличии|продаж[аеуи])\b"
+)
+IMPLICIT_TICKET = re.compile(
+    r"\b(?:продам|продаю|куплю|отдам|уступлю)\s+"
+    r"(?:[1-9]|один|два|три|четыре|пару)\s+(?:на|в|за)\b"
+)
+SELLER = re.compile(
+    r"^[^\w«“\"']*(?:(?:всем привет|привет(?: всем)?|добрый (?:день|вечер)|здравствуйте)[\s,!.:]+)?"
+    r"(?:(?:срочно|недорого|я)\s+)?(?:продам|продаю|продаем|прода[ею]тся|на продажу)\b"
+)
+GOODS = re.compile(
+    r"\b(?:ray[ -]?ban|рей[ -]?б[ае]н|очк(?:и|ов)|телефон(?!\s+для связи)|смартфон\w*|айфон\w*|iphone\w*|"
+    r"ноутбук\w*|макбук\w*|macbook\w*|планшет\w*|ipad\w*|наушник\w*|airpods\w*|"
+    r"приставк\w*|playstation\w*|видеокарт\w*|монитор(?:ы|а)?|телевизор\w*|холодильник\w*|"
+    r"велосипед\w*|самокат\w*|диван\w*|кроссовк\w*|куртк\w*|сумк[аиу]|духи)\b"
+)
+PRODUCT_DETAILS = re.compile(
+    r"\b(?:самовывоз\w*|не ?вскрыт\w*|запечатан\w*|в заводской упаковке|полный комплект|"
+    r"на гарантии|без царапин|без следов использования)\b"
+)
+PRICE = re.compile(
+    r"(?:\b(?:цена|за|стоимость)\s*[:=-]?\s*\d{3,}\b|"
+    r"\b\d[\d .,]{0,12}(?:\s*(?:₽|руб\w*\b|тыс\w*\b)|[кk]\b))"
+)
+TELEGRAM_CONTACT = re.compile(r"(?:@\w{4,}|t\.me/\w{4,})", re.ASCII)
+HOURS = re.compile(r"\b\d{1,2}\s*(?:час(?:а|ов)?|ч)\b")
+DAILY = re.compile(r"\b(?:в день|за день|каждый день|ежедневн\w*|за смену)\b")
+JOB_AMOUNT = re.compile(r"\b\d[\d .,]{0,10}\s*(?:₽|руб\w*|р\b|тыс\w*|[кk](?:\b|(?=кому)))")
+EASY_PAY = re.compile(r"\b(?:реальный шанс|начни(?:те)?|начать|хочешь|предлагаю)\b.{0,30}\bзарабат\w+")
+LIGHT_TASKS = re.compile(r"^[^\w]*(?:легкие|простые|несложные) (?:задачи|задания)\b")
+CREW = re.compile(r"\b(?:нужн[оы]|ищем|набираем)\s+(?:\d{1,2}\s+)?(?:человек[а]?|люд(?:и|ей))\b")
+DIRECT_HIRE = re.compile(r"\b(?:за трудоустройством|по вопросам трудоустройства)\b")
+CHATTER = re.compile(r"\b(?:перевод объявления|кто-то написал|мне написали|не доверяйте|это спам|развод)\b")
+
+
+def _recruitment_pitch(text: str) -> bool:
+    # Match combinations of promises and solicitations, never a language,
+    # a single mention, or a salary on its own.
+    handle = TELEGRAM_CONTACT.search(text)
+    if handle:
+        if ("裙演" in text and "找活人" in text and "结算" in text and "当日" in text):
+            return True
+        if ("小额bc" in text and "兑换" in text and "白姿" in text and "堵姿" in text):
+            return True
+    daily = DAILY.search(text)
+    amount = JOB_AMOUNT.search(text)
+    if not amount and not (daily and re.search(r"\b\d{4,6}\s+за смену\b", text)):
+        return False
+    contact = CONTACT.search(text)
+    if daily:
+        if handle and contact and EASY_PAY.search(text):
+            return True
+        if handle and DIRECT_HIRE.search(text) and "без вложений" in text and HOURS.search(text) and PAYOUT.search(text):
+            return True
+        if LIGHT_TASKS.match(text) and "занятость" in text and HOURS.search(text) and PAYOUT.search(text):
+            return True
+        if contact and HIRING.search(text) and "подработк" in text and "график" in text and PAYOUT.search(text):
+            return True
+    if CREW.search(text):
+        if handle and "демонтаж" in text and "за смену" in text and "проезд" in text:
+            return True
+        if contact and "открыти" in text and "возраст" in text and "по барабану" in text and PAYOUT.search(text):
+            return True
+    return False
+
+
+def offer_decision(normalized: str) -> bool | None:
+    """Apply the group's rules to normalized text. None defers to TG-Spam."""
+    text = normalized.replace("ё", "е").replace("\\", " ")
+    event = TICKET.search(text) or EVENT_CONTEXT.search(text)
+    if IMPLICIT_TICKET.search(text) or (TRADE.search(text) and event):
+        return False
+    sale = SELLER.match(text)
+    if not sale and not _recruitment_pitch(text):
+        return None
+    if "?" in text or REPORT_PREFIX.match(text) or REPORT_OR_DISCUSSION.search(text) or CHATTER.search(text):
+        return False
+    if event or re.search(r"\bмерч\w*\b", text):
+        return False
+    if sale:
+        item = text[sale.end():]
+        price = PRICE.search(item)
+        product = GOODS.search(item[:min(100, price.start())] if price else item[:100])
+        if not ((product and (price or CONTACT.search(item))) or (price and PRODUCT_DETAILS.search(item))):
+            return None
+    return True
+
+
 def corroborates_spam(text: str, *, similar: bool, score_match: bool) -> bool:
     text = " ".join(unicodedata.normalize("NFKC", text).casefold().replace("ё", "е").split())
     if REPORT_PREFIX.match(text):
