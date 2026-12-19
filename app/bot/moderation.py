@@ -10,12 +10,13 @@ import aiosqlite
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatMemberStatus, ChatType
 from aiogram.exceptions import (
-    TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramNotFound, TelegramRetryAfter,
+    TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError,
+    TelegramNotFound, TelegramRetryAfter, TelegramServerError,
 )
 from aiogram.types import Message
 
 from app.db.ban_journal import BanJournal
-from app.services.discussion_guard import GuardStats
+from app.services.discussion_guard import Comment, GuardStats, RecentComments
 from app.services.spam_review import SpamReview
 from app.services.entities import utf16_offset_to_python_index
 
@@ -36,6 +37,9 @@ class ModerationCounters:
     attempts: int = 0
     rejected: int = 0
     guests: int = 0
+    deleted: int = 0
+    absent: int = 0
+    delete_failed: int = 0
     guard: GuardStats | None = None
     review: SpamReview | None = None
 
@@ -50,7 +54,9 @@ class ModerationCounters:
             f"Срабатываний: {self.flagged}\n"
             f"Запросов на бан: {self.attempts}\n"
             f"Из них без вступления: {self.guests}\n"
-            f"Отказов Telegram: {self.rejected}"
+            f"Отказов Telegram: {self.rejected}\n"
+            f"Удалено сообщений: {self.deleted}, уже отсутствовали: {self.absent}\n"
+            f"Не подтверждено удалений: {self.delete_failed}"
             + (self.guard.summary() if self.guard else "")
             + (self.review.summary() if self.review else "")
         )
@@ -78,7 +84,7 @@ def authored_text(message: Message) -> str:
 
 
 def build_moderation_router(
-    chat_id: int, owner_id: int, check: Callable[[str, int, int], Awaitable[bool]], journal: BanJournal,
+    chat_id: int, owner_id: int, check: Callable[[str, int, int, bool], Awaitable[bool]], journal: BanJournal,
     *, revision: Callable[[], object | None] | None = None,
     counters: ModerationCounters | None = None,
 ) -> Router:
@@ -87,6 +93,40 @@ def build_moderation_router(
     router = Router(name="discussion_moderation")
     target = (F.chat.id == chat_id) & (F.chat.type == ChatType.SUPERGROUP)
     pending: dict[tuple[int, int], tuple[Message, asyncio.Event]] = {}
+    recent = RecentComments()
+
+    async def cleanup(bot: Bot, source: Comment, ban_id: int, valid: Callable[[], bool]) -> None:
+        # A ban receipt does not establish that Telegram removed any comments.
+        for item in recent.copies(source):
+            if item.removed:
+                continue
+            for attempt in range(2):
+                if not valid() or recent.posts.get(item.message) is not item:
+                    break
+                try:
+                    deleted = await bot.delete_message(chat_id=chat_id, message_id=item.message)
+                except TelegramBadRequest as error:
+                    if "message to delete not found" in error.message.casefold():
+                        item.removed = True
+                        if counters:
+                            counters.absent += 1
+                        break
+                except (TelegramNetworkError, TelegramServerError, OSError):
+                    if not attempt:
+                        await asyncio.sleep(0.5)
+                        continue
+                except (TelegramAPIError, RuntimeError):
+                    pass
+                else:
+                    if deleted is True:
+                        item.removed = True
+                        if counters:
+                            counters.deleted += 1
+                        break
+                logger.warning("Spam comment removal not confirmed for ban %s", ban_id)
+                if counters:
+                    counters.delete_failed += 1
+                break
 
     @router.message(target)
     @router.edited_message(target)
@@ -115,29 +155,48 @@ def build_moderation_router(
         author = message.from_user
         if (author is None or author.id in (owner_id, bot.id) or message.sender_chat is not None
                 or message.is_automatic_forward or message.forward_origin is not None):
+            recent.posts.pop(message.message_id, None)
             return
         # Never append someone else's reply, quote or linked page to the author's text.
         text = authored_text(message)
         if not text:
+            recent.posts.pop(message.message_id, None)
             return
         checked_with = revision() if revision else None
         if revision and checked_with is None:
+            recent.posts.pop(message.message_id, None)
             if counters:
                 counters.paused += 1
             return
         if counters:
             counters.submitted += 1
-        if not await check(text, author.id, message.message_id) or replaced.is_set():
+        # A direct reply to an automatically forwarded post may have no
+        # thread ID. Ordinary replies are not independent discussion roots.
+        thread = message.message_thread_id
+        if thread is None and message.reply_to_message and message.reply_to_message.is_automatic_forward:
+            thread = message.reply_to_message.message_id
+        item = recent.remember(text, author.id, message.message_id, thread)
+        crosspost = len(text) >= 30 and recent.cross_posted(item)
+        if not await check(text, author.id, message.message_id, crosspost) or replaced.is_set():
             return
         if counters:
             counters.flagged += 1
         try:
             source_date = telegram_timestamp(message.edit_date or message.date)
             async with journal.checking_member(bot.id, author.id, source_date) as changed:
+                def valid() -> bool:
+                    return not (replaced.is_set() or changed.is_set()) and (not revision or revision() is checked_with)
+
                 membership = await bot.get_chat_member(chat_id=chat_id, user_id=author.id)
-                if replaced.is_set() or changed.is_set() or getattr(getattr(membership, "user", None), "id", None) != author.id:
+                if not valid() or getattr(getattr(membership, "user", None), "id", None) != author.id:
                     return
                 status = getattr(membership, "status", None)
+                if status == ChatMemberStatus.KICKED:
+                    # A queued third copy may reach this lock after the ban.
+                    prior = next((p.ban_id for p in recent.copies(item) if p.ban_id), None)
+                    if prior and await journal.is_open(bot.id, prior):
+                        await cleanup(bot, item, prior, valid)
+                    return
                 if status not in (ChatMemberStatus.MEMBER, ChatMemberStatus.RESTRICTED, ChatMemberStatus.LEFT):
                     return
                 is_member = getattr(membership, "is_member", None)
@@ -147,7 +206,7 @@ def build_moderation_router(
                 if ban_id is None:
                     return
                 # The owner may correct a label, or a sample may expire during the lookup.
-                if replaced.is_set() or changed.is_set() or (revision and revision() is not checked_with):
+                if not valid():
                     await journal.finish(ban_id, "banning", "failed")
                     return
                 if counters:
@@ -167,6 +226,9 @@ def build_moderation_router(
                     await journal.finish(ban_id, "banning", state if result else "failed")
                     if result:
                         logger.info("Telegram confirmed group ban")
+                        if state == "open" and valid():
+                            item.ban_id = ban_id
+                            await cleanup(bot, item, ban_id, valid)
         except (TelegramAPIError, OSError, aiosqlite.Error, RuntimeError):
             logger.warning("Could not confirm group moderation")
 

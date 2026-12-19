@@ -232,6 +232,7 @@ async def test_live_counters_separate_ignored_paused_and_rejected(tmp_path, clas
         await wire.send(181, JOB, group=GROUP - 1)
         await wire.send(182, TICKET, group=GROUP)
         await wire.send(183, JOB, group=GROUP)
+        assert not wire.deleted
         classifier.alive = lambda: False
         await wire.send(184, SALE, group=GROUP)
         await wire.send(OWNER, "/banstats")

@@ -44,6 +44,7 @@ class Fixture:
         self.bot.session.make_request = self.request
         self.bot.get_chat_member = AsyncMock(return_value=membership())
         self.bot.ban_chat_member = AsyncMock(return_value=True)
+        self.bot.delete_message = AsyncMock(return_value=True)
         self.bot.unban_chat_member = AsyncMock(return_value=True)
         self.dispatcher = Dispatcher()
         self.dispatcher.include_router(build_ban_review_router(self.journal, OWNER))

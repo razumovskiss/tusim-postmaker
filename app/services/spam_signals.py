@@ -132,6 +132,23 @@ SHIFT_TIMING = re.compile(
     r"\b(?:сегодня|завтра|послезавтра|на выходные|на утро|сразу|по факту|за смену|в конце смены|"
     r"(?:к|на|с|в) \d{1,2}(?::\d\d| часов| утра| вечера))\b"
 )
+STAFF_REQUEST = re.compile(
+    r"\b(?:нужны|нужен|нужно|требуются|требуется|ищем|ищу|набираем|приглашаем)\b.{0,55}?"
+    r"\b(?:помощник\w*|люд(?:и|ей)|человек[а]?|работник\w*|сотрудник\w*|"
+    r"упаковщик\w*|фасовщик\w*|грузчик\w*|сборщик\w*|разнорабоч\w*)\b"
+)
+WORK_FEE = re.compile(
+    rf"\b(?:оплата|платим|заплачу|выплата)\s+за (?:работу|задание|смену|день)"
+    rf"[\s:—–=-]*(?:(?:от|до) )?{WAGE}"
+)
+
+
+def paid_staffing(text: str) -> bool:
+    """A timed request for workers with an explicit wage, even without a contact."""
+    return bool(STAFF_REQUEST.search(text) and SHIFT_TIMING.search(text)
+                and (WORK_FEE.search(text) or SHIFT_PAY.search(text)))
+
+
 WORK_COMMUTE = re.compile(
     r"\b(?:с|после) (?:подработки|работы|смены)\b.{0,32}\b(?:домой|еду|иду|поеду|пойду)\b"
     r"|\b(?:еду|иду|вернул(?:ся|ась)|возвращаюсь|выш(?:ел|ла))\b.{0,24}\bс (?:подработки|работы|смены)\b"
