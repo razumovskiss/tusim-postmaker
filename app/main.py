@@ -16,7 +16,7 @@ from app.agent.provider import create_agent
 from app.bot.ban_review import build_ban_review_router
 from app.bot.commands import CommandMenus
 from app.bot.handlers import build_router
-from app.bot.moderation import build_moderation_router
+from app.bot.moderation import ModerationCounters, build_moderation_router
 from app.bot.spam_training import build_training_router
 from app.bot.polling import PollingRetryAfterMiddleware
 from app.config import Settings
@@ -72,12 +72,15 @@ async def _include_moderation(
         return
     journal = BanJournal(database, settings.antispam_chat_id)
     stack.push_async_callback(journal.retry_changes, bot_id)
-    dispatcher.include_router(build_ban_review_router(journal, settings.allowed_telegram_user_id, menus))
+    counters = ModerationCounters(learning.revision)
+    dispatcher.include_router(build_ban_review_router(
+        journal, settings.allowed_telegram_user_id, menus, counters=counters,
+    ))
     # Keep receiving edits after a failed first start. The checker refuses
     # sanctions until a fresh process has loaded every active sample.
     dispatcher.include_router(build_moderation_router(
         settings.antispam_chat_id, settings.allowed_telegram_user_id, learning, journal,
-        revision=learning.revision,
+        revision=learning.revision, counters=counters,
     ))
     if ready:
         logger.info("Group moderation ready")

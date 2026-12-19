@@ -12,7 +12,7 @@ import aiosqlite
 
 from app.db.spam_samples import SampleStore, normalize
 from app.services.antispam import SpamChecker
-from app.services.spam_signals import REPORT_OR_DISCUSSION
+from app.services.spam_signals import REPORT_OR_DISCUSSION, offer_decision
 
 
 logger = logging.getLogger(__name__)
@@ -153,5 +153,7 @@ class LearningFilter:
         # A reported scam can look almost identical to the owner's sample.
         if snapshot.learned_spam and REPORT_OR_DISCUSSION.search(normalized):
             return False
-        matched = await snapshot.checker(text)
+        matched = offer_decision(normalized)
+        if matched is None:
+            matched = await snapshot.checker(text)
         return bool(matched and self.current is snapshot and snapshot.valid())
