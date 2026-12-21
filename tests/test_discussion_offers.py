@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from aiogram.exceptions import TelegramForbiddenError
-from aiogram.methods import BanChatMember
+from aiogram.methods import BanChatMember, DeleteMessage
 
 from app import main
 from app.db.ban_journal import BanJournal
@@ -23,8 +23,6 @@ PITCHES = [
     "Лёгкие задания\nЗанятость 3–4 часа\nОплата 6к в день",
     "Открываю точку, нужны люди для подготовки к открытию. Возраст по барабану. "
     "Плачу от 8.5кКому интересно пишите в лс",
-    "找活人做裙演, 按数量结算 当日洁 @example_work",
-    "新料子到 专注小额BC白姿兑换堵姿 @example_offer",
     "Привет, нужно 3 человека на демонтаж дачи. Проезд обеспечим, 7000 за смену https://t.me/example_work",
 ]
 
@@ -180,6 +178,61 @@ async def test_specific_solicitations_do_not_need_a_positive_classifier(tmp_path
             await wire.send(uid + 10, "Мне прислали такое сообщение: " + text, group=GROUP)
             assert uid + 10 not in wire.banned
         assert len(wire.banned) == len(PITCHES)
+
+
+@pytest.mark.asyncio
+async def test_han_delete_only_precedes_ban_rules_and_does_not_need_models(tmp_path, classifier):
+    classifier._post.return_value = verdict(True)
+    async with startup(tmp_path) as wire:
+        for text in (
+            "找活人做裙演, 按数量结算 当日洁 @example_work",
+            "新料子到 专注小额BC白姿兑换堵姿 @example_offer",
+            JOB + " 中文\n字典",
+            "新新新新",
+        ):
+            await wire.send(180, text, group=GROUP)
+        classifier.alive = lambda: False
+        await wire.send(180, "㐀\u200b𠀀🔥豈 字", group=GROUP, forward_origin=FORWARDED)
+        await wire.send(180, "中文测试", group=GROUP, sender_chat={"id": -123, "type": "channel"})
+        assert wire.deleted == [1, 2, 3, 4, 5, 6]
+        assert all(isinstance(method, DeleteMessage) for method in wire.requests)
+        classifier._post.assert_not_awaited()
+        await wire.send(OWNER, "/banstats")
+        report = wire.cards[OWNER].text
+        assert "Всего автобанов: 0" in report and "Запросов на бан: 0" in report
+        assert "Из них за иероглифы без бана: 6" in report
+
+
+@pytest.mark.asyncio
+async def test_han_three_and_unrelated_content_are_not_deleted(tmp_path, classifier):
+    classifier._post.return_value = verdict(False)
+    async with startup(tmp_path) as wire:
+        await wire.send(181, "中\n文 字。！？🎫 あいうえ 한국어", group=GROUP)
+        await wire.send(181, "中文测试", group=GROUP - 1)
+        await wire.send(181, "中文测试", group=GROUP, is_automatic_forward=True)
+        await wire.send(181, "Спасибо!", group=GROUP, reply_to_message={
+            "message_id": 88, "date": 1700000000, "chat": {"id": GROUP, "type": "supergroup"},
+            "text": "中文测试",
+        })
+        assert not wire.deleted and not wire.banned
+        assert classifier._post.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_han_delete_failure_never_escalates_to_ban(tmp_path, classifier):
+    async with startup(tmp_path) as wire:
+        async def reject(bot, method, **kwargs):
+            if isinstance(method, DeleteMessage):
+                raise TelegramForbiddenError(method, "no permission")
+            return await wire.request(bot, method, **kwargs)
+
+        wire.bot.session.make_request = reject
+        await wire.send(181, JOB + "中文测试", group=GROUP)
+        await wire.send(OWNER, "/banstats")
+        assert not wire.banned
+        report = wire.cards[OWNER].text
+        assert "Не подтверждено удалений: 1" in report
+        assert "Из них за иероглифы без бана: 0" in report
 
 
 @pytest.mark.asyncio

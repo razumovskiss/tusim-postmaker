@@ -90,6 +90,8 @@ def example_text(hint: Hint) -> str:
     lines = [hint.description, "", "Пример ввода", sample]
     if hint in TRAINING[:3]:
         lines += ["", "Скопируй текст целиком (от 25 символов). Подтверди действие кнопкой. Баны не изменятся."]
+    if hint in TRAINING[:2]:
+        lines += ["Сообщения с 4 и более иероглифами удаляются в группе без бана и без обучения."]
     if hint.result:
         lines += ["", "Пример ответа", hint.result]
     return "\n".join(lines)

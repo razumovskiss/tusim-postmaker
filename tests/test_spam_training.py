@@ -170,6 +170,18 @@ async def test_private_actor_only_cancel_and_stale_controls(tmp_path, models):
         assert len(models) == 1 and not await wire.store.active()
 
 
+async def test_han_private_short_sample_explains_delete_only_without_learning(tmp_path, models):
+    async with startup(tmp_path) as wire:
+        await wire.send(OWNER, "/spam ：\n中文测试 @example")
+        assert "без бана" in wire.cards[OWNER].text and "25" not in wire.cards[OWNER].text
+        await wire.send(OWNER, "/ham")
+        await wire.send(OWNER, "中文测试 " + EXAMPLE)
+        assert "без бана" in wire.cards[OWNER].text and not wire.cards[OWNER].reply_markup
+        assert not wire.deleted and not await wire.store.active() and len(models) == 1
+        await submit(wire, "forget", "中文测试 " + EXAMPLE)
+        assert "нет" in wire.cards[OWNER].text
+
+
 async def test_expired_confirmation_and_restart_invalidate_old_cards(tmp_path, models, monkeypatch):
     async with startup(tmp_path) as wire:
         monkeypatch.setattr(spam_training, "TIMEOUT", 0.01)

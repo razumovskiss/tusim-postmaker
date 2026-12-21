@@ -90,8 +90,8 @@ async def _include_moderation(
     dispatcher.include_router(build_ban_review_router(
         journal, settings.allowed_telegram_user_id, menus, counters=counters,
     ))
-    # Keep receiving edits after a failed first start. The checker refuses
-    # sanctions until a fresh process has loaded every active sample.
+    # Bans need a fresh classifier. The local delete-only rule can still
+    # handle messages and edits during classifier recovery.
     dispatcher.include_router(build_moderation_router(
         settings.antispam_chat_id, settings.allowed_telegram_user_id, learning, journal,
         revision=learning.revision, counters=counters,

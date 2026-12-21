@@ -17,6 +17,7 @@ from aiogram.types import Message
 
 from app.db.ban_journal import BanJournal
 from app.services.discussion_guard import Comment, GuardStats, RecentComments
+from app.services.han import han_delete_only
 from app.services.spam_review import SpamReview
 from app.services.entities import utf16_offset_to_python_index
 
@@ -38,6 +39,7 @@ class ModerationCounters:
     rejected: int = 0
     guests: int = 0
     deleted: int = 0
+    han_deleted: int = 0
     absent: int = 0
     delete_failed: int = 0
     guard: GuardStats | None = None
@@ -56,6 +58,7 @@ class ModerationCounters:
             f"Из них без вступления: {self.guests}\n"
             f"Отказов Telegram: {self.rejected}\n"
             f"Удалено сообщений: {self.deleted}, уже отсутствовали: {self.absent}\n"
+            f"Из них за иероглифы без бана: {self.han_deleted}\n"
             f"Не подтверждено удалений: {self.delete_failed}"
             + (self.guard.summary() if self.guard else "")
             + (self.review.summary() if self.review else "")
@@ -95,38 +98,45 @@ def build_moderation_router(
     pending: dict[tuple[int, int], tuple[Message, asyncio.Event]] = {}
     recent = RecentComments()
 
+    async def remove(bot: Bot, message_id: int, valid: Callable[[], bool], *, ban_id: int | None = None) -> bool:
+        """Return whether the message was deleted or already absent."""
+        for attempt in range(2):
+            if not valid():
+                return False
+            try:
+                deleted = await bot.delete_message(chat_id=chat_id, message_id=message_id)
+            except TelegramBadRequest as error:
+                if "message to delete not found" in error.message.casefold():
+                    if counters:
+                        counters.absent += 1
+                    return True
+            except (TelegramNetworkError, TelegramServerError, OSError):
+                if not attempt:
+                    await asyncio.sleep(0.5)
+                    continue
+            except (TelegramAPIError, RuntimeError):
+                pass
+            else:
+                if deleted is True:
+                    if counters:
+                        counters.deleted += 1
+                        if ban_id is None:
+                            counters.han_deleted += 1
+                    return True
+            break
+        logger.warning("Spam comment removal not confirmed (%s)", f"ban {ban_id}" if ban_id else "Han rule")
+        if counters:
+            counters.delete_failed += 1
+        return False
+
     async def cleanup(bot: Bot, source: Comment, ban_id: int, valid: Callable[[], bool]) -> None:
         # A ban receipt does not establish that Telegram removed any comments.
         for item in recent.copies(source):
             if item.removed:
                 continue
-            for attempt in range(2):
-                if not valid() or recent.posts.get(item.message) is not item:
-                    break
-                try:
-                    deleted = await bot.delete_message(chat_id=chat_id, message_id=item.message)
-                except TelegramBadRequest as error:
-                    if "message to delete not found" in error.message.casefold():
-                        item.removed = True
-                        if counters:
-                            counters.absent += 1
-                        break
-                except (TelegramNetworkError, TelegramServerError, OSError):
-                    if not attempt:
-                        await asyncio.sleep(0.5)
-                        continue
-                except (TelegramAPIError, RuntimeError):
-                    pass
-                else:
-                    if deleted is True:
-                        item.removed = True
-                        if counters:
-                            counters.deleted += 1
-                        break
-                logger.warning("Spam comment removal not confirmed for ban %s", ban_id)
-                if counters:
-                    counters.delete_failed += 1
-                break
+            item.removed = await remove(
+                bot, item.message, lambda: valid() and recent.posts.get(item.message) is item, ban_id=ban_id,
+            )
 
     @router.message(target)
     @router.edited_message(target)
@@ -153,8 +163,16 @@ def build_moderation_router(
         if counters:
             counters.received += 1
         author = message.from_user
-        if (author is None or author.id in (owner_id, bot.id) or message.sender_chat is not None
-                or message.is_automatic_forward or message.forward_origin is not None):
+        if message.is_automatic_forward or (author and author.id == bot.id):
+            recent.posts.pop(message.message_id, None)
+            return
+        # Inspect the message itself, including manual forwards and formatted
+        # text, never the replied-to post. Even a failed deletion ends here.
+        if han_delete_only(message.text or message.caption or ""):
+            recent.posts.pop(message.message_id, None)
+            await remove(bot, message.message_id, lambda: not replaced.is_set())
+            return
+        if author is None or author.id == owner_id or message.sender_chat is not None or message.forward_origin is not None:
             recent.posts.pop(message.message_id, None)
             return
         # Never append someone else's reply, quote or linked page to the author's text.

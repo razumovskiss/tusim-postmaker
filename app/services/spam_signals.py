@@ -170,11 +170,6 @@ def _recruitment_pitch(text: str) -> bool:
     # Match combinations of promises and solicitations, never a language,
     # a single mention, or a salary on its own.
     handle = TELEGRAM_CONTACT.search(text)
-    if handle:
-        if ("裙演" in text and "找活人" in text and "结算" in text and "当日" in text):
-            return True
-        if ("小额bc" in text and "兑换" in text and "白姿" in text and "堵姿" in text):
-            return True
     if _paid_shift(text):
         return True
     daily = DAILY.search(text)

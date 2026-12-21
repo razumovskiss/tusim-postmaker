@@ -17,6 +17,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from app.bot.access import command_name, direct_command, private_actor
 from app.bot.commands import TRAINING, example_text
 from app.db.spam_samples import normalize
+from app.services.han import han_delete_only
 from app.services.spam_learning import LearningFilter
 
 
@@ -50,6 +51,12 @@ def build_training_router(owner_id: int, learning: LearningFilter | None) -> Rou
     async def prompt(message: Message, command: str, raw: str | None) -> None:
         nonlocal pending, timer
         clear()
+        if command in ("/spam", "/ham") and raw and han_delete_only(raw):
+            await message.answer(
+                "В группе я автоматически удаляю сообщения с 4 и более иероглифами без бана. "
+                "Обучение это правило не меняет. Пример не сохранён."
+            )
+            return
         text = normalize(raw) if raw is not None else None
         token = secrets.token_urlsafe(16)
         buttons = []

@@ -98,6 +98,33 @@ async def test_protected_and_unknown_members_never_banned(moderation, status):
 
 
 @pytest.mark.asyncio
+async def test_han_edited_caption_invalidates_inflight_ban(moderation):
+    dispatcher, check = moderation
+    bot = Bot("123:test")
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    async def delayed(*args):
+        started.set()
+        await resume.wait()
+        return True
+
+    check.side_effect = delayed
+    with patch.object(bot, "get_chat_member", AsyncMock()) as member, \
+            patch.object(bot, "delete_message", AsyncMock(return_value=True)) as delete, \
+            patch.object(bot, "ban_chat_member", AsyncMock()) as ban:
+        first = asyncio.create_task(dispatcher.feed_update(bot, update(caption="Original")))
+        await asyncio.wait_for(started.wait(), 2)
+        check.side_effect = None
+        await dispatcher.feed_update(bot, update("edited_message", caption="一二三四", edit_date=1700000001))
+        resume.set()
+        await first
+        delete.assert_awaited_once_with(chat_id=CHAT, message_id=MESSAGE)
+        member.assert_not_awaited()
+        ban.assert_not_awaited()
+        check.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_ham_and_failed_member_lookup_are_non_destructive(moderation):
     dispatcher, check = moderation
     bot = Bot("123:test")
