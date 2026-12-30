@@ -1,8 +1,10 @@
+<p align="center">
+  <a href="https://t.me/tusimrostovnadony"><img src="docs/telegram.svg" alt="Telegram" width="128" height="36"></a>
+</p>
+
 # TUSIM Postmaker
 
 We use this Telegram bot to draft concert announcements for TUSIM in Rostov-on-Don. An editor sends a poster and a ticket link, checks the event details and gets a Russian-language draft back in the same chat. The editor decides what to publish.
-
-[![Telegram](docs/telegram.svg)](https://t.me/tusimrostovnadony)
 
 ![A Travis Scott poster and ticket link become an editable fact card and a Telegram draft.](docs/workflow.svg)
 
