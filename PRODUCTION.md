@@ -1,110 +1,43 @@
-# Запуск TUSIM на Windows x64
+# TUSIM Postmaker on Windows x64
 
-Данные бота, шаблон, токен и ключ модели хранятся в рабочей установке.
-Для черновиков настройте Telegram и выбранную модель по [инструкции](README.md#свой-бот). Для модерации
-отдельно установите TG-Spam и словари.
+Start with the [bot setup](README.md#run-your-own-bot). This guide covers an existing installation and optional group moderation.
 
-## Обновление рабочей копии
+## Upgrade a running installation
 
-1. Выберите период без активных черновиков. Остановите прежний процесс
-   через Ctrl+C. Один Telegram-токен должен обслуживать один процесс.
-   Сохранённые в SQLite черновики переживают перезапуск, незаконченные
-   диалоги и кнопки разбора банов придётся открыть заново.
-2. Сохраните локальную резервную копию прежнего кода, `.env` и всей папки
-   `data`, включая базу, изображения и шаблон. Закройте доступ посторонним к
-   этой копии, папке бота и журналам. Не отправляйте их в Git или в чат.
-3. Перенесите из одной проверенной версии `main` папки `app`, `config` и
-   файлы `requirements.txt`, `start.bat`. Сохраните отдельно свои изменения
-   справочника и словарей. Оставьте локальные `.env`, `data`, `examples` и `.venv` в
-   рабочей папке. Для новой установки следуйте [README](README.md).
-4. В PowerShell перейдите в рабочую папку. Последняя команда нужна только для модерации.
+1. Choose a quiet period. Stop the previous process with Ctrl+C. Run one polling process per Telegram token. Saved drafts persist, but editors may need to repeat unfinished conversations and reviewers must reopen their cards.
+2. Keep a private backup of the current code, `.env` and the entire `data` directory, including SQLite, templates and images. Restrict access to logs and backups.
+3. Copy `app`, `config`, `requirements.txt` and `start.bat` from one tested revision. Preserve local venue or dictionary changes separately. Keep the installation's `.env`, `data`, `examples` and `.venv` in place.
+4. Open PowerShell in the installation directory. Create the environment with `py -3.12 -m venv .venv` if needed.
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe -m pip check
-.\.venv\Scripts\python.exe -m app.services.antispam_assets
 ```
 
-Используйте Python 3.12 или новее. Если виртуального окружения ещё нет,
-сначала выполните `py -3.12 -m venv .venv`. Установщик сверяет SHA-256
-закреплённой версии TG-Spam и словарей. Не отключайте проверку при ошибке.
+For moderation only, run `.\.venv\Scripts\python.exe -m app.services.antispam_assets`. The installer verifies the pinned classifier and dictionaries. Investigate checksum failures before continuing.
 
-## Настройки и права
+## Configuration and permissions
 
-- Проверьте `TELEGRAM_BOT_TOKEN` и свой числовой `ALLOWED_TELEGRAM_USER_ID`.
-  Для штатного провайдера задайте `AGENT_PROVIDER=api`,
-  `AIKEYS_MODEL=gpt-6-luna` и новый `AIKEYS_API_KEY` в локальном `.env`.
-  Если секрет ранее попадал в историю Git, отзовите его у провайдера.
-  Не переносите старый ключ из истории. Удалите устаревшие дубли настроек.
-- Включите двухэтапную проверку Telegram на аккаунтах владельца и
-  модераторов. Перед выдачей роли сверьте ID по доверенному каналу.
-- Добавьте бота в **супергруппу обсуждений** с правами удаления сообщений
-  (`can_delete_messages`) и блокировки участников (`can_restrict_members`). Права на управление каналом, назначение других
-  администраторов или публикацию постов ему не нужны.
-- Задайте `ANTISPAM_CHAT_ID` равным отрицательному числовому ID этой
-  супергруппы. Проверьте, что это именно группа обсуждений, даже если
-  она привязана к каналу. При отсутствии переменной автоматические баны и
-  разбор отключены. Для отключения уберите строку целиком.
-- Антиспам начинает применять санкции сразу после успешного старта.
-  Telegram может доставить накопившиеся обновления. Перед первым боевым
-  запуском проведите проверку на отдельной тестовой супергруппе.
-  [Telegram удаляет историю сообщений при бане в супергруппе](https://core.telegram.org/bots/api#banchatmember).
-  Кнопка разбана разрешает повторное вступление и не восстанавливает историю.
+Check `TELEGRAM_BOT_TOKEN`, the owner's `ALLOWED_TELEGRAM_USER_ID` and the selected model provider. Revoke exposed keys, remove stale overrides and enter replacement values directly in the private environment file. Enable two-step verification on owner and moderator accounts.
 
-## Проверка до запуска в основной группе
+For editing alone, omit `ANTISPAM_CHAT_ID`. For group moderation, grant `can_delete_messages` and `can_restrict_members` in the discussion supergroup. The bot needs no channel posting or administrator appointment permissions. Set the negative numeric ID of that group. Sanctions can start immediately, including on pending updates.
 
-1. При необходимости выполните `.\.venv\Scripts\python.exe -m app.diagnostics --live`.
-   Это платный запрос к модели с синтетическим изображением без отправки поста в Telegram.
-2. Запустите `.\start.bat`. В `logs\app.log` проверьте появление
-   `Group moderation ready` и `TUSIM bot startup` в текущем запуске. Первый
-   статус подтверждает готовность локального фильтра. Права в группе
-   проверьте отдельно. При ошибке фильтра личные черновики по-прежнему работают.
-3. В личке владельца проверьте `/start`, `/template`, `/editors`, `/mods`.
-   Если шаблона нет, используйте `/setup_template`. Создайте и отмените
-   пробный черновик. Убедитесь, что постороннему бот не отвечает.
-4. В тестовой группе используйте только специально выделенный аккаунт
-   с пустой историей, без админских прав. Проверьте обычную реплику и
-   заведомый тестовый образец из `config/antispam/spam.txt`. Сверьте результат
-   в журнале группы. Отработайте `/bans`, отмену подтверждения, разбан и
-   повторный вход. Если выбран вариант «Оставить бан», снимите тестовую
-   блокировку вручную. Посмотрите `/banstats`.
-5. Остановите тестовый запуск. Укажите ID рабочей группы, проверьте права,
-   запустите одну копию. Назначьте роли для боевой группы командами
-   [из руководства](docs/guide.md#разбор-автобанов-в-личке). Регулярно сверяйте
-   очередь с журналом администраторов. Не оставляйте компьютер в спящем режиме.
+Read the [moderation rules](docs/guide.md#discussion-moderation) first. The Han deletion rule operates independently of classifier readiness. A supergroup ban can remove message history, and unbanning cannot recover it.
 
-## Хранение примеров
+## Verify the installation
 
-Подтверждённые владельцем примеры для `/spam` и `/ham` содержат текст.
-Их хранит таблица `spam_samples` в локальной базе. Через 15 дней бот
-удаляет запись и пересобирает фильтр, при выключенном боте это произойдёт
-при запуске. Защищайте и своевременно удаляйте старые резервные копии
-отдельно. Срок обучения не удаляет сообщения из личной переписки Telegram.
-В журнал банов текст не попадает. Для проверки используйте выдуманные
-примеры в тестовой группе и удаляйте их через `/forget`.
+1. Optionally run the [live diagnostic](docs/guide.md#live-model-diagnostic). It consumes provider quota.
+2. Run `.\start.bat`. Check the current startup in `logs/app.log` for `TUSIM bot startup` and, when enabled, `Group moderation ready`. Check actual group rights separately.
+3. From the owner's private chat, try `/start`, `/template`, `/editors` and, when applicable, `/mods`. Set up the template if needed. Create and cancel a synthetic draft.
+4. Test sanctions only in an isolated group with a disposable non-admin account. Compare a normal message and a synthetic spam example against Telegram's administrator log. Check `/banstats`, review and unban. Remove any remaining test restrictions manually.
+5. Stop the test instance before switching configuration. Review grants whenever the group changes. Keep the host awake during polling.
 
-## Сбои и откат
+## Recovery and retention
 
-При ошибочных санкциях сразу отзовите права блокировки и удаления в Telegram.
-Остановите процесс, уберите `ANTISPAM_CHAT_ID` и запустите его снова для
-работы с постами. Проверьте ошибочные санкции вручную. Отключение фильтра
-само по себе не снимает блокировки. Если требуется откат приложения,
-восстановите согласованную резервную копию после остановки. Сначала
-сохраните новое состояние отдельно, чтобы не потерять черновики и решения.
+If sanctions misfire, revoke both group permissions immediately, stop the bot, remove the group ID and restart for editing only. Check earlier decisions manually. Disabling moderation leaves existing bans in place.
 
-Фильтр пропускает часть спама и может ошибаться. При недоступности
-классификатора, превышении лимита одновременных проверок или невозможности
-подтвердить статус пользователя автобан не применяется. Отдельное правило удаления сообщений с четырьмя и более иероглифами Han работает и без классификатора.
-Разбор показывает только подтверждённые автобаны этого бота. Изменения
-статуса от других администраторов могут закрыть устаревшую запись.
-[Telegram сообщает текущий статус участника](https://core.telegram.org/bots/api#getchatmember).
-Если бот пропустил смену одного бессрочного бана на другой или администратор
-одновременно меняет права участника, установить автора только по текущему
-статусу нельзя. В спорных случаях проверьте журнал группы до подтверждения.
-Если база недоступна вплоть до остановки, бот может потерять последние
-события Telegram. При ошибке `Pending ban invalidations could not be saved`
-восстановите доступ к базе и сверьте очередь с журналом администраторов.
-Если накопилось больше 512 несохранённых изменений по разным участникам,
-после восстановления бот может скрыть из очереди все более ранние карточки
-для защиты от ошибочного разбана. Сами блокировки при этом сохраняются.
-Не восстанавливайте старую копию базы поверх работающего процесса.
+Training text expires from the active database after 15 days. Backups and private Telegram messages have separate retention. Protect them and remove obsolete backups. See [owner feedback](docs/guide.md#owner-feedback).
+
+A membership check reports current status and cannot always distinguish simultaneous administrator actions. If the journal reports pending invalidations or a prolonged storage outage, reconcile decisions against the administrator log before unbanning. More than 512 pending changes can invalidate older review cards without changing bans.
+
+For rollback, stop the bot and save a separate copy of the latest state. Check database compatibility and restore a consistent backup. Never replace a live database.

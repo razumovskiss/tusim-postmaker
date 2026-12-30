@@ -1,203 +1,76 @@
-# Руководство TUSIM
+# TUSIM Postmaker operator guide
 
-[Установка и демо](../README.md) · [Обновление на Windows](../PRODUCTION.md) · [Ubuntu](../deploy/README.md)
+[Setup](../README.md#run-your-own-bot) · [Windows](../PRODUCTION.md) · [Ubuntu](../deploy/README.md)
 
-## Редакторы и города
+The bot speaks Russian. This guide translates the button labels and explains the actions behind them.
 
-`ALLOWED_TELEGRAM_USER_ID` задаёт владельца бота. Команды работают в личном чате.
+## Roles and cities
 
-- `/editor_add ID Город` выдаёт доступ и назначает город. Повтор команды меняет город для новых заявок.
-- `/editor_remove ID` отзывает доступ к новым действиям.
-- `/editors` показывает список редакторов и городов.
+The owner configured by `ALLOWED_TELEGRAM_USER_ID` manages access in private chat. A Telegram group administrator needs a separate grant to use private tools. Type administrative commands directly and verify the numeric user ID first.
 
-Владелец работает с Ростовом-на-Дону. Новый город появляется при назначении
-первого редактора. Сохранённые площадки и `/venues` действуют в пределах города.
-Шаблон общий, его настраивает владелец через `/setup_template`.
-
-Можно отправить несколько афиш подряд. Уточнения и ручные правки присылайте
-обычными сообщениями. Если открыто несколько вопросов, выберите нужную
-афишу под уже отправленным текстом. При замене фото отправьте снимок без
-подписи и выберите «Заменить» или «Новая афиша». Меню выбора действует
-15 минут или до перезапуска, после этого отправьте сообщение повторно.
-Готовые заявки обрабатываются по одной и возвращаются автору в личный чат.
-Очередь и незавершённые диалоги хранятся в памяти процесса до перезапуска.
-
-## Подсказки в личке
-
-Введите `/` и первые буквы команды в чате с ботом. Например, у владельца
-при настроенной модерации по `/sp` появится `/spam`. Отправьте `/help` для
-списка команд или `/help spam` для примера запроса и ответа без обучения.
-После выбора `/spam` можно прислать текст отдельным сообщением.
-
-Бот назначает меню каждому личному чату при запуске и при изменении прав.
-Если вы только получили доступ, отправьте `/start` или `/help`. Редактор
-видит команды афиш, модератор — разбора банов. При совмещении ролей
-доступны оба набора. Общего меню для групп и посторонних бот не создаёт.
-Права проверяются при выполнении каждой команды.
-
-## Команды
-
-- `/start` предлагает прислать афишу.
-- `/help` — пример, площадки и объяснение кнопок.
-- `/retry_preview` показывает черновики для повтора генерации или отправки.
-- `/retry_verification` помогает завершить проверку после сбоя Telegram.
-- `/retry_delete` продолжает прерванное удаление черновика.
-- `/retry_request` восстанавливает карточку заявки после сбоя.
-- `/venues` — известные площадки и адреса.
-- `/template` — статус шаблона.
-- `/setup_template` — сохранить структурированный шаблон из пересланного поста.
-
-## Как отменить действие
-
-- На сообщении о загрузке, в вопросе по афише, при выборе сеанса, в очереди
-  и во время первой генерации нажмите **❌ Отмена**. Бот остановит работу
-  с этой афишей и уберёт из чата связанные с ней сообщения.
-- В меню «К какой афише относится сообщение?» отмена закрывает только выбор.
-  Можно прислать сообщение заново. Обе афиши остаются открытыми.
-- При редактировании, замене фото или запросе нового описания отмена
-  сохраняет прежний вариант. Если Telegram отклонил превью, вернуться
-  к правке можно через `/retry_preview`.
-- Чтобы отказаться от самого черновика, нажмите **❌ Отмена · удалить
-  черновик** на превью или на актуальной карточке повтора. Когда вы нажмёте
-  «✅ Проверено», чистовой пост останется в чате без кнопок.
-- Если очистка прервалась, нажмите «Повторить очистку». Для уже сохранённого
-  черновика используйте `/retry_delete`.
-
-## Перенос и промокод
-
-Обе настройки действуют только для текущей афиши. Их можно сочетать.
-
-- Если в карточке уже стоит новая дата, нажмите **Перенос** и пришлите
-  старую дату, например «5 мая». Если в карточке пока старая дата, пришлите
-  «на 8 июня». Обе даты и новое время можно указать вместе, например
-  «с 5 мая на 8 июня 20:00». Проверьте порядок дат на карточке.
-  Под заголовком появится **ПЕРЕНОС МЕРОПРИЯТИЯ**, а в строке даты —
-  ~~5 мая~~ **8 июня**. Если время относилось к прежнему сеансу, бот попросит
-  указать время нового. «Убрать перенос» оставляет в посте только актуальную дату.
-- Нажмите **Промокод**, выберите `TUSIM` или введите свой код. Бот сохранит
-  регистр и добавит строку «Используй промокод „TUSIM“» сразу под билетами.
-  Нажмите «Убрать промокод», если скидка для события не действует.
-- Когда всё готово, нажмите «Всё верно». «Новый текст» меняет описание,
-  сохраняя перенос, промокод, ссылку на билеты и нижний блок.
-
-## Ссылки QTickets
-
-Можно отправить ссылку в подписи к фото или отдельным сообщением сразу
-после афиши без подписи. Ждать вопроса бота не нужно. Если несколько
-афиш ждут ссылку, выберите нужную из списка.
-
-Если QTickets не ответил вовремя или соединение прервалось, бот попробует
-загрузить страницу ещё раз в пределах 12 секунд. Если загрузить страницу
-или распознать событие не удалось, бот объяснит причину. Когда имя артиста
-ещё неизвестно, можно нажать «Повторить загрузку», прислать другую ссылку
-или написать имя артиста для ручного заполнения. Фото повторно не требуется.
-
-Если при копировании ссылки QTickets на отдельной строке появились пробелы
-после домена со слешем или дефиса в названии события, бот покажет собранный
-адрес. Проверьте его и нажмите «Использовать эту ссылку» либо пришлите
-правильный адрес обычным сообщением.
-
-## Автобан в группе обсуждений
-
-На Windows x64 и Linux x86-64 TUSIM может автоматически банить участников одной выбранной супергруппы. Бот проверяет новые и отредактированные сообщения, включая подписи к медиа. У модерации есть два разных действия.
-
-- **Удаление без бана.** Четыре и более иероглифа Han в сообщении или подписи вызывают удаление даже при недоступном классификаторе. Это специальное правило канала может задеть обычный текст. Оно пропускает автоматические публикации канала и сообщения самого бота.
-- **Блокировка.** Бот учитывает правила группы, оценки TG-Spam и повторяющиеся объявления. На Linux можно включить [RuBERT](../deploy/RUBERT.md). Для спорных сообщений есть [дополнительная проверка через Luna](../deploy/README.md#дополнительная-проверка-через-luna) с отдельным лимитом. Блокировки требуют работающего локального фильтра. В журнале отдельно фиксируются бан и явные запросы на удаление копий.
-
-Сначала проверьте настройки в отдельной тестовой группе. По правилам Telegram бан в супергруппе удаляет и предыдущие сообщения участника. [Telegram Bot API](https://core.telegram.org/bots/api#banchatmember)
-
-Для Ubuntu 24.04 используйте [инструкцию по запуску через systemd](../deploy/README.md).
-Ниже приведены шаги для Windows.
-
-1. После установки Python-зависимостей один раз выполните из корня проекта `.\.venv\Scripts\python.exe -m app.services.antispam_assets`. Установщик скачает выпуск TG-Spam и словари с GitHub и проверит SHA-256 каждого файла.
-2. Добавьте бота администратором **группы обсуждений** с правами блокировки участников и удаления сообщений. В локальный `.env` добавьте `ANTISPAM_CHAT_ID` со значением числового ID этой супергруппы. Если переменная отсутствует, антиспам выключен.
-3. Запустите бота обычным `start.bat`. Бот поднимет TG-Spam на свободном порту `127.0.0.1` с одноразовым паролем. Для отключения уберите переменную и перезапустите бота.
-
-При принятии решения о бане бот пропускает владельца TUSIM, администраторов группы, пересылки и сообщения от имени канала. При ответе на чужое сообщение проверяется собственный текст автора, из него исключаются оформленные цитаты. Ошибка фильтра или Telegram и занятые восемь мест для одновременных проверок приостанавливают решение о бане.
-
-Бот проверяет, работает ли процесс TG-Spam, каждые 5 секунд. Если тот
-завершился, бот запускает его заново и загружает действующие примеры.
-После неудачного запуска следующая попытка состоится через 30 секунд.
-До готовности фильтра автобаны приостановлены. Пропущенные сообщения
-повторно не проверяются. Редакторы могут продолжать работу в личке.
-
-Примеры типовых рассылок и обычных реплик TUSIM находятся в [config/antispam](../config/antispam). Это текстовые файлы, по одному образцу на строку. Изменения загружаются при следующем запуске. [Исходный код проверенного выпуска TG-Spam](https://github.com/umputun/tg-spam/tree/e398bf29efdaa21d76cbbd39a2f880a61137595d)
-
-## Обучение антиспама
-
-Команды доступны только владельцу в личке при настроенной группе. Если
-TG-Spam временно недоступен, бот сохраняет подтверждённые примеры в базе
-и повторяет загрузку. Редакторы и модераторы не могут менять примеры.
-
-1. До удаления сообщения скопируйте его текст. Бот не получает текст из
-   ручного бана и не обучается на собственных блокировках.
-2. Отправьте `/spam` и вставьте текст следующим сообщением. Можно сразу
-   отправить `/spam текст рассылки`. Для обычного сообщения используйте
-   `/ham`. Вставляйте текст без пересылки, от 25 до 4096 символов.
-3. Проверьте метку и нажмите **Подтвердить** или **Отмена**. На каждый
-   шаг есть 5 минут. Изменения применяются к будущим проверкам.
-4. Чтобы исправить метку, отправьте тот же текст с другой командой.
-   Для удаления используйте `/forget` и тот же текст. Прежние баны
-   снимаются отдельно через `/bans`.
-
-Бот сохраняет подтверждённый текст в локальной SQLite на **15 дней**.
-Регистр и повторные пробелы не важны. Дубли не продлевают срок и не
-усиливают метку. Смена метки начинает новый срок. При запуске, изменении
-и истечении срока бот заново обучает TG-Spam на действующих примерах
-только для этого бота и группы. Пока фильтр перезагружается, автобаны
-приостановлены. Если бот выключен, очистка произойдёт при запуске.
-
-`/spam` помогает узнавать похожие рассылки. Обучение само по себе не приводит к бану.
-Полная перефразировка может пройти. `/ham` обучает классификатор на обычном
-тексте и защищает его точные повторы на срок действия метки.
-
-## Разбор автобанов в личке
-
-Владелец задаётся через `ALLOWED_TELEGRAM_USER_ID`. Он назначает редакторов и
-модераторов отдельно. Статус администратора в Telegram сам по себе доступа
-к личке бота не даёт. Указывайте числовой Telegram ID из проверенного
-источника. Команды выдачи прав нужно набрать лично.
-
-| Кто | Что доступно |
+| Role | Access |
 | --- | --- |
-| Владелец | Посты, настройка шаблона, обе роли, просмотр и разбор автобанов |
-| Редактор | Создание и правка своих постов в назначенном городе |
-| Модератор | `/help`, `/bans`, `/banstats` и кнопки разбора. `/start` открывает справку |
-| Остальные | Нет доступа к личным командам и кнопкам |
+| Owner | Drafts, shared template, editor and moderator grants, training and ban review |
+| Editor | Their own drafts and the venue directory for their assigned city |
+| Moderator | Help, ban review and statistics when a discussion group is configured |
 
-Обе роли можно назначить одному человеку явно. Команды модерации работают,
-когда указана супергруппа. Только владелец может вызывать `/mod_add ID`,
-`/mod_remove ID` и `/mods`. Список редакторов управляется [отдельно](#редакторы-и-города).
+An account can hold both roles. Use `/editor_add ID City` to grant or update a city for new requests, `/editor_remove ID` to revoke access and `/editors` to list assignments. The owner uses Rostov-on-Don. Venue lookup and saving are city-specific. The template is shared.
 
-- `/bans` открывает очередь собственных автобанов бота. На карточке есть
-  имя, числовой ID, время по Москве и кнопки листания. Проверяйте ID,
-  совпадение имён ничего не гарантирует. Текст сообщения в журнал не пишется.
-- **Оставить бан** закрывает карточку для всех модераторов. Бан остаётся в
-  силе и учитывается в статистике. Если решение нужно пересмотреть после
-  закрытия, используйте управление участниками в Telegram.
-- **Разбанить** запрашивает подтверждение. Бот перепроверяет права и
-  состояние участника. **Отмена** возвращает карточку. Бот снимает только
-  свой подтверждённый бан. Отдельные ограничения администратора сохраняются.
-  Человек может снова вступить в группу самостоятельно. Удалённые сообщения
-  не восстанавливаются. [Правила Telegram для разбана](https://core.telegram.org/bots/api#unbanchatmember)
-- `/banstats` показывает число подтверждённых автобанов, очередь, решения и
-  неопределённые операции. Повторный бан после возвращения считается новым
-  событием. Счётчики отражают историю действий с момента обновления бота.
-  Ручные и старые блокировки не импортируются.
+Use `/mod_add ID`, `/mod_remove ID` and `/mods` to manage review access separately.
+Open `/start` or `/help` to refresh command suggestions. Try `/help spam` to see an example without submitting training data.
 
-После перезапуска заново вызовите `/bans`. При ошибке связи сверьте
-неподтверждённое действие с журналом администраторов Telegram. Повторный
-разбан по старой кнопке заблокирован.
+## Create and edit a draft
 
-## Проверка модели без отправки поста
+1. The owner sends `/setup_template` and forwards a regular channel post. Use a separate ticket line with the Russian link word `здесь` (“here”) and no promo line after it. Check the saved template with `/template`.
+2. Send one poster with a supported event URL, or send the URL immediately after the photo. The bot asks which poster to use if several are waiting. A photo without a caption can also replace a requested image.
+3. Check artist, date, time, venue and address. The bot proposes 19:00 when no time was supplied and asks for clarification on a conflict. For a new venue, confirm an address and explicitly choose whether to save it. Use `/venues` to inspect the directory.
+4. Use **Previous step** to revisit a question. Enter corrections as ordinary messages. If more than one open question fits, choose the intended poster. A pending selection expires after 15 minutes or a restart.
+5. Confirm the facts. Use **New text** to regenerate only the description or **Edit** to revise the full caption. Keep the ticket link distinguishable from the fixed footer links.
+6. Select **Verified** on the preview to keep. The bot removes its controls and cleans up the recorded workflow messages. The selected post stays in private chat for the editor to use.
 
-В PowerShell из папки проекта запустите диагностику.
+### Rescheduling and promotions
 
-```powershell
-.\.venv\Scripts\python.exe -m app.diagnostics --live
-```
+Use **Reschedule** to enter the previous date when the active date is already correct. To change the current date, use the Russian input form `на 8 июня`. For an explicit pair, use `с 5 мая на 8 июня 20:00`. Confirm the new time if the old one belonged to a different session. The old date appears struck through. Removing the reschedule leaves the current date in place.
 
-Команда расходует лимит настроенного провайдера. Она проверяет JSON, передачу
-тестового изображения и сборку подписи с сохранённым шаблоном. Диагностика не
-отправляет сообщения в Telegram и не создаёт тестовые черновики в базе.
-Успешный результат — `LIVE_SMOKE_OK`.
+Choose **Promo code** to select TUSIM or enter a case-sensitive custom code. Both settings belong to one poster and survive regeneration. Remove the code if the discount no longer applies.
+
+### Source and recovery commands
+
+QTickets may retry a temporary connection or read error once within a shared 12-second window. A split link needs explicit approval before use. If the artist is missing, retry the lookup, supply another URL or enter the artist manually.
+
+| Command | When to use it |
+| --- | --- |
+| `/retry_request` | Restore a request card after a delivery failure |
+| `/retry_preview` | Resume a saved generation or delivery attempt |
+| `/retry_verification` | Finish verification when Telegram did not confirm the action |
+| `/retry_delete` | Continue interrupted draft cleanup |
+
+Cancelling a new request stops work on that poster. Cancelling an edit, image replacement or regeneration keeps the existing draft. Cancelling an input chooser discards only the pending message. Use **Cancel · delete draft** to discard a saved draft. Unsaved dialogues and queued operations live in memory.
+
+## Discussion moderation
+
+Moderation is disabled unless `ANTISPAM_CHAT_ID` identifies a supergroup. Test with a separate bot and group first. [Telegram bans](https://core.telegram.org/bots/api#banchatmember) in supergroups can remove a member's earlier messages. Unbanning cannot restore them.
+
+- **Deletion without a ban.** Four or more Han ideographs in a message or caption trigger a deletion request, including edits. This channel-specific rule can affect legitimate text. It runs even during classifier downtime, skips automatic channel posts and the bot itself, and does not train the filter.
+- **Bans.** The bot checks current member status, local classification, contextual rules and repeated advertisements. It exempts the owner and administrators from automatic bans. A classifier outage pauses bans. Private editing remains available.
+- **Optional scoring.** Linux can run a separate [RuBERT worker](../deploy/RUBERT.md). [External review](../deploy/README.md#optional-luna-review) sends selected text to the provider and has a separate quota.
+
+On Windows x64, install the pinned classifier with `python -m app.services.antispam_assets`. The installer verifies the release and dictionary checksums. Grant ban and message deletion rights in the selected discussion group. Set its negative numeric ID and restart the bot. For Linux x86-64 use the [systemd guide](../deploy/README.md).
+
+The local process listens on loopback with a temporary password. The bot checks it every five seconds and retries failed starts after 30 seconds. Missed messages are not replayed. [Seed samples](../config/antispam) load on startup. See the [pinned TG-Spam source](https://github.com/umputun/tg-spam/tree/e398bf29efdaa21d76cbbd39a2f880a61137595d).
+
+### Owner feedback
+
+Only the owner can train the local filter in private chat. Copy 25–4096 characters of text and send it with or after `/spam` or `/ham`. Confirm the label within five minutes. Use `/forget` to remove it early. The bot cannot recover text from a manual ban.
+
+SQLite keeps confirmed text for 15 days. Duplicate submissions ignore case and repeated spaces and do not renew the deadline. Changing the label starts a new period. Active examples reload on startup, changes and expiration. Bans pause during reload. A ham label protects exact normalized repeats while active. Training never reverses earlier sanctions.
+
+### Review decisions
+
+Open `/bans` to review this bot's recorded bans. Verify the numeric ID, display name and Moscow timestamp. The journal excludes message bodies. **Keep ban** closes the case for all reviewers. **Unban** requires confirmation and a fresh permission and membership check. [Unbanning](https://core.telegram.org/bots/api#unbanchatmember) lets the user rejoin.
+
+Use `/banstats` to see confirmations, unresolved operations and explicit deletion receipts. Manual and historical bans are outside the queue. Reopen `/bans` after a restart. If a response was lost, check the Telegram administrator log before acting again.
+
+## Live model diagnostic
+
+Run `python -m app.diagnostics --live` only when you intend to use provider quota. It checks a synthetic poster, structured output and caption formatting without sending a Telegram message or saving a test draft. Success ends with `LIVE_SMOKE_OK`.

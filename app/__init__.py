@@ -1,1 +1,1 @@
-"""TUSIM Post Generator application package."""
+"""TUSIM Postmaker application package."""

@@ -1,78 +1,74 @@
-# ТУСИМ · редактор афиши в Telegram
+# TUSIM Postmaker
 
-Редактор присылает афишу и ссылку на билеты. Бот собирает факты со страницы события, уточняет спорные детали и возвращает готовый черновик в личный чат. Решение о публикации остаётся за человеком. Доступ к каналу боту не нужен.
+A Telegram bot that turns an event poster and a ticket link into a draft an editor can verify. Python extracts the facts, an LLM writes a short description, and the editor chooses the final version in a private chat.
 
-**Python 3.12** · aiogram 3 · asyncio · SQLite · Pydantic 2 · Windows и Linux
+**AI Engineering** · **Python Backend** · Python 3.12 · aiogram 3 · asyncio · Pydantic 2 · SQLite
 
-![Вымышленный концерт «Синий шум». Из ссылки бот получает дату, местное время и площадку. Редактор проверяет их и получает черновик с двумя ссылками на билеты.](docs/workflow.svg)
+![A fictional Blue Noise concert goes from a poster and a QTickets link through fact checking to a formatted Telegram draft.](docs/workflow.svg)
 
-[Запуск демо](#демо-без-ключей) · [Как менялся проект](#как-менялся-проект) · [Руководство редактора](docs/guide.md) · [Устройство бота](memory/ARCHITECTURE.md)
+*Illustrated workflow in English. The bot serves Russian-speaking editors and generates Russian copy. It never publishes or schedules posts.*
 
-## Демо без ключей
+[Offline demo](#offline-demo) · [AI engineering](#ai-engineering) · [Backend](#backend) · [Development history](docs/history.md) · [Operator guide](docs/guide.md)
 
-Из корня проекта в окружении Python 3.12 выполните две команды.
+## Offline demo
+
+Start in the repository root with an activated Python 3.12 virtual environment.
 
 ```sh
 python -m pip install -r requirements.txt
 python -m demo
 ```
 
-[Демо](demo.py) разбирает локальную страницу вымышленного концерта в формате QTickets. Начало в 16:30 UTC превращается в 19:30 по времени Ростова-на-Дону. В терминале появятся карточка проверки, черновик и разметка ссылок. В [тесте демо](tests/test_demo.py) редактор меняет время на 20:15. Эта правка сохраняется, даже если на странице указано другое время.
+The [demo](demo.py) reads a fictional QTickets listing, converts **16:30 UTC to 19:30 in Rostov-on-Don**, and prints the confirmation card, draft and Telegram entities. The [companion test](tests/test_demo.py) supplies an editor correction of 20:15 and checks that it survives the entire pipeline.
 
-Парсер, временная база SQLite, проверка описания и сборщик подписи те же, что в боте. Подтверждение редактора и ответ модели заданы заранее. После установки зависимостей демонстрация работает без сети, `.env` и аккаунта Telegram.
+The demo runs the real parser, fact reconciliation, SQLite storage, response validation and caption builder. It simulates confirmation and uses a fixed model response. After installation it needs no network, credentials or Telegram account.
 
-## Что происходит с одной афишей
+## AI engineering
 
-1. **Бот проверяет источник.** Поддерживаются QTickets, Яндекс Афиша, Афиша.ру и виджет одного события Ticketscloud. Если на странице несколько сеансов, время и адрес должны относиться к одному и тому же выступлению.
-2. **Редактор подтверждает факты.** У каждого редактора свой город и справочник площадок. Можно уточнить адрес, отметить перенос или добавить промокод. Введённое вручную время имеет приоритет. Если время отсутствует, бот предлагает 19:00. При неоднозначности он переспрашивает.
-3. **Модель пишет описание.** Бот проверяет структуру ответа и длину русского описания от 20 до 50 слов. Если модель повторяет время или дату, у неё есть ещё одна попытка. Python собирает пост, сохраняет исходную ссылку в заголовке и слове «здесь» и пересчитывает позиции эмодзи в единицах UTF-16.
-4. **Редактор выбирает версию.** Кнопка «Проверено» оставляет выбранный вариант без кнопок и запускает очистку только связанных с этой афишей сообщений.
+The model has a narrow job. It can change the prose while the ticket URL, schedule and rich footer stay under application control.
 
-### Если Telegram не принял черновик
+| Decision | Implementation |
+| --- | --- |
+| Which facts belong together? | [Provider adapters](app/services/source_events.py) reconcile duplicate listings by date, local time and venue. The [merge logic](app/services/event_enrichment.py) gives editor corrections priority and flags conflicting times for confirmation. |
+| What can a model return? | Two adapters implement [AgentClient](app/agent/client.py). A [Pydantic schema](app/agent/schemas.py) requires all five response fields and rejects extra ones. Descriptions must contain 20–50 words, with no URLs or promo codes. |
+| How does a bad response recover? | Both adapters reject repeated event dates and times. The [API adapter](app/agent/aikeys_client.py) retries once with a specific correction, including the measured word count for a length error. |
+| What stays fixed when copy changes? | [PostBuilder](app/services/post_builder.py) applies the exact ticket URL to the heading and ticket link. It moves footer entities using [UTF-16 offsets](app/services/entities.py), preserving links and custom emoji. |
 
-Перед отправкой бот сохраняет в SQLite текст и его разметку. Через `/retry_preview` можно повторить доставку сохранённого варианта без нового запроса к модели. [Тест этого сценария](tests/test_draft_handlers.py) отключает доставку, переоткрывает базу и имитирует два одновременных нажатия. Пока редактор только отвечает на вопросы, состояние диалога хранится в памяти и после перезапуска может потребоваться повторный ввод.
+Supported sources include QTickets, Yandex Afisha, Afisha.ru and single-event Ticketscloud widgets. A failed lookup falls back to questions for the editor.
 
-## Как менялся проект
+## Backend
 
-| Этап | Что появилось | Изменения |
-| --- | --- | --- |
-| Работа с афишами | Два новых источника, отмена заявки, переносы, промокоды и восстановление загрузки QTickets | [#1](https://github.com/razumovskiss/tusim-postmaker/pull/1) · [#3](https://github.com/razumovskiss/tusim-postmaker/pull/3) |
-| Группа обсуждений | Локальный антиспам, отдельная роль модератора, разбор банов и обучение по примерам владельца | [#2](https://github.com/razumovskiss/tusim-postmaker/pull/2) · [#4](https://github.com/razumovskiss/tusim-postmaker/pull/4) · [#5](https://github.com/razumovskiss/tusim-postmaker/pull/5) |
-| Запуск и навигация | Linux и systemd, восстановление фильтра, команды по ролям и возврат на предыдущий шаг | [#6](https://github.com/razumovskiss/tusim-postmaker/pull/6) · [#7](https://github.com/razumovskiss/tusim-postmaker/pull/7) · [#8](https://github.com/razumovskiss/tusim-postmaker/pull/8) |
-| Разбор рекламы | Признаки объявлений о подработке, обработка переносов строк и диагностика решений | [#9](https://github.com/razumovskiss/tusim-postmaker/pull/9) · [#10](https://github.com/razumovskiss/tusim-postmaker/pull/10) |
-| Сложные случаи | Локальный RuBERT, ограниченная проверка через Luna, выявление повторов и отдельный учёт удалений | [#11](https://github.com/razumovskiss/tusim-postmaker/pull/11) · [#12](https://github.com/razumovskiss/tusim-postmaker/pull/12) · [#13](https://github.com/razumovskiss/tusim-postmaker/pull/13) |
+**What happens if Telegram rejects a draft after generation?** The bot saves the prepared caption and its entities to SQLite before delivery. The editor can retry from that snapshot without another model request.
 
-## Свой бот
+A [regression test](tests/test_draft_handlers.py) interrupts delivery, reopens SQLite, makes the original template unavailable and simulates two simultaneous retry clicks. It checks that the same caption and entities reach Telegram and that the model ran only once.
 
-Сначала создайте отдельное виртуальное окружение и установите зависимости. Например, в PowerShell на Windows выполните следующие команды.
+- **Concurrency.** Each poster has independent dialogue state. Draft locks coordinate edits and verification. A process-local queue serializes generation.
+- **Recovery.** [SQLite](app/db/database.py) tracks prepared previews and verification progress. Unfinished conversations and waiting jobs can require resubmission after a restart.
+- **Access.** The owner assigns editors to cities and grants moderation rights separately. Verification cleans up only the messages recorded for that draft.
 
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-if (-not (Test-Path -LiteralPath .env)) { Copy-Item -LiteralPath .env.example -Destination .env }
-```
+### Optional discussion moderation
 
-1. Команда выше создаёт `.env` из [шаблона](.env.example), если файла ещё нет. Укажите `TELEGRAM_BOT_TOKEN` от BotFather и числовой Telegram ID владельца в `ALLOWED_TELEGRAM_USER_ID`.
-2. По умолчанию нужен `AIKEYS_API_KEY` для API Keys For You с доступом к модели из `AIKEYS_MODEL`. Другой вариант — `AGENT_PROVIDER=codex` с настроенным Codex CLI. При создании черновика выбранная модель получает изображение и данные события. Запросы могут расходовать платную квоту.
-3. Запустите `.\start.bat` или `python -m app.main` в активированном окружении. Используйте один процесс на токен.
-4. В личном чате с ботом отправьте `/setup_template` и перешлите образец поста без промокода. Бот сохранит оформление нижнего блока, ссылки и пользовательские эмодзи. Чтобы назначить редактора, используйте `/editor_add ID Город`.
-5. Отправьте одно фото с билетной ссылкой. Ссылку также можно прислать следующим сообщением.
+One configured supergroup can use local TG-Spam, owner feedback and an optional Linux RuBERT worker. A separate opt-in model review has a persistent daily quota. [The ban journal](app/db/ban_journal.py) separates confirmed bans from message deletion receipts.
 
-**Модерация выключена по умолчанию.** Указание `ANTISPAM_CHAT_ID` включает реальные удаления и блокировки в выбранной группе. До включения прочитайте [правила модерации](docs/guide.md#автобан-в-группе-обсуждений), включая специальное правило удаления сообщений с четырьмя и более иероглифами Han.
+Moderation is off by default. Enabling it allows real sanctions. Read the [group-specific deletion rule](docs/guide.md#discussion-moderation) before connecting a group.
 
-Токены, базу, реальные афиши, тексты для примеров и журналы храните локально. Для обновления используйте инструкции для [Windows](PRODUCTION.md) или [Ubuntu](deploy/README.md).
+## Run your own bot
 
-## Проверка и разработка
+1. Install the dependencies as shown above. Copy [`.env.example`](.env.example) to `.env` in a new installation. Keep existing settings when upgrading.
+2. Set `TELEGRAM_BOT_TOKEN` and the owner's numeric `ALLOWED_TELEGRAM_USER_ID`. Leave `ANTISPAM_CHAT_ID` unset for editorial work.
+3. Set `AIKEYS_API_KEY` for the default API Keys For You provider, or select `AGENT_PROVIDER=codex` with a configured Codex CLI. The selected provider receives the poster and editorial prompt. Requests can incur charges.
+4. Run `python -m app.main` in the active environment or use `start.bat` on Windows. Run only one poller per token.
+5. In private chat, send `/setup_template` and forward a regular post without a promo line. Send one poster with its ticket link to start a draft.
+
+[Editor and moderator commands](docs/guide.md) · [Windows setup](PRODUCTION.md) · [Ubuntu and systemd](deploy/README.md) · [Architecture](memory/ARCHITECTURE.md)
+
+## Tests and history
 
 ```sh
 python -m pip check
 python -m pytest -q -rs -p no:cacheprovider
 ```
 
-[GitHub Actions](.github/workflows/tests.yml) настроен на запуск демо и тестов на Windows и Ubuntu без секретов. Тесты с реальным процессом TG-Spam требуют отдельно установленных файлов классификатора. [Как запустить их локально](memory/TESTING.md).
+[GitHub Actions](.github/workflows/tests.yml) is configured for Windows and Ubuntu. The default suite uses simulated Telegram and model calls. [Process integration tests](memory/TESTING.md) require the pinned TG-Spam files.
 
-- [Разбор страниц](app/services/source_events.py) и [приоритет фактов](app/services/event_enrichment.py)
-- [Интерфейс моделей](app/agent/client.py) и [контракт ответа](app/agent/schemas.py)
-- [Сборка подписи](app/services/post_builder.py) и [разметка Telegram](app/services/entities.py)
-- [Хранение черновиков](app/db/database.py) и [сценарии восстановления](tests/test_draft_verification.py)
-- [Решения по архитектуре](memory/DECISIONS.md) и [порядок работы с проектом](AGENTS.md)
+The [development timeline](docs/history.md) follows 13 merges from the original private project. The imported Git history preserves their order, dates and code changes. The original pull request conversations remain private.

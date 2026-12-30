@@ -1,8 +1,9 @@
-# Примеры стиля
+# Style samples
 
-Файлы `.txt` в этом каталоге могут попасть в запрос к выбранной модели.
-Добавляйте только разрешённые для такой обработки примеры. Удалите личные
-данные, ссылки и контакты. Git игнорирует локальные примеры.
+The selected model may receive text from local `.txt` files in this directory.
+Use only material you are allowed to share with that provider. Remove personal
+information, links and contact details first. Git ignores local samples.
 
-Для проверки без модели запустите `python -m demo` из корня проекта.
-Демонстрация использует вымышленное событие и не читает эти файлы.
+Examples guide tone and rhythm. Their facts must never enter a new event draft.
+Run `python -m demo` from the repository root for an offline example that
+uses fictional data and ignores these files.

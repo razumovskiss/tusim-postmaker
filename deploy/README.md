@@ -1,53 +1,31 @@
-# TUSIM на Ubuntu 24.04 x86-64
+# TUSIM Postmaker on Ubuntu 24.04 x86-64
 
-Бот запускается через systemd и получает обновления через Telegram long polling. Публичный
-веб-сервер для бота не нужен. Локальный TG-Spam слушает только 127.0.0.1
-на временном порту. Служба использует отдельного пользователя `tusimbot`
-без интерактивного входа. На VPS не запускайте параллельно `python -m app.main`.
+The bot uses systemd and Telegram long polling. It runs under a dedicated non-interactive `tusimbot` user. TG-Spam listens on a temporary loopback port. Run a single polling process for each bot token.
 
-## Где что лежит
+## Files and ownership
 
-| Путь | Назначение |
+| Path | Purpose |
 | --- | --- |
-| `/opt/tusim/current` | Ссылка на выбранную сборку в `/opt/tusim/releases/` |
-| `/opt/tusim/venv` | Отдельный Python 3.12 и зависимости |
-| `/opt/tusim/download` | Архив сборки, контрольные суммы, версии пакетов и результаты проверки |
-| `/etc/tusim/bot.env` | Секреты и параметры службы, доступ только root, режим 0600 |
-| `/var/lib/tusim` | Постоянные данные SQLite, шаблон, афиши и файлы TG-Spam |
-| `/var/log/tusim` | Локальный журнал приложения |
-| `/etc/systemd/system/tusim.service` | Копия [описания службы](tusim.service) |
+| `/opt/tusim/current` | Symlink to the selected release under `/opt/tusim/releases/` |
+| `/opt/tusim/venv` | Python 3.12 environment |
+| `/opt/tusim/download` | Release archive, checksums and verification records |
+| `/etc/tusim/bot.env` | Root-owned environment file with mode 0600 |
+| `/var/lib/tusim` | Persistent database, template, posters and classifier files |
+| `/var/log/tusim` | Application logs |
+| `/etc/systemd/system/tusim.service` | Installed [service unit](tusim.service) |
 
-В сборке `data` указывает на `/var/lib/tusim`, `logs` на `/var/log/tusim`.
-Обе папки закрыты для остальных пользователей. Обновляйте код и зависимости
-отдельно от данных. Для другого токена с другой идентичностью бота
-используйте отдельную базу, чтобы не применять прежние права, идентификаторы
-файлов и сообщения к новому боту.
+Keep the release and environment readable and executable by the service with writes limited to its state and logs. A different bot identity needs its own database to avoid inheriting grants, file IDs and message references.
 
-## Первый запуск
+## Installation
 
-1. Создайте системного пользователя и группу `tusimbot` без входа в систему.
-   Подготовьте релиз и виртуальное окружение Python 3.12 по путям из таблицы.
-   Установите зависимости из `requirements.txt`. Код и окружение должны быть
-   доступны службе только для чтения и запуска.
-2. Создайте `/var/lib/tusim` и `/var/log/tusim` с владельцем `tusimbot:tusimbot`
-   и правами `0700`. В каталоге релиза направьте ссылки `data` и `logs`
-   на эти каталоги. Для тестов используйте отдельную копию с временными данными.
-3. В `/etc/tusim/bot.env` задайте `TELEGRAM_BOT_TOKEN`, `ALLOWED_TELEGRAM_USER_ID`
-   и `AIKEYS_API_KEY`. Храните файл у root с правами `0600`. Для первого
-   запуска без автобанов оставьте `ANTISPAM_CHAT_ID` незаданным.
-4. Для модерации установите проверенные файлы TG-Spam из каталога релиза.
-   Понадобится доступ к GitHub. Загрузка и проверка контрольных сумм выполняются
-   командой `sudo -u tusimbot /opt/tusim/venv/bin/python -B -m app.services.antispam_assets`.
-   Для проверки порта службе нужен доступ к `/proc` своего дочернего процесса.
-   Во временном каталоге системы должен быть разрешён запуск программ.
-5. Скопируйте [tusim.service](tusim.service) в `/etc/systemd/system/`.
-   Выполните `systemctl daemon-reload` и `systemctl enable --now tusim` от root.
-   Проверьте запуск по журналу. Настройте шаблон в личке через `/setup_template`.
-6. Для автобанов проверьте, что бот назначен администратором нужной супергруппы
-   с правами блокировки и удаления сообщений. Укажите её числовой ID в `ANTISPAM_CHAT_ID`, перезапустите
-   службу и проверьте в журнале `Group moderation ready`.
+1. Create the `tusimbot` system user and group. Install the release and Python environment at the paths above. Install packages from `requirements.txt`.
+2. Give `tusimbot` ownership of both state and log directories with mode 0700. In each release point `data` and `logs` to those directories. Test in an isolated checkout with temporary data.
+3. Set `TELEGRAM_BOT_TOKEN`, `ALLOWED_TELEGRAM_USER_ID` and `AIKEYS_API_KEY` in the private environment file. Omit `ANTISPAM_CHAT_ID` for the first editorial launch.
+4. For moderation, run `sudo -u tusimbot /opt/tusim/venv/bin/python -B -m app.services.antispam_assets` from the release directory. Installation needs GitHub access. The service must be able to inspect its child process under `/proc` and execute files in its temporary directory.
+5. Install the service unit. Run `systemctl daemon-reload` and `systemctl enable --now tusim` as root. Inspect the journal and capture the footer through `/setup_template`.
+6. Before enabling moderation, read the [group rules](../docs/guide.md#discussion-moderation). Grant ban and deletion rights in a test supergroup, set its numeric ID in `ANTISPAM_CHAT_ID`, restart and verify `Group moderation ready`.
 
-## Управление
+## Operations
 
 ```sh
 systemctl is-enabled tusim
@@ -55,53 +33,22 @@ systemctl is-active tusim
 systemctl show tusim -p MainPID -p NRestarts -p MemoryCurrent
 ```
 
-Команда `systemctl stop tusim` останавливает бота целиком.
-Чтобы оставить постмейкер и приостановить антиспам, уберите строку
-`ANTISPAM_CHAT_ID` из файла окружения и выполните `systemctl restart tusim`.
-При экстренной остановке санкций также отзовите права блокировки и удаления в группе.
-Отключение антиспама не отменяет предыдущие баны.
+Use `systemctl stop tusim` to stop the bot. To keep editing available while disabling moderation, remove the group ID and restart. In an emergency, revoke ban and deletion permissions too. Existing restrictions remain in effect.
 
-### Дополнительная проверка через Luna
+## Optional Luna review
 
-Локальная [служба RuBERT](RUBERT.md) работает без внешнего API.
-Для платной проверки спорных сообщений задайте
-`ANTISPAM_LUNA_ENABLED=true` в окружении службы tusim и перезапустите её.
-По умолчанию эта функция выключена. Используется ключ `AIKEYS_API_KEY`
-и модель `gpt-6-luna` через API Keys For You. Для отключения уберите
-переменную из окружения и перезапустите tusim. Если использовали drop-in
-systemd, после его изменения выполните `systemctl daemon-reload`.
+The [local RuBERT worker](RUBERT.md) runs without an external API. To enable paid review of ambiguous messages, set `ANTISPAM_LUNA_ENABLED=true` and restart the service. This uses `AIKEYS_API_KEY` and `gpt-6-luna` through API Keys For You. Remove the setting to disable it. Reload systemd after editing a drop-in.
 
-Провайдер получает только текст кандидата без метаданных Telegram.
-Перед запросом бот заменяет распознанные ссылки, телефоны, адреса
-электронной почты и ники. Имена в свободном тексте и нестандартно
-записанные контакты могут остаться. Учитывайте это при включении.
+The provider receives candidate text without Telegram metadata. The bot masks recognized links, phone numbers, emails and handles. Names and unusual contact formats can remain. Consider that exposure before enabling review.
 
-Бот резервирует до 100 запросов в сутки на бота по московскому времени
-в таблице `luna_usage`. Лимит сохраняется при перезапуске и учитывает
-ошибки. До двух запросов могут выполняться одновременно. При таймауте,
-неверном ответе или исчерпании лимита внешняя проверка пропускается.
-Локальные проверки продолжают работать. В `/banstats` показаны обращения,
-положительные ответы Luna, ошибки и пропуски с запуска. Положительный
-ответ сам по себе ещё не означает, что Telegram подтвердил бан.
+The `luna_usage` table reserves up to 100 calls per bot per Moscow calendar day, including failures. At most two requests run concurrently. Timeouts, invalid responses and exhausted budgets skip external review. Local checks remain available. Use `/banstats` to inspect calls and results since startup. A model verdict alone cannot confirm a Telegram ban.
 
-Для смены ключа или токена редактируйте файл окружения под root без
-вывода значения в терминал, затем перезапустите службу. Не передавайте
-секреты аргументами команд, не публикуйте содержимое журналов и настроек.
+Rotate credentials by editing the environment file as root and restarting the service. Keep values out of command arguments, logs and support tickets.
 
-## Проверка обновления
+## Upgrade and rollback
 
-1. Сохраните закрытую резервную копию данных и окружения. Проверяйте
-   совместимость схемы SQLite перед откатом. Ограничивайте срок хранения
-   копий с текстом обучающих примеров.
-2. Соберите новую папку релиза с `app`, `config`, `requirements.txt`,
-   `tests` и `pytest.ini`. Не размещайте в ней рабочие секреты.
-   Сверьте архив с составом проверенного исходного кода. Для новой версии
-   TG-Spam проверьте контрольные суммы исполняемого файла и словарей.
-3. Проверьте релиз на временных данных с локальным классификатором.
-   Тесты должны работать как `tusimbot` без чтения рабочего файла окружения.
-4. После остановки службы переключите `current` и запустите `systemctl start tusim`.
-   Перед возвратом к старой версии остановите новую. Не запускайте две копии.
-5. Убедитесь, что в новом запуске есть `Group moderation ready` при включённой
-   модерации и `TUSIM bot startup`, после чего начинается polling без ошибок.
-   Перепроверьте права бота в группе через Telegram. Для проверки фильтра
-   используйте вымышленные сообщения в изолированных тестах.
+1. Back up the data and settings privately. Check database compatibility before rollback and limit retention of backups containing training examples.
+2. Prepare a clean release with `app`, `config`, `requirements.txt`, `tests` and `pytest.ini`. Include `demo.py` for the offline tests. Verify the source revision and pinned classifier checksums.
+3. Test as the service user with isolated data and no production environment file.
+4. Stop the service, switch `current` to the new release and start it. Restart the optional worker separately when its code changes.
+5. Confirm startup and polling, moderation readiness if configured, group permissions and synthetic test results. Keep the previous release available until verification finishes.

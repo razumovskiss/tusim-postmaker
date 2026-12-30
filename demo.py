@@ -80,11 +80,11 @@ async def build_demo(editor_time: str | None = None) -> tuple[str, BuiltPost]:
 
 async def main() -> None:
     card, post = await build_demo()
-    print("1 / Карточка проверки\n")
+    print("1 / Fact check (Russian editor view)\n")
     print(card)
-    print("\n2 / Черновик с заранее подготовленным описанием\n")
+    print("\n2 / Telegram draft with a fixed Russian description\n")
     print(post.text)
-    print("\n3 / Ссылки и разметка Telegram\n")
+    print("\n3 / Ticket links and UTF-16 entity lengths\n")
     for entity in post.entities:
         if entity.type in {"text_link", "custom_emoji"}:
             print(entity.extract_from(post.text), "→", entity.url or "custom_emoji", f"({entity.length} UTF-16)")
