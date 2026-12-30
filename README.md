@@ -6,7 +6,7 @@
 
 We use this Telegram bot to draft concert announcements for TUSIM in Rostov-on-Don. An editor sends a poster and a ticket link, checks the event details and gets a Russian-language draft back in the same chat. The editor decides what to publish.
 
-![A Travis Scott poster and ticket link become an editable fact card and a Telegram draft.](docs/workflow.svg)
+![A Travis Scott poster and ticket link become an editable fact card and a formatted post.](docs/workflow.svg)
 
 ## Try the example
 
@@ -19,7 +19,7 @@ python -m demo
 
 The [demo](demo.py) parses a Travis Scott listing from local HTML. It extracts the date, time and venue, saves a draft in a temporary SQLite database and prints the caption with its Telegram links.
 
-The description is fixed so you can run this offline without API keys. The [test](tests/test_demo.py) also checks what happens when the editor changes the time to 20:15. Both the confirmation card and the finished draft must show the correction.
+The description is fixed so you can run this offline without API keys.
 
 ## What the model writes
 
@@ -32,8 +32,6 @@ The model writes 20–50 words of Russian copy. It receives the poster and confi
 ## When Telegram fails mid-draft
 
 Before sending a preview, the bot saves the caption and its formatting in [SQLite](app/db/database.py). If delivery fails, the editor can use `/retry_preview` to send that version again without paying for another generation.
-
-One [regression test](tests/test_draft_handlers.py) interrupts delivery, reopens the database, makes the old template unavailable and simulates two simultaneous retry clicks. It checks that Telegram receives the saved caption and that the model ran only once.
 
 The backend uses aiogram 3 and asyncio. Each poster has its own conversation state. Draft locks coordinate edits and verification. Generation runs one request at a time. Saved previews survive restarts, while unfinished conversations and queued jobs may need to be submitted again.
 
@@ -48,14 +46,5 @@ The backend uses aiogram 3 and asyncio. Each poster has its own conversation sta
 The owner assigns editors to cities and grants moderation access separately. Optional discussion moderation uses local TG-Spam, owner feedback and, on Linux, an optional RuBERT worker. External review has a daily quota. Read the [deletion and ban rules](docs/guide.md#discussion-moderation) before enabling it.
 
 [Operator guide](docs/guide.md) · [Windows setup](PRODUCTION.md) · [Ubuntu service](deploy/README.md)
-
-## Tests
-
-```sh
-python -m pip check
-python -m pytest -q -rs -p no:cacheprovider
-```
-
-[GitHub Actions](.github/workflows/tests.yml) is configured for Windows and Ubuntu. Tests simulate Telegram and model calls. The [classifier integration tests](memory/TESTING.md) require the pinned TG-Spam files.
 
 [Architecture](memory/ARCHITECTURE.md) · [Development history across 13 merges](docs/history.md)

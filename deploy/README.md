@@ -48,7 +48,7 @@ Rotate credentials by editing the environment file as root and restarting the se
 ## Upgrade and rollback
 
 1. Back up the data and settings privately. Check database compatibility before rollback and limit retention of backups containing training examples.
-2. Prepare a clean release with `app`, `config`, `requirements.txt`, `tests` and `pytest.ini`. Include `demo.py` for the offline tests. Verify the source revision and pinned classifier checksums.
+2. Prepare a clean release with `app`, `config` and `requirements.txt`. Include `demo.py` to run the offline example. Verify the source revision and pinned classifier checksums.
 3. Test as the service user with isolated data and no production environment file.
 4. Stop the service, switch `current` to the new release and start it. Restart the optional worker separately when its code changes.
 5. Confirm startup and polling, moderation readiness if configured, group permissions and synthetic test results. Keep the previous release available until verification finishes.
