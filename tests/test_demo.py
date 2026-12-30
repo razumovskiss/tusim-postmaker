@@ -16,13 +16,14 @@ async def test_offline_demo_preserves_editor_facts_links_and_emoji(monkeypatch, 
         scoped.setattr(socket.socket, "connect", offline)
         scoped.chdir(tmp_path)
         card, post = await build_demo(editor_time)
+    assert "Travis Scott" in card
     assert f"Время: {expected}" in card
     assert f"Время: {expected}" in post.text
     assert "Дата: 18 октября" in post.text
     assert "Адрес площадки: ул. Примерная, 8" in post.text
     links = [e for e in post.entities if e.type == "text_link"]
     assert [e.url for e in links] == [URL, URL]
-    assert [e.extract_from(post.text) for e in links] == ["СИНИЙ ШУМ В РОСТОВЕ-НА-ДОНУ!", "здесь"]
+    assert [e.extract_from(post.text) for e in links] == ["TRAVIS SCOTT В РОСТОВЕ-НА-ДОНУ!", "здесь"]
     emoji, = [e for e in post.entities if e.type == "custom_emoji"]
     assert emoji.extract_from(post.text) == "🎸"
     assert emoji.length == 2 and emoji.custom_emoji_id == "42"

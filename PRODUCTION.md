@@ -1,6 +1,6 @@
 # TUSIM Postmaker on Windows x64
 
-Start with the [bot setup](README.md#run-your-own-bot). This guide covers an existing installation and optional group moderation.
+Start with the [bot setup](README.md#running-the-bot). This guide covers an existing installation and optional group moderation.
 
 ## Upgrade a running installation
 

@@ -1,74 +1,59 @@
 # TUSIM Postmaker
 
-A Telegram bot that turns an event poster and a ticket link into a draft an editor can verify. Python extracts the facts, an LLM writes a short description, and the editor chooses the final version in a private chat.
+We use this Telegram bot to draft concert announcements for TUSIM in Rostov-on-Don. An editor sends a poster and a ticket link, checks the event details and gets a Russian-language draft back in the same chat. The editor decides what to publish.
 
-**AI Engineering** · **Python Backend** · Python 3.12 · aiogram 3 · asyncio · Pydantic 2 · SQLite
+[![Telegram](docs/telegram.svg)](https://t.me/tusimrostovnadony)
 
-![A fictional Blue Noise concert goes from a poster and a QTickets link through fact checking to a formatted Telegram draft.](docs/workflow.svg)
+![Fictional Travis Scott concert for the offline demo. The ticket shows 16:30 UTC and 19:30 in Rostov-on-Don.](docs/workflow.svg)
 
-*Illustrated workflow in English. The bot serves Russian-speaking editors and generates Russian copy. It never publishes or schedules posts.*
+## Try the example
 
-[Offline demo](#offline-demo) · [AI engineering](#ai-engineering) · [Backend](#backend) · [Development history](docs/history.md) · [Operator guide](docs/guide.md)
-
-## Offline demo
-
-Start in the repository root with an activated Python 3.12 virtual environment.
+With Python 3.12 and a virtual environment active, run these commands from the repository root.
 
 ```sh
 python -m pip install -r requirements.txt
 python -m demo
 ```
 
-The [demo](demo.py) reads a fictional QTickets listing, converts **16:30 UTC to 19:30 in Rostov-on-Don**, and prints the confirmation card, draft and Telegram entities. The [companion test](tests/test_demo.py) supplies an editor correction of 20:15 and checks that it survives the entire pipeline.
+The [demo](demo.py) parses a fictional Travis Scott listing from local HTML. It converts 16:30 UTC to 19:30 in Rostov-on-Don, saves a draft in a temporary SQLite database and prints the caption with its Telegram links.
 
-The demo runs the real parser, fact reconciliation, SQLite storage, response validation and caption builder. It simulates confirmation and uses a fixed model response. After installation it needs no network, credentials or Telegram account.
+The description is fixed so you can run this offline without API keys. The [test](tests/test_demo.py) also checks what happens when the editor changes the time to 20:15. Both the confirmation card and the finished draft must show the correction.
 
-## AI engineering
+## What the model writes
 
-The model has a narrow job. It can change the prose while the ticket URL, schedule and rich footer stay under application control.
+The model writes 20–50 words of Russian copy. It receives the poster and confirmed event details. Python builds the heading, schedule, ticket links and footer.
 
-| Decision | Implementation |
-| --- | --- |
-| Which facts belong together? | [Provider adapters](app/services/source_events.py) reconcile duplicate listings by date, local time and venue. The [merge logic](app/services/event_enrichment.py) gives editor corrections priority and flags conflicting times for confirmation. |
-| What can a model return? | Two adapters implement [AgentClient](app/agent/client.py). A [Pydantic schema](app/agent/schemas.py) requires all five response fields and rejects extra ones. Descriptions must contain 20–50 words, with no URLs or promo codes. |
-| How does a bad response recover? | Both adapters reject repeated event dates and times. The [API adapter](app/agent/aikeys_client.py) retries once with a specific correction, including the measured word count for a length error. |
-| What stays fixed when copy changes? | [PostBuilder](app/services/post_builder.py) applies the exact ticket URL to the heading and ticket link. It moves footer entities using [UTF-16 offsets](app/services/entities.py), preserving links and custom emoji. |
+- [Source adapters](app/services/source_events.py) read QTickets, Yandex Afisha, Afisha.ru and single-event Ticketscloud widgets. If two performances share a title, the bot checks the date, local time and venue before combining their details.
+- [AgentClient](app/agent/client.py) supports an HTTP API and Codex CLI. Both adapters validate the [structured response](app/agent/schemas.py) and reject descriptions that repeat the schedule. The API adapter can retry once with a correction such as the actual word count.
+- [PostBuilder](app/services/post_builder.py) uses the editor’s original ticket URL twice. When the description changes length, it recalculates [UTF-16 offsets](app/services/entities.py) so links and custom emoji stay attached to the right text.
 
-Supported sources include QTickets, Yandex Afisha, Afisha.ru and single-event Ticketscloud widgets. A failed lookup falls back to questions for the editor.
+## When Telegram fails mid-draft
 
-## Backend
+Before sending a preview, the bot saves the caption and its formatting in [SQLite](app/db/database.py). If delivery fails, the editor can use `/retry_preview` to send that version again without paying for another generation.
 
-**What happens if Telegram rejects a draft after generation?** The bot saves the prepared caption and its entities to SQLite before delivery. The editor can retry from that snapshot without another model request.
+One [regression test](tests/test_draft_handlers.py) interrupts delivery, reopens the database, makes the old template unavailable and simulates two simultaneous retry clicks. It checks that Telegram receives the saved caption and that the model ran only once.
 
-A [regression test](tests/test_draft_handlers.py) interrupts delivery, reopens SQLite, makes the original template unavailable and simulates two simultaneous retry clicks. It checks that the same caption and entities reach Telegram and that the model ran only once.
+The backend uses aiogram 3 and asyncio. Each poster has its own conversation state. Draft locks coordinate edits and verification. Generation runs one request at a time. Saved previews survive restarts, while unfinished conversations and queued jobs may need to be submitted again.
 
-- **Concurrency.** Each poster has independent dialogue state. Draft locks coordinate edits and verification. A process-local queue serializes generation.
-- **Recovery.** [SQLite](app/db/database.py) tracks prepared previews and verification progress. Unfinished conversations and waiting jobs can require resubmission after a restart.
-- **Access.** The owner assigns editors to cities and grants moderation rights separately. Verification cleans up only the messages recorded for that draft.
+## Running the bot
 
-### Optional discussion moderation
+1. Install the dependencies above. For a new installation, copy [`.env.example`](.env.example) to `.env`.
+2. Set `TELEGRAM_BOT_TOKEN` and the owner’s numeric `ALLOWED_TELEGRAM_USER_ID`. Leave `ANTISPAM_CHAT_ID` unset for editorial work.
+3. Set `AIKEYS_API_KEY` for API Keys For You, or select `AGENT_PROVIDER=codex` with a configured Codex CLI. Live requests send the poster and prompt to the selected provider and can incur charges.
+4. Run `python -m app.main` or use `start.bat` on Windows. Run one polling process per token.
+5. Send `/setup_template` in private chat and forward a regular post without a promo line. Then send one poster with its ticket link.
 
-One configured supergroup can use local TG-Spam, owner feedback and an optional Linux RuBERT worker. A separate opt-in model review has a persistent daily quota. [The ban journal](app/db/ban_journal.py) separates confirmed bans from message deletion receipts.
+The owner assigns editors to cities and grants moderation access separately. Optional discussion moderation uses local TG-Spam, owner feedback and, on Linux, an optional RuBERT worker. External review has a daily quota. Read the [deletion and ban rules](docs/guide.md#discussion-moderation) before enabling it.
 
-Moderation is off by default. Enabling it allows real sanctions. Read the [group-specific deletion rule](docs/guide.md#discussion-moderation) before connecting a group.
+[Operator guide](docs/guide.md) · [Windows setup](PRODUCTION.md) · [Ubuntu service](deploy/README.md)
 
-## Run your own bot
-
-1. Install the dependencies as shown above. Copy [`.env.example`](.env.example) to `.env` in a new installation. Keep existing settings when upgrading.
-2. Set `TELEGRAM_BOT_TOKEN` and the owner's numeric `ALLOWED_TELEGRAM_USER_ID`. Leave `ANTISPAM_CHAT_ID` unset for editorial work.
-3. Set `AIKEYS_API_KEY` for the default API Keys For You provider, or select `AGENT_PROVIDER=codex` with a configured Codex CLI. The selected provider receives the poster and editorial prompt. Requests can incur charges.
-4. Run `python -m app.main` in the active environment or use `start.bat` on Windows. Run only one poller per token.
-5. In private chat, send `/setup_template` and forward a regular post without a promo line. Send one poster with its ticket link to start a draft.
-
-[Editor and moderator commands](docs/guide.md) · [Windows setup](PRODUCTION.md) · [Ubuntu and systemd](deploy/README.md) · [Architecture](memory/ARCHITECTURE.md)
-
-## Tests and history
+## Tests
 
 ```sh
 python -m pip check
 python -m pytest -q -rs -p no:cacheprovider
 ```
 
-[GitHub Actions](.github/workflows/tests.yml) is configured for Windows and Ubuntu. The default suite uses simulated Telegram and model calls. [Process integration tests](memory/TESTING.md) require the pinned TG-Spam files.
+[GitHub Actions](.github/workflows/tests.yml) is configured for Windows and Ubuntu. Tests simulate Telegram and model calls. The [classifier integration tests](memory/TESTING.md) require the pinned TG-Spam files.
 
-The [development timeline](docs/history.md) follows 13 merges from the original private project. The imported Git history preserves their order, dates and code changes. The original pull request conversations remain private.
+[Architecture](memory/ARCHITECTURE.md) · [Development history across 13 merges](docs/history.md)

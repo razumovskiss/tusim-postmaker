@@ -22,21 +22,20 @@ PAGE = """
 <script type="application/ld+json">
 {
   "@type": "MusicEvent",
-  "name": "Синий шум",
+  "name": "Travis Scott",
   "startDate": "2030-10-18T16:30:00Z",
   "location": {
     "name": "Зал «Орбита»",
     "timeZone": "Europe/Moscow",
     "address": {"addressLocality": "Ростов-на-Дону", "streetAddress": "ул. Примерная, 8"}
   },
-  "description": "По очереди вступают бас, ударные и синтезатор. Финал каждого концерта импровизируют."
+  "description": "Вымышленный пример для демонстрации редактора. Концерт не анонсирован."
 }
 </script>
 """
 COPY = (
-    "Сначала вступает бас, за ним ударные и синтезатор. "
-    "Как закончится концерт, не знают даже сами музыканты. "
-    "Финал трио каждый раз придумывает прямо на сцене!"
+    "Представьте, что вы на концерте Travis Scott. Весь зал подхватывает первую строчку, бас чувствуешь даже на последних рядах. "
+    "А теперь выберите трек, с которого всё начнётся!"
 )
 
 
@@ -80,7 +79,7 @@ async def build_demo(editor_time: str | None = None) -> tuple[str, BuiltPost]:
 
 async def main() -> None:
     card, post = await build_demo()
-    print("1 / Fact check (Russian editor view)\n")
+    print("TUSIM Postmaker | Fictional example. No concert is being announced.\n\n1 / Fact check (Russian editor view)\n")
     print(card)
     print("\n2 / Telegram draft with a fixed Russian description\n")
     print(post.text)

@@ -1,6 +1,6 @@
 # TUSIM Postmaker operator guide
 
-[Setup](../README.md#run-your-own-bot) · [Windows](../PRODUCTION.md) · [Ubuntu](../deploy/README.md)
+[Setup](../README.md#running-the-bot) · [Windows](../PRODUCTION.md) · [Ubuntu](../deploy/README.md)
 
 The bot speaks Russian. This guide translates the button labels and explains the actions behind them.
 
