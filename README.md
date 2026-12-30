@@ -15,7 +15,7 @@ python -m pip install -r requirements.txt
 python -m demo
 ```
 
-The [demo](demo.py) parses a Travis Scott listing from local HTML. It converts 16:30 UTC to 19:30 in Rostov-on-Don, saves a draft in a temporary SQLite database and prints the caption with its Telegram links.
+The [demo](demo.py) parses a Travis Scott listing from local HTML. It extracts the date, time and venue, saves a draft in a temporary SQLite database and prints the caption with its Telegram links.
 
 The description is fixed so you can run this offline without API keys. The [test](tests/test_demo.py) also checks what happens when the editor changes the time to 20:15. Both the confirmation card and the finished draft must show the correction.
 

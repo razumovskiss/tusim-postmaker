@@ -23,11 +23,11 @@ PAGE = """
 {
   "@type": "MusicEvent",
   "name": "Travis Scott",
-  "startDate": "2030-10-18T16:30:00Z",
+  "startDate": "2030-11-11T19:30:00+03:00",
   "location": {
-    "name": "Зал «Орбита»",
+    "name": "Ростов Арена",
     "timeZone": "Europe/Moscow",
-    "address": {"addressLocality": "Ростов-на-Дону", "streetAddress": "ул. Примерная, 8"}
+    "address": {"addressLocality": "Ростов-на-Дону", "streetAddress": "ул. Левобережная, 2Б"}
   },
   "description": "Вымышленный пример для демонстрации редактора. Концерт не анонсирован."
 }

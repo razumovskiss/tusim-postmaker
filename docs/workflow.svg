@@ -30,7 +30,7 @@
     <rect class="progress" width="286" y="62" height="3" rx="1.5" fill="#ff784c"/>
     <g transform="translate(0 86)" clip-path="url(#poster)">
       <rect width="286" height="338" fill="#ff572c"/>
-      <text class="meta" x="17" y="29">18 OCT</text>
+      <text class="meta" x="17" y="29">11 NOV</text>
       <text class="meta" x="269" y="29" text-anchor="end">19:30</text>
       <path d="M17 42H269" stroke="#171714" stroke-width="2"/>
       <g transform="translate(2 0) scale(.88 1)" font-size="73" font-weight="900" letter-spacing="-3">
@@ -45,9 +45,8 @@
       <circle r="12" fill="#ff572c"/>
     </g>
       <g font-size="15" font-weight="bold">
-        <text x="17" y="275">ORBIT</text>
-        <text x="17" y="293">HALL</text>
-        <text x="17" y="319">ROSTOV</text>
+        <text x="17" y="298">ROSTOV</text>
+        <text x="17" y="317">ARENA</text>
       </g>
     </g>
     <rect y="435" width="286" height="48" rx="9" fill="#343431"/>
@@ -66,11 +65,11 @@
     <text x="20" y="123" font-size="20" font-weight="bold">Details from QTickets</text>
     <path d="M20 143h296M20 340h296" stroke="#d4d7d2"/>
     <text class="label" x="20" y="179">Artist</text><text class="value" x="111" y="179">Travis Scott</text>
-    <text class="label" x="20" y="214">Date</text><text class="value" x="111" y="214">18 October</text>
+    <text class="label" x="20" y="214">Date</text><text class="value" x="111" y="214">11 November</text>
     <text class="label" x="20" y="249">Time</text><text class="value" x="111" y="249">19:30</text>
-    <text class="label" x="20" y="284">Venue</text><text class="value" x="111" y="284">Orbit Hall</text>
-    <text class="label" x="20" y="319">Address</text><text class="value" x="111" y="319">8 Example Street</text>
-    <text class="body" x="20" y="377">16:30 UTC → 19:30 in Rostov</text>
+    <text class="label" x="20" y="284">Venue</text><text class="value" x="111" y="284">Rostov Arena</text>
+    <text class="label" x="20" y="319">Address</text><text class="value" x="111" y="319">2B Levoberezhnaya St.</text>
+    <text class="body" x="20" y="377">Check the details before drafting.</text>
     <rect y="435" width="336" height="48" rx="9" fill="#ff784c"/>
     <text class="action" x="168" y="465">Confirm details</text>
   </g>
@@ -81,10 +80,10 @@
     <rect class="paper" y="86" width="422" height="338" rx="9"/>
     <text class="link" font-size="19" x="20" y="122">TRAVIS SCOTT IN ROSTOV-ON-DON!</text>
     <g font-size="17">
-      <text x="20" y="157">Date: <tspan font-weight="bold">18 October</tspan></text>
+      <text x="20" y="157">Date: <tspan font-weight="bold">11 November</tspan></text>
       <text x="20" y="181">Time: <tspan font-weight="bold">19:30</tspan></text>
-      <text x="20" y="205">Venue: <tspan font-weight="bold">Orbit Hall</tspan></text>
-      <text x="20" y="229">Address: <tspan font-weight="bold">8 Example Street</tspan></text>
+      <text x="20" y="205">Venue: <tspan font-weight="bold">Rostov Arena</tspan></text>
+      <text x="20" y="229">Address: <tspan font-weight="bold">2B Levoberezhnaya St.</tspan></text>
       <text x="20" y="264">Picture yourself at a Travis Scott show.</text>
       <text x="20" y="287">The crowd sings the first line back.</text>
       <text x="20" y="310">You can feel the bass in the last row.</text>
