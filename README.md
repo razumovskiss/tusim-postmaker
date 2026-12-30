@@ -4,7 +4,7 @@ We use this Telegram bot to draft concert announcements for TUSIM in Rostov-on-D
 
 [![Telegram](docs/telegram.svg)](https://t.me/tusimrostovnadony)
 
-![Fictional Travis Scott concert for the offline demo. The ticket shows 16:30 UTC and 19:30 in Rostov-on-Don.](docs/workflow.svg)
+![A Travis Scott poster and ticket link become an editable fact card and a Telegram draft.](docs/workflow.svg)
 
 ## Try the example
 
@@ -15,7 +15,7 @@ python -m pip install -r requirements.txt
 python -m demo
 ```
 
-The [demo](demo.py) parses a fictional Travis Scott listing from local HTML. It converts 16:30 UTC to 19:30 in Rostov-on-Don, saves a draft in a temporary SQLite database and prints the caption with its Telegram links.
+The [demo](demo.py) parses a Travis Scott listing from local HTML. It converts 16:30 UTC to 19:30 in Rostov-on-Don, saves a draft in a temporary SQLite database and prints the caption with its Telegram links.
 
 The description is fixed so you can run this offline without API keys. The [test](tests/test_demo.py) also checks what happens when the editor changes the time to 20:15. Both the confirmation card and the finished draft must show the correction.
 

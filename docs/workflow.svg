@@ -1,41 +1,98 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="370" viewBox="0 0 1200 370" role="img" aria-labelledby="name description">
-  <title id="name">Travis Scott, fictional event for the TUSIM Postmaker demo</title>
-  <desc id="description">A sample concert ticket. A 16:30 UTC listing becomes a 19:30 local draft. This is not a real event or ticket.</desc>
-  <defs>
-    <pattern id="lines" width="6" height="6" patternUnits="userSpaceOnUse"><rect width="6" height="4" fill="#171714"/></pattern>
-    <pattern id="code" width="46" height="64" patternUnits="userSpaceOnUse"><path fill="#171714" d="M0 0h4v64H0zm7 0h2v64H7zm6 0h6v64h-6zm9 0h1v64h-1zm5 0h4v64h-4zm7 0h2v64h-2zm5 0h5v64h-5z"/></pattern>
-    <clipPath id="ticket"><path d="M0 0H840a15 15 0 0 0 30 0H1200V370H870a15 15 0 0 0-30 0H0Z"/></clipPath>
-  </defs>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="510" viewBox="0 0 1200 510" role="img" aria-labelledby="title desc">
+  <title id="title">TUSIM Postmaker editorial workflow</title>
+  <desc id="desc">An editor submits a concert poster and ticket link, checks the local showtime and receives a formatted draft.</desc>
   <style>
-    text { font-family: Arial, sans-serif; fill:#171714 }
-    .mono { font-family: 'Courier New',monospace; font-weight:bold; font-size:18px; letter-spacing:1px }
-    .heavy { font-weight:900; font-size:146px; letter-spacing:-6px }
-    .small { font-weight:bold; font-size:16px; letter-spacing:2px }
+    text { font-family: Arial, "DejaVu Sans", sans-serif; fill: #171714 }
+    .step { font-size: 19px; font-weight: bold; fill: #f6f2e8 }
+    .index { font-weight: bold; font-size: 17px; fill: #ff784c }
+    .paper { fill: #f6f2e8 }
+    .meta { font-size: 14px; letter-spacing: 1.6px; font-weight: bold }
+    .label { font-size: 17px; fill: #596372 }
+    .value { font-size: 18px; font-weight: bold }
+    .link { fill: #194dc6; font-weight: bold }
+    .body { font-size: 18px }
+    .action { font-size: 18px; font-weight: bold; text-anchor: middle }
+    @media (prefers-reduced-motion: no-preference) {
+      .progress { animation: light 7.5s ease-in-out infinite }
+      .second { animation-delay: 2.5s }
+      .third { animation-delay: 5s }
+      @keyframes light { 0%, 30%, 100% { opacity: 0.3 } 6%, 24% { opacity: 1 } }
+    }
   </style>
-  <g clip-path="url(#ticket)">
-    <rect width="1200" height="370" fill="#f3efe3"/>
-    <rect width="855" height="370" fill="#ff572c"/>
-    <g transform="translate(685 166) rotate(-23) scale(.84)">
+  <defs>
+    <clipPath id="poster"><rect width="286" height="338" rx="9"/></clipPath>
+    <pattern id="lines" width="6" height="6" patternUnits="userSpaceOnUse"><rect width="6" height="4" fill="#171714"/></pattern>
+  </defs>
+  <rect width="1200" height="510" rx="18" fill="#191917"/>
+  <g transform="translate(30 0)">
+    <text class="index" y="46">01</text>
+    <text class="step" x="39" y="46">Poster and ticket link</text>
+    <rect class="progress" width="286" y="62" height="3" rx="1.5" fill="#ff784c"/>
+    <g transform="translate(0 86)" clip-path="url(#poster)">
+      <rect width="286" height="338" fill="#ff572c"/>
+      <text class="meta" x="17" y="29">18 OCT</text>
+      <text class="meta" x="269" y="29" text-anchor="end">19:30</text>
+      <path d="M17 42H269" stroke="#171714" stroke-width="2"/>
+      <g transform="translate(2 0) scale(.88 1)" font-size="73" font-weight="900" letter-spacing="-3">
+        <text x="13" y="110">TRAVIS</text>
+        <text x="13" y="171">SCOTT</text>
+      </g>
+      <g transform="translate(200 286) rotate(-23) scale(.63)">
       <circle r="153" fill="url(#lines)"/>
       <circle r="112" fill="#ff572c"/>
       <circle r="106" fill="url(#lines)" transform="rotate(46)"/>
       <circle r="60" fill="#171714"/>
       <circle r="12" fill="#ff572c"/>
     </g>
-    <path d="M855 19V351" stroke="#171714" stroke-width="2" stroke-dasharray="5 6"/>
-    <text class="small" x="30" y="38">TUSIM POSTMAKER</text>
-    <text class="heavy" x="21" y="167" transform="translate(1 0) scale(.87 1)">TRAVIS</text>
-    <text class="heavy" x="21" y="288" transform="translate(1 0) scale(.87 1)">SCOTT</text>
-    <path d="M30 310h795M887 61h281M887 242h281" stroke="#171714" stroke-width="2"/>
-    <text class="mono" x="30" y="345">ROSTOV-ON-DON</text>
-    <text class="mono" x="825" y="345" text-anchor="end">ORBIT HALL</text>
-    <text class="small" x="888" y="38">FICTIONAL EVENT</text>
-    <text x="884" y="129" font-size="66" letter-spacing="-3" font-weight="bold">18 OCT</text>
-    <text class="mono" x="888" y="174">UTC</text>
-    <text class="mono" x="1168" y="174" text-anchor="end">16:30</text>
-    <text class="mono" x="888" y="214">LOCAL</text>
-    <text class="mono" x="1168" y="214" text-anchor="end">19:30</text>
-    <rect x="888" y="265" width="280" height="45" fill="url(#code)"/>
-    <text class="mono" x="1028" y="345" text-anchor="middle">DEMO ONLY</text>
+      <g font-size="15" font-weight="bold">
+        <text x="17" y="275">ORBIT</text>
+        <text x="17" y="293">HALL</text>
+        <text x="17" y="319">ROSTOV</text>
+      </g>
+    </g>
+    <rect y="435" width="286" height="48" rx="9" fill="#343431"/>
+    <path d="M30 458l-4 4a6 6 0 0 0 9 9l5-5m-4-12 5-5a6 6 0 0 1 9 9l-4 4m-14 3 12-12" transform="translate(-5 -1)" fill="none" stroke="#ff784c" stroke-width="2.3" stroke-linecap="round"/>
+    <text x="60" y="465" font-size="18" class="paper">QTickets event link</text>
+  </g>
+  <g stroke="#909eae" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M330 282h20m-8-8 8 8-8 8"/>
+    <path d="M714 282h20m-8-8 8 8-8 8"/>
+  </g>
+  <g transform="translate(364 0)">
+    <text class="index" y="46">02</text>
+    <text class="step" x="39" y="46">Check the details</text>
+    <rect class="progress second" width="336" y="62" height="3" rx="1.5" fill="#ff784c"/>
+    <rect class="paper" y="86" width="336" height="338" rx="9"/>
+    <text x="20" y="123" font-size="20" font-weight="bold">Details from QTickets</text>
+    <path d="M20 143h296M20 340h296" stroke="#d4d7d2"/>
+    <text class="label" x="20" y="179">Artist</text><text class="value" x="111" y="179">Travis Scott</text>
+    <text class="label" x="20" y="214">Date</text><text class="value" x="111" y="214">18 October</text>
+    <text class="label" x="20" y="249">Time</text><text class="value" x="111" y="249">19:30</text>
+    <text class="label" x="20" y="284">Venue</text><text class="value" x="111" y="284">Orbit Hall</text>
+    <text class="label" x="20" y="319">Address</text><text class="value" x="111" y="319">8 Example Street</text>
+    <text class="body" x="20" y="377">16:30 UTC → 19:30 in Rostov</text>
+    <rect y="435" width="336" height="48" rx="9" fill="#ff784c"/>
+    <text class="action" x="168" y="465">Confirm details</text>
+  </g>
+  <g transform="translate(748 0)">
+    <text class="index" y="46">03</text>
+    <text class="step" x="39" y="46">Telegram draft</text>
+    <rect class="progress third" width="422" y="62" height="3" rx="1.5" fill="#ff784c"/>
+    <rect class="paper" y="86" width="422" height="338" rx="9"/>
+    <text class="link" font-size="19" x="20" y="122">TRAVIS SCOTT IN ROSTOV-ON-DON!</text>
+    <g font-size="17">
+      <text x="20" y="157">Date: <tspan font-weight="bold">18 October</tspan></text>
+      <text x="20" y="181">Time: <tspan font-weight="bold">19:30</tspan></text>
+      <text x="20" y="205">Venue: <tspan font-weight="bold">Orbit Hall</tspan></text>
+      <text x="20" y="229">Address: <tspan font-weight="bold">8 Example Street</tspan></text>
+      <text x="20" y="264">Picture yourself at a Travis Scott show.</text>
+      <text x="20" y="287">The crowd sings the first line back.</text>
+      <text x="20" y="310">You can feel the bass in the last row.</text>
+      <text x="20" y="333">Which track would you pick</text>
+      <text x="20" y="356">to open the show?</text>
+      <text x="20" y="397">Tickets <tspan class="link">here</tspan></text>
+    </g>
+    <rect y="435" width="422" height="48" rx="9" fill="#ff784c"/>
+    <text class="action" x="211" y="465">Mark as verified</text>
   </g>
 </svg>

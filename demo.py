@@ -79,7 +79,7 @@ async def build_demo(editor_time: str | None = None) -> tuple[str, BuiltPost]:
 
 async def main() -> None:
     card, post = await build_demo()
-    print("TUSIM Postmaker | Fictional example. No concert is being announced.\n\n1 / Fact check (Russian editor view)\n")
+    print("TUSIM Postmaker | Offline demo\n\n1 / Fact check (Russian editor view)\n")
     print(card)
     print("\n2 / Telegram draft with a fixed Russian description\n")
     print(post.text)
