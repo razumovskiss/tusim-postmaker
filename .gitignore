@@ -1,25 +1,46 @@
-# Secrets and local runtime data
+# Private configuration and local state
 .env
+.env.*
+*.env
+!.env.example
+*.pem
+*.key
 .venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .mypy_cache/
+.coverage
+htmlcov/
+*.sqlite
+*.sqlite3
+*.db
+*.db-*
+*.log
+*.log.*
+*.zip
+*.tar.gz
+*.bak
 
-# Runtime data created by the bot
-data/tusim.db
-data/tusim.db-journal
-data/tusim.db-wal
-data/tusim.db-shm
-data/images/*
-!data/images/.gitkeep
-data/runtime/*
-!data/runtime/.gitkeep
-data/template.json
-logs/*.log
-!logs/.gitkeep
+/data/*
+!/data/images/
+!/data/runtime/
+/data/images/*
+/data/runtime/*
+!/data/images/.gitkeep
+!/data/runtime/.gitkeep
+/logs/*
+!/logs/.gitkeep
+/examples/*
+!/examples/README.md
+/memory/LOCAL_SETUP.md
 
-# Editor and operating-system files
+# Historical copies, reviews and source posters belong outside the release
+/implementation/
+/review/
+/event-posters/
+/.skill-staging/
+
 .idea/
 .vscode/
 .DS_Store
