@@ -6,14 +6,112 @@ import pytest
 from pydantic import SecretStr
 
 from app.agent.aikeys_client import AiKeysClient
+from app.agent.client import AgentResponseError, agent_error_message
 from app.agent.prompts import description_repeats_schedule
 from app.agent.schemas import AgentRequest
 from app.models import PendingEvent
 
 
+@pytest.fixture
+def api_call(monkeypatch, tmp_path):
+    path = tmp_path / "poster.jpg"
+    path.write_bytes(b"image")
+    event = PendingEvent(
+        telegram_user_id=1, telegram_message_id=2, photo_file_id="file", local_image_path=str(path),
+        date="26 сентября", time="21:00",
+    )
+    client = AiKeysClient(SimpleNamespace(
+        aikeys_api_key=SecretStr("test"), aikeys_model="gpt-6-luna", aikeys_timeout_seconds=5,
+    ))
+    session = MagicMock()
+    session.__aenter__.return_value = session
+    monkeypatch.setattr("app.agent.aikeys_client.aiohttp.ClientSession", lambda **kwargs: session)
+    return client, AgentRequest(event=event, image_path=path), session
+
+
+def _reply(description):
+    response = MagicMock()
+    response.__aenter__.return_value = response
+    response.status = 200
+    content = json.dumps({
+        "artist": None, "description": description, "age_restriction": None,
+        "extra_info": None, "warnings": [],
+    }, ensure_ascii=False)
+    response.json = AsyncMock(return_value={"choices": [{"message": {"content": content}}]})
+    return response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("count", "shorten", "target"), [
+    (19, False, "30–35"), (18, True, "23–25"), (51, False, "30–35"),
+])
+async def test_word_count_feedback_repairs_sparse_event(api_call, caplog, count, shorten, target):
+    client, request, session = api_call
+    request.shorten = shorten
+    valid = "музыка " * (24 if shorten else 32)
+    prompts = []
+
+    def model(*args, json, **kwargs):
+        prompt = json["messages"][1]["content"][0]["text"]
+        prompts.append(prompt)
+        if f"показал {count}" in prompt and target in prompt:
+            return _reply(valid)
+        return _reply("секретный-текст " * count)
+
+    session.post.side_effect = model
+    generate = client.regenerate_description if shorten else client.generate_event_post
+    assert (await generate(request)).description == valid.strip()
+    assert len(prompts) == 2 and target in prompts[0] and prompts[0] != prompts[1]
+    assert ("20–25" if shorten else "20–50") in prompts[0]
+    assert "секретный" not in prompts[1] + caplog.text
+    assert f"words={count}" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_two_short_replies_stay_rejected_without_leaking_copy(api_call, caplog):
+    client, request, session = api_call
+    session.post.side_effect = [_reply("скрыто " * n) for n in (18, 19)]
+    with pytest.raises(AgentResponseError) as error:
+        await client.generate_event_post(request)
+    message = agent_error_message(error.value)
+    assert session.post.call_count == 2
+    assert "20–50" in message and "формата" not in message
+    assert "скрыто" not in message + caplog.text + str(error.value)
+    assert "words=18" in caplog.text and "words=19" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [20, 22, 29, 50])
+async def test_valid_word_boundaries_do_not_retry(api_call, count):
+    client, request, session = api_call
+    session.post.return_value = _reply("музыка " * count)
+    await client.generate_event_post(request)
+    assert session.post.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("problem", "hint"), [
+    ("format", "всеми пятью полями"),
+    ("schedule", "Убери из описания дату и время"),
+    ("description", "без ссылок и промокодов"),
+])
+async def test_retry_uses_only_safe_validation_feedback(api_call, caplog, valid_description, problem, hint):
+    client, request, session = api_call
+    prefix = "Начало в 21:00" if problem == "schedule" else "https://private.example/"
+    bad = _reply(f"{prefix} скрыто {valid_description}")
+    if problem == "format":
+        bad.json.return_value = {"choices": [{"message": {"content": "скрыто"}}]}
+    session.post.side_effect = [bad, _reply(valid_description)]
+    assert (await client.generate_event_post(request)).description == valid_description
+    prompt = session.post.call_args.kwargs["json"]["messages"][1]["content"][0]["text"]
+    assert hint in prompt and f"reason={problem}" in caplog.text
+    assert "скрыто" not in prompt + caplog.text
+    assert "private.example" not in prompt + caplog.text
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalid", [
-    "   ", "слово " * 29, "слово " * 61, "Начало в 19.00. ", "Начало в 19 : 00. ",
+    "   ", "слово " * 19, "слово " * 51, "Начало в 19.00. ", "Начало в 19 : 00. ",
     "Начало в семь вечера. ", "Начало двадцать первого ноября. ",
     "Начало третьего мая. ", "Начало по промокоду «ПРИМЕР». ",
 ])
@@ -32,19 +130,7 @@ async def test_aikeys_retries_invalid_description(monkeypatch, tmp_path, valid_d
         invalid += valid_description
     session = MagicMock()
     session.__aenter__.return_value = session
-    responses = []
-    for description in (invalid, f" \n{valid_description}\t "):
-        response = MagicMock()
-        response.__aenter__.return_value = response
-        response.status = 200
-        response.json = AsyncMock(return_value={
-            "choices": [{"message": {"content": json.dumps({
-                "artist": None, "description": description, "age_restriction": None,
-                "extra_info": None, "warnings": [],
-            })}}],
-        })
-        responses.append(response)
-    session.post.side_effect = responses
+    session.post.side_effect = [_reply(invalid), _reply(f" \n{valid_description}\t ")]
     monkeypatch.setattr("app.agent.aikeys_client.aiohttp.ClientSession", lambda **kwargs: session)
 
     result = await client.generate_event_post(AgentRequest(event=event, image_path=path))

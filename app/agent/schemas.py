@@ -5,11 +5,14 @@ from pathlib import Path
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
+from pydantic_core import PydanticCustomError
 
 from app.models import PendingEvent
 
 
-MIN_DESCRIPTION_WORDS = 30
+MIN_DESCRIPTION_WORDS = 20
+MAX_DESCRIPTION_WORDS = 50
+DESCRIPTION_WORD_RANGE = f"{MIN_DESCRIPTION_WORDS}–{MAX_DESCRIPTION_WORDS}"
 DESCRIPTION_WORD_RE = re.compile(r"[^\W_]+(?:[-‑'’][^\W_]+)*")
 DESCRIPTION_URL_RE = re.compile(
     r"https?://|www\.|\b[\w-]+\.(?:рф|com|org|net|info|events|[a-z]{2})(?=[/\s.,;!?)]|$)",
@@ -44,8 +47,11 @@ class AgentResult(BaseModel):
     @classmethod
     def check_word_count(cls, value: str) -> str:
         words = DESCRIPTION_WORD_RE.findall(value)
-        if not MIN_DESCRIPTION_WORDS <= len(words) <= 60:
-            raise ValueError("Description must contain 30–60 words")
+        if not MIN_DESCRIPTION_WORDS <= len(words) <= MAX_DESCRIPTION_WORDS:
+            raise PydanticCustomError(
+                "description_word_count", f"Description must contain {DESCRIPTION_WORD_RANGE} words",
+                {"count": len(words)},
+            )
         if DESCRIPTION_URL_RE.search(value):
             raise ValueError("Description must not contain URLs")
         if PROMO_LABEL_RE.search(value):

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-from app.agent.schemas import AgentRequest, AgentResult
+from app.agent.schemas import DESCRIPTION_WORD_RANGE, AgentRequest, AgentResult
 
 
 class AgentUnavailableError(RuntimeError):
@@ -12,13 +12,19 @@ class AgentUnavailableError(RuntimeError):
 
 
 class AgentResponseError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, reason: str = "format") -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 def agent_error_message(error: AgentUnavailableError | AgentResponseError) -> str:
     """Only fixed, safe messages reach Telegram; never raw subprocess output."""
     if isinstance(error, AgentResponseError):
-        return "❌ Агент дважды вернул ответ неверного формата. Попробуй повторить запрос."
+        return {
+            "word_count": f"❌ Не удалось получить описание нужной длины ({DESCRIPTION_WORD_RANGE} слов).",
+            "schedule": "❌ Модель повторила в описании дату или время события.",
+            "description": "❌ Описание не прошло проверку текста.",
+        }.get(error.reason, "❌ Не удалось разобрать ответ модели. Попробуй повторить запрос.")
     messages = {
         "api_auth": "❌ API Keys For You не авторизован. Проверь AIKEYS_API_KEY в .env.",
         "api_payment": "❌ API Keys For You требует оплаты. Проверь баланс и доступ к модели.",
