@@ -33,7 +33,8 @@ htmlcov/
 !/logs/.gitkeep
 /examples/*
 !/examples/README.md
-/memory/LOCAL_SETUP.md
+/AGENTS.md
+/memory/
 
 # Historical copies, reviews and source posters belong outside the release
 /implementation/

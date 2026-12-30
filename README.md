@@ -47,4 +47,4 @@ The owner assigns editors to cities and grants moderation access separately. Opt
 
 [Operator guide](docs/guide.md) · [Windows setup](PRODUCTION.md) · [Ubuntu service](deploy/README.md)
 
-[Architecture](memory/ARCHITECTURE.md) · [Development history across 13 merges](docs/history.md)
+[Development history across 13 merges](docs/history.md)
